@@ -1,0 +1,885 @@
+# Claude 模型切换器 ·「咖啡工坊 / Cafe」UI 设计规范（施工量化稿）
+
+> 用途：把高保真设计稿 1:1 量化成 Win32 原生界面可施工的规范，供绘制成员实现、验收成员逐项核对。
+> 真源（只读）：`H:\OpenDesign-design-draft\claude-switch\{handoff.md, brand-spec.md, claude-switch-cafe-redesign.html, preview.png}`；已抽出的 `target/ui-ref/{design.css, design.js, sprite.txt}` 与 HTML 内联部分逐行比对一致（仅少 `<style>/<script>` 壳）。
+> 测量口径：Chrome 159 无头、`Emulation.setDeviceMetricsOverride(1440×1000, DPR 1)`，等待字体就绪后读取 `getBoundingClientRect()` 与 `getComputedStyle()`；颜色用浏览器对同一 `color-mix()` 表达式求值后换算为 sRGB。CSS 1px 视为 1 DIP（96 dpi 逻辑像素）。
+> 记号：坐标 `(x, y)` 为相对视口左上角、`w×h` 为边框盒尺寸，单位 px；`r/b` 为右/下边界。文字宽度依赖系统字体度量，按钮宽度是参考值，**布局必须用流式/弹性规则，不得按参考宽度写死**。设计稿字体栈：`Georgia`（展示）、`Inter, system-ui, sans-serif`（正文）、`"SF Mono", ui-monospace, Menlo, monospace`（等宽）；本机缺少的字体按栈回退即可，字号/行高/字重/颜色不变。
+
+---
+
+## 0. 施工前必读（关键结论与风险）
+
+### 0.1 设计稿缺口：连接档案实际只画了 7 个字段，缺少「模型数」
+
+- 交付说明 `handoff.md` 与 `brand-spec.md` 都声称保留原详情区全部 8 个字段，但 `design.js` 的 `renderDetails()` 只输出：名称、供应商 ID、Base URL、Messages 端点、认证方式、API Key、模型列表地址 = **7 个**。
+- 真实产品 `H:\Project\claude-switch\src\ui.rs:415` 的 `build_provider_details()` 原文包含 **8 个**：`供应商 ID、名称、Base URL、模型列表地址、认证方式、API Key、模型数、Messages 端点`。**`模型数` 是真实功能信息，不得丢失。**
+- 施工要求：连接档案必须补上「模型数」字段（值 = 当前供应商的模型个数，整数，例如 `3`；空模型列表显示 `0`）。建议最小改动方案：沿用 `.detail-item` 半栏宽度，插在 `API Key` 之后、`模型列表地址`（wide）之前：
+  ```html
+  <div class="detail-item"><dt>模型数</dt><dd>3</dd></div>
+  ```
+  排版取现有 `.detail-list` 规则：标签 11px/500/1.5、`letter-spacing:.06em`、`--muted`、下边距 2px；值 13.5px/400/1.55、`--fg`。1440 宽下它单独占第 4 行左半栏，右半留空，`模型列表地址` 仍在下一行整宽；详情内容高度约 +50px，三栏行高由 341.75px 增至约 391px，工作台底边从 y≈838.8 移到 y≈880，在 1000px 视口内仍完整可见。若设计负责人另有排法（例如把「模型数」做成数值徽记），只要标签仍是「模型数」、值仍可见即可验收，但不得省略。
+- 验收判据：选中任一供应商时，连接档案可读出名称、供应商 ID、Base URL、Messages 端点、认证方式、API Key、模型列表地址、**模型数**全部 8 项。
+
+### 0.2 演示数据 / 演示文案不得原样进成品
+
+| 设计稿里的占位/演示内容 | 真实产品应如何映射 |
+| --- | --- |
+| 品牌副标题 `交互原型 · 演示数据`（`.brand-sub`） | **仅原型免责声明，必须替换或删除**。改成真实产品短副标题（如「本地 Claude 配置切换」之类，由产品定稿），不要出现「演示数据」。品牌主名 `Claude 模型切换器` 保留。 |
+| 供应商：主力工作台 / 团队中转 / 本机实验网关 | 读取真实供应商库；头像取真实名称首个 Unicode 字符（`Array.from(name)[0]`），空名回退 `供`；模型数取 `models.len()`。 |
+| 模型：`claude-opus-5-5`、`claude-sonnet-5-5`、`claude-haiku-5-5`、`local-coder-32b` 等 | 读取真实模型 ID，不内置假模型；首字母/等宽排版规则沿用。 |
+| API Key `sk-ant-demo-…`、`sk-team-demo-…`、`local-demo-token-…` | 只从真实库取掩码/密钥；界面永远只显示掩码，不显示明文（编辑框聚焦规则见 §3.4）。 |
+| 当前配置、历史时间 `2026-12-18 14:32:08`、`上次切换：主力工作台 / claude-sonnet-5-5` | 由真实 Claude 配置与撤销历史渲染；时间格式 `YYYY-MM-DD HH:mm:ss` 本地时间。 |
+| Key 检测结果 `HTTP 200，286 ms`、固定 1500ms 后成功 | 真实后台检测返回的摘要、HTTP 状态、耗时；真实会话保护状态。 |
+| `?guard=busy / unknown / idle-pids` 查询参数 | 原型评审入口，**不是产品功能**。真实产品从后端会话守卫读取空闲/忙碌/无法确认。 |
+| `invalid` / `fail` 字样的 Key/URL 触发模拟失败；`copy` 仅改按钮字样不写剪贴板；刷新/应用/撤销/保存只改内存 | **原型专用模拟**。成品必须接真实网络检查、真实剪贴板、真实加密库、真实配置写入与撤销、真实刷新；失败/取消/空结果的界面状态机照规范实现。 |
+
+### 0.3 原型已画但未驱动的状态（成品必须接上）
+
+- **Hero 警告条** `#heroWarning`（`.hero-warning`，`role="alert"`，默认 `hidden`）：HTML/CSS 已定义，但 `design.js` 从未写入。品牌规范要求「当前配置有歧义、读取失败、待恢复警告时保留原文含义」→ 成品用这条警告在主视觉卡片内展示真实告警原文（位于 eyebrow 下方、hero-grid 上方），不可静默吞掉。
+- **Key 检测更多终态**：原型计时器只产出 `usable` 与 `cancelled`；`renderCheckLine()` 已为 `rateLimited / serverError / timeout / networkError / protocolError` 预置 `warning` 色调，其余未知非可用状态落 `danger`。成品摘要文字由后端给，容器/色调按 §4.6。
+- **模型拉取 `empty`（0 个模型）**：`finishFetch()` 已写 `warning` 分支文案，但原型模拟不触发；成品接口返回空列表时必须走该分支且不覆盖手工输入。
+- **刷新 / 应用 / 撤销 / 保存**：原型是同步内存操作，因此只画了禁用态与结果 toast，没有定义按钮 loading 字样或转圈。真实后端若是异步，建议沿用现有禁用态（opacity .42、not-allowed）并在等待期间锁定相应按钮，文案暂沿用原名（是否加 spinner 由设计负责人另定，见 §4.9 备注）。
+
+### 0.4 一屏一个焦点 / 一个实心主按钮（视觉铁律）
+
+- 主界面唯一深色块是当前配置卡（深烘 Espresso 渐变），唯一 `--accent` 实心按钮是「应用所选模型到 Claude」；编辑页唯一实心主按钮是「保存供应商」，深色块是编辑页 hero。其余按钮一律描边 / 柔和 / 幽灵。
+- 暖色 `--surface-warm` 表示选中，不用蓝、不用边框轰炸；危险只用于删除确认与错误文本；不引入合约外的色相、渐变按钮、玻璃拟态、emoji。
+
+---
+
+## 1. 设计 Token
+
+### 1.1 颜色（`:root` 合约，原样保留）
+
+| Token | 值 | OKLch（设计稿标注，参考） | 角色 / 使用位置 |
+| --- | --- | --- | --- |
+| `--bg` | `#fbf6ee` | `oklch(97.48% 0.0119 79.8)` | 奶油底色；页面底、头像底、id-chip、copy-btn、inline-tag |
+| `--surface` | `#fffdf8` | `oklch(99.42% 0.0069 88.6)` | 温白工作面、卡片/输入框/描边按钮底、深色块上的主文字 |
+| `--surface-warm` | `#f1e3cf` | — | 选中底、悬停底、模态图标底、toast 图标色 |
+| `--fg` | `#201914` | `oklch(22.01% 0.0147 57.4)` | 深烘 Espresso：主文字、选中头像/勾选底、toast 底、modal 遮罩基色 |
+| `--fg-2` | `#4c4037` | — | 暖底/白底上次级文字、幽灵/柔和按钮文字、收藏 key-hint |
+| `--muted` | `#7a6d63` | `oklch(54.39% 0.0224 59.9)` | 三级说明、占位符、计数、图标弱化、默认圆点 |
+| `--meta` | `#9b5b32` | — | 合约保留；本稿**未直接引用**（等值于 `--accent`） |
+| `--border` | `#ded2c3` | `oklch(86.94% 0.0243 73.6)` | 发丝线、输入框轮廓、选中行边框、滚动条滑块 |
+| `--border-soft` | `#eee4d7` | — | 面板/分栏/页脚/hint 卡片/标签浅描边 |
+| `--accent` | `#9b5b32` | `oklch(53.59% 0.1008 51.7)` | 赤陶棕：唯一主按钮、品牌标、焦点轮廓、tone-info 基色 |
+| `--accent-on` | `#ffffff` | — | 主按钮/品牌标/危险按钮上的文字 |
+| `--accent-hover` | `color-mix(in oklab, var(--accent), black 8%)` | → 约 `#8a512c` | 主按钮 hover 底 |
+| `--accent-active` | `color-mix(in oklab, var(--accent), black 14%)` | → 约 `#7e4927` | 主按钮 active 底 |
+| `--success` | `#4f8a4f` | — | 成功状态圆点、tone-success 基色、已复制基色 |
+| `--warn` | `#c9822f` | — | 警告圆点、tone-warning 基色、hero 警告边框基色 |
+| `--danger` | `#b33a3a` | — | 危险圆点、tone-danger、确认删除按钮、危险图标 |
+
+### 1.2 字体与排版 Token
+
+| Token | 值 | 本稿实际用途 |
+| --- | --- | --- |
+| `--font-display` | `Georgia, "Times New Roman", serif` | 仅主模型的巨号衬线名（`#currentHeading`）；中文标题不用它 |
+| `--font-body` | `Inter, system-ui, sans-serif` | 全局正文、中文标题与按钮 |
+| `--font-mono` | `"SF Mono", ui-monospace, Menlo, monospace` | Base URL/认证 Key 值、槽位键值、模型 ID、计数、供应商 ID chip、输入 URL/Key/模型列表、章节编号、掩码 |
+| `--text-xs` … `--text-4xl` | `12 / 14 / 17 / 20 / 28 / 42 / 64 / 88 px` | 合约比例尺；本稿组件使用逐项显式字号（见各节），这些变量未被直接 `var()` 引用 |
+| `--leading-body` / `--leading-tight` | `1.62` / `1` | 合约保留，本稿未直接引用 |
+| `--tracking-display` | `-0.025em` | `.hero-model` 字距（1440 下 ≈ -1.278px） |
+
+### 1.3 圆角、阴影、焦点环、动效、栅格等
+
+| Token | 值 | 使用位置 |
+| --- | --- | --- |
+| `--radius-sm` | `10px` | skip-link、`.btn-small`（编辑/删除）、copy-btn、toast-close |
+| `--radius-md` | `16px` | 按钮、toast、品牌标、供应商行、fetch-aside |
+| `--radius-lg` | `24px` | hero 卡、工作台、editor-card、modal |
+| `--radius-pill` | `9999px` | 会话徽标、readonly-pill、id-chip |
+| `--elev-flat` / `--elev-ring` | `none` / `0 0 0 1px var(--border)` | 合约保留，未引用 |
+| `--elev-raised` | `0 20px 52px rgba(32, 25, 20, 0.12)` | hero 卡、toast、modal |
+| `--focus-ring` | `0 0 0 4px rgba(155, 91, 50, 0.24)` | 输入框/下拉/文本域聚焦时的外发光 |
+| `--motion-fast` | `150ms` | 按钮、行、输入框过渡时长 |
+| `--motion-base` | `240ms` | toast 进入动画时长 |
+| `--ease-standard` | `cubic-bezier(0.2, 0, 0, 1)` | 上述过渡/动画曲线 |
+| `--container-max` | `1180px` | `.app` 最大宽度 |
+| `--section-y-desktop/tablet/phone` | `112 / 80 / 56px` | 合约保留，未引用 |
+| `--space-1…12` | `4, 8, 12, 16, 20, 24, 32, 48px` | 合约比例尺，本稿未直接引用 |
+| `--container-gutter-desktop/tablet/phone` | `36 / 24 / 16px` | 合约保留，未直接引用（响应式用显式宽度，见 §2.10） |
+
+本稿自行写死的常用圆角：`12px`（头像、hero-warning）、`13px`（模型行、输入/下拉/文本域）、`13px→14px`（modal-icon 14px、copy 10px）、`6px`（inline-tag）、`50%`（圆点/圆环）；主模型描边态不额外引入颜色。
+
+### 1.4 派生色（浏览器实测解析值）
+
+> 下表 sRGB 值为 Chrome 159 对设计稿 `color-mix()` 求值后换算的近似（±1/255 舍入）；**设计真源是所列 CSS 表达式**。`--surface`=#fffdf8，深色块上的白色实际上是暖白 surface。
+
+#### A. 通用交互与强调色
+
+| 语义 | CSS 表达式 | 解析结果（sRGB / alpha） |
+| --- | --- | --- |
+| 主按钮 hover | `color-mix(in oklab, var(--accent), black 8%)` | `#8a512c` |
+| 主按钮 active | `color-mix(in oklab, var(--accent), black 14%)` | `#7e4927` |
+| 主按钮阴影 | `0 12px 24px -14px color-mix(in srgb, var(--accent) 90%, transparent)` | `rgba(155,91,50,.90) 0 12px 24px -14px` |
+| 品牌标阴影 | `0 10px 22px -12px color-mix(in oklab, var(--accent) 82%, transparent)` | `rgba(155,91,50,.82) 0 10px 22px -12px` |
+| 文字选区 | `background: color-mix(in oklab, var(--surface-warm) 75%, var(--accent)); color: var(--fg)` | 底 `#dcc0a7`，字 `#201914` |
+| 描边按钮边框 | `color-mix(in oklab, var(--border), var(--fg) 22%)` | `#b0a598` |
+| 描边按钮 hover 边框 | `color-mix(in oklab, var(--border), var(--fg) 36%)` | `#93897e` |
+| 幽灵按钮 hover 底 | `color-mix(in oklab, var(--surface-warm) 72%, transparent)` | `rgba(241,227,207,.72)` |
+| 柔和按钮底 | `color-mix(in oklab, var(--surface-warm) 58%, var(--surface))` | `#f7eee0` |
+| 危险按钮 hover 底/边 | `color-mix(in oklab, var(--danger), black 8%)` | `#a03333` |
+| 行 hover 底（供应商/模型） | `color-mix(in oklab, var(--surface-warm) 55%, var(--surface))` | `#f7efe1` |
+| 工作台/编辑器卡片阴影 | `0 26px 60px -42px color-mix(in srgb, var(--fg) 36%, transparent)` | `rgba(32,25,20,.36) 0 26px 60px -42px` |
+
+#### B. 页面底、hero 主视觉与编辑页 hero
+
+| 语义 | 表达式 / 值 | 解析 |
+| --- | --- | --- |
+| 页面底 | `radial-gradient(1000px 460px at 84% -160px, color-mix(in oklab, var(--surface-warm) 72%, transparent), transparent 68%), var(--bg)` | 尺寸 1000×460、中心 (84%, -160px)；首停 `rgba(241,227,207,.72)` → 68% 处透明；基底 `#fbf6ee`。实测左上/中下区域即奶油底 |
+| 当前配置卡渐变 | `radial-gradient(120% 190% at 92% -35%, color-mix(in oklab, var(--accent) 62%, var(--fg)) 0%, color-mix(in oklab, var(--accent) 22%, var(--fg)) 34%, var(--fg) 64%)` | 0% `#694127`；34% `#39271b`；64% `#201914` |
+| 当前配置卡右上光环 `::before` | `right:-128px; top:-188px; width:430px; height:430px; border-radius:50%; border:1px solid color-mix(in srgb, var(--surface) 13%, transparent)`；`box-shadow: 0 0 0 34px …surface 4%, 0 0 0 35px …surface 9%, 0 0 0 72px …surface 3%, 0 0 0 73px …surface 7%`（均 transparent 混合） | 细环 `rgba(255,253,248,.13)`；四圈 `rgba(255,253,248,.04/.09/.03/.07)`，半径偏移 34/35/72/73px；`pointer-events:none`，位于卡片内容之下 |
+| 编辑页 hero 渐变 | `radial-gradient(120% 210% at 92% -35%, color-mix(in oklab, var(--accent) 56%, var(--fg)) 0%, color-mix(in oklab, var(--accent) 20%, var(--fg)) 36%, var(--fg) 64%)` | 0% `#623d26`；36% `#36251b`；64% `#201914` |
+| 编辑页 hero 光环 `::before` | `right:-110px; top:-190px; width:390px; height:390px; border:1px solid color-mix(in srgb, var(--surface) 12%, transparent)`；`box-shadow: 0 0 0 32px …surface 4%, 0 0 0 33px …surface 8%` | 细环 `rgba(255,253,248,.12)`；两圈 `.04/.08`，偏移 32/33px |
+| eyebrow 短横线（主/编辑） | `::before` 18×1.5px、圆角 2px、`color-mix(in srgb, var(--surface) 58%, transparent)` | `rgba(255,253,248,.58)` |
+
+hero / editor-hero 深色底上的暖白 surface 透明度一览：
+
+| 元素 | 颜色 |
+| --- | --- |
+| hero eyebrow 文本 | surface 88% → `rgba(255,253,248,.88)`；字重 650 |
+| readonly-pill（只读 / 资料编辑） | 字 surface 80%、`1px solid` surface 24%；透明底 |
+| 主模型标签 `.hero-model-label` | surface 68% |
+| `.hero-info` 左分隔线 | surface 15% |
+| `.hero-field > span`（Base URL / 认证 Key 标签） | surface 66%，字重 500 |
+| `.hero-field code` / `.hero-model` / `.slot-value` | 实色 surface `#fffdf8` |
+| 可选槽位顶部分隔线 | surface 13% |
+| 槽位标题 strong / small | surface 90% / 62% |
+| `.slot-key` / `.slot-value` | surface 65% / 实色 surface |
+| editor-lead | surface 78% |
+| hero-warning（未驱动） | 文字 surface；边框 `color-mix(in oklab, var(--warn) 46%, transparent)`=`rgba(201,130,47,.46)`；底 `color-mix(in srgb, var(--warn) 16%, var(--fg))`=`#3b2a18`；圆角 12px |
+
+#### C. 会话徽标（`.session-badge`）
+
+| 状态 `data-tone` | 文本/徽标色 | 边框色 | 背景色 | 8×8 圆点 | 圆点外圈 `box-shadow` |
+| --- | --- | --- | --- | --- | --- |
+| 基座（无 tone） | `--fg-2` `#4c4037` | `--border-soft` `#eee4d7` | `color-mix(in oklab, surface 82%, transparent)` ≈ `rgba(255,253,248,.82)` | `--muted` `#7a6d63` | 无 |
+| `success`（会话空闲） | 基座 `#4c4037` | `#eee4d7` | `rgba(255,253,248,.82)` | `--success` `#4f8a4f` | `0 0 0 4px color-mix(in srgb, success 16%, transparent)` = `rgba(79,138,79,.16)` |
+| `danger`（会话忙碌） | `color-mix(in oklab, danger, fg 30%)` → `#84322e` | `color-mix(in oklab, danger 24%, border-soft)` → `#e4bcb0` | `color-mix(in srgb, danger 6%, surface)` → `#faf1ed` | `--danger` `#b33a3a` | `0 0 0 4px rgba(179,58,58,.16)` |
+| `warning`（状态待确认） | `color-mix(in oklab, warn, fg 42%)` → `#7c5327` | `color-mix(in oklab, warn 28%, border-soft)` → `#e5c9ab` | `color-mix(in srgb, warn 7%, surface)` → `#fbf4ea` | `--warn` `#c9822f` | `0 0 0 4px color-mix(in srgb, warn 18%, transparent)` = `rgba(201,130,47,.18)` |
+
+#### D. 状态带与编辑页反馈的文本/图标混合色（保证浅底可读）
+
+| 类 / 位置 | 文本表达式 → sRGB | 图标表达式 → sRGB |
+| --- | --- | --- |
+| `.tone-success`（通用） | `color-mix(in oklab, var(--success), var(--fg) 34%)` → `#41613a` | `.status-line .icon.tone-success`: `…success, fg 22%` → `#466f41` |
+| `.tone-danger` | `…danger, fg 26%` → `#8a3330` | `.icon.tone-danger`: `var(--danger)` → `#b33a3a` |
+| `.tone-warning` | `…warn, fg 42%` → `#7c5327` | `.icon.tone-warning`: `…warn, fg 20%` → `#a46b2c` |
+| `.tone-info` | `…accent, fg 24%` → `#7b4a2b` | `.icon.tone-info`: `var(--accent)` → `#9b5b32` |
+| `.fetch-status.tone-success` | `…success, fg 38%` → `#3f5c38` | 同文本色（图标继承） |
+| `.fetch-status.tone-danger` | `…danger, fg 26%` → `#8a3330` | 同文本色 |
+| `.fetch-status.tone-warning` | `…warn, fg 44%` → `#795127` | 同文本色 |
+| `.fetch-status.tone-info` / `tone-neutral` | `var(--fg-2)` → `#4c4037` | `#4c4037` |
+| `.edit-error` | `…danger, fg 24%` → `#8d3431` | 继承 |
+| `.copy-btn.is-copied` | 字 `…success, fg 34%` → `#41613a` | 继承；边 `color-mix(in oklab, success 30%, border-soft)` → `#bec9ad`；底 `color-mix(in srgb, success 8%, surface)` → `#f1f4ea` |
+
+> 注意：`renderCheckLine()` 只给 `#checkText` 加 `.tone-*`，从不给钥匙行图标加色调类；见 §4.6。
+
+#### E. 编辑页控件与模态派生色
+
+| 语义 | 表达式 | 解析 |
+| --- | --- | --- |
+| 输入框底（`.input/.select/.textarea`） | `color-mix(in oklab, var(--bg) 48%, var(--surface))` | `#fdfaf3` |
+| 输入框 hover 边 | `color-mix(in oklab, var(--border), var(--fg) 26%)` | `#a89d90`（实测 oklab；约等） |
+| 输入框禁用底 | `color-mix(in oklab, var(--bg) 74%, var(--surface))` | `#fcf8f1`（另有整体 opacity .52） |
+| 输入框占位符 | `var(--muted)`，`opacity:1` | `#7a6d63` |
+| 复制按钮底/边/字 | `var(--bg)` / `var(--border-soft)` / `var(--fg-2)` | `#fbf6ee` / `#eee4d7` / `#4c4037` |
+| 复制按钮 hover | 底 `--surface-warm`、边 `--border`、字 `--fg` | `#f1e3cf` / `#ded2c3` / `#201914` |
+| 拉取卡片 `.fetch-aside` 底 | `color-mix(in oklab, var(--surface-warm) 48%, var(--surface))` | `#f8f0e4`，边 `--border-soft` |
+| 拉取按钮常态底 | `.fetch-aside .btn { background: var(--surface) }` | `#fffdf8` |
+| 拉取按钮忙碌 `.is-active` 底 | `color-mix(in oklab, var(--surface-warm) 72%, var(--surface))` | `#f5eada` |
+| 底部操作条 / 编辑页 footer 底 | `color-mix(in oklab, var(--bg) 72%, var(--surface))` | `#fcf8f1` |
+| 说明文字 `.editor-note` / `.aside-caption` | `--muted` / `--fg-2` | `#7a6d63` / `#4c4037` |
+| 模态图标（普通） | 底 `--surface-warm` `#f1e3cf`，色 `--fg-2` `#4c4037` |  |
+| 模态图标（`.is-danger`） | 底 `color-mix(in srgb, var(--danger) 9%, var(--surface))`，色 `var(--danger)` | `#f8ebe7` / `#b33a3a` |
+| 模态遮罩 `dialog.modal::backdrop` | `color-mix(in srgb, var(--fg) 52%, transparent)` + `backdrop-filter: blur(3px)` | `rgba(32,25,20,.52)` + 3px 模糊 |
+| toast 图标色 | `var(--surface-warm)` | `#f1e3cf` |
+| toast 关闭钮 | 字 `color-mix(in srgb, var(--surface) 72%, transparent)`；hover 底 `…surface 12%, transparent` 字 `--surface`；`:focus-visible` outline-color `--surface-warm` | `rgba(255,253,248,.72)`；hover `rgba(255,253,248,.12)` |
+| 加载环 `.spin` | `border:2px solid color-mix(in oklab, currentColor, transparent 68%); border-top-color: currentColor` | 环为当前文字色 32% 透明度，缺口顶边为纯 currentColor；在 `.btn-soft` 中 currentColor=fg-2，在拉取按钮中=fg |
+
+#### F. 按钮禁用态颜色
+
+- `.btn:disabled, .provider-row:disabled, .model-row:disabled { opacity:.42; cursor:not-allowed; box-shadow:none }`：整枚控件（底、边、字、图标）以 42% 合成到背后表面，并去掉一切阴影（含主按钮投影）。禁用不改写原底色。
+- 实测（计算样式仍是原声明色 + opacity .42）：主按钮底 `#9b5b32`、字 `#fff`；描边按钮底 `#fffdf8`、字 `#201914`、边 `#b0a598`；柔和按钮底 `#f7eee0`、字 `#4c4037`；幽灵按钮透明底、字 `#4c4037`；列表行文字/头像/勾选同样整体淡至 42%。
+- 合成后的目视近似（供像素比对）：主按钮禁用坐在操作条 `#fcf8f1` 上 → 底约 `#d3b6a1`、字约 `#fdfbf7`；描边禁用同背景 → 底约 `#fdfaf4`、字约 `#a09a94`；柔和按钮禁用坐在工作台 `#fffdf8` 上 → 底约 `#fcf7ee`、字约 `#b4aea7`；危险按钮禁用坐在 surface 上 → 底约 `#dfaba8`、字约 `#fffefb`。
+
+## 2. 主界面几何（1440 × 1000 视口，DPR 1）
+
+### 2.1 全局与纵向骨架
+
+- `html/body`：`body { margin:0; min-height:100vh; color:var(--fg); font-family:var(--font-body); font-size:15px; line-height:1.55; background: 径向暖光 + var(--bg); -webkit-font-smoothing:antialiased }`。实测 body 背景图 `radial-gradient(1000px 460px at 84% -160px, rgba(241,227,207,.72), rgba(0,0,0,0) 68%)`，底色 `#fbf6ee`。
+- `button,input,select,textarea { font:inherit; color:inherit }`；`button{cursor:pointer}`；`button:disabled{cursor:not-allowed}`；`[hidden]{display:none!important}`。
+- 图标 `.icon`：`width:18px;height:18px;flex:0 0 auto;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round`；SVG sprite 共 20 个符号见附录 A。
+- `::selection` 背景 `#dcc0a7`、文字 `#201914`。
+- `.skip-link`：绝对定位 `left:16px; top:-64px; z-index:100`，padding `10px 16px`，圆角10，底 `--fg`，字 `--surface`，无下划线，文本「跳到主要内容」；`:focus` 时 `top:12px`（出现在左上角）。实际尺寸约 122×43.25。
+- `.app`：`width:min(calc(100% - 72px), 1180px); margin:0 auto; padding:18px 0 20px`。1440 下 x=130、w=1180、y=0；主页面整体高 858.8（底 858.8），文档 `scrollHeight=1000`，**无纵向滚动条**。
+
+| 区域 | 视口盒 (x, y, w×h) | 关键外边距 / 边框 | 说明 |
+| --- | --- | --- | --- |
+| `.app` | (130, 0, 1180×858.8) | padding 18 0 20 | 左右各留 130，内容列 1180 |
+| `.topbar` | (130, 18, 1180×44) | margin-bottom 16；min-height 44 | 品牌在左，徽标+刷新在右 |
+| `.current-card` | (130, 78, 1180×226.78) | margin-bottom 18；radius 24 | 深烘 hero；min-height 214 |
+| `.workbench` | (130, 322.78, 1180×516.02) | radius 24；border 1px `--border-soft` | 温白工作台，底 838.8 |
+| └ `.wb-head` | (131, 323.78, 1178×76.14) | padding 15 24 14 28 | 标题组 + 新增按钮 |
+| └ `.wb-grid` | (131, 399.92, 1178×342.75) | border-top 1px `--border-soft` | 三栏：286 / 318 / 574 |
+| └ `.command-deck` | (131, 742.67, 1178×95.13) | padding 14 24 14 28；border-top 1 | 状态带 + 三按钮 |
+
+### 2.2 顶栏 `.topbar`
+
+- 盒模型：`display:flex; align-items:center; justify-content:space-between; gap:20px; min-height:44px; margin-bottom:16px`；实测 y=18..62。
+- 品牌组 `.brand`：`display:flex; align-items:center; gap:13px; min-width:0`；x=130、w≈225.33。
+  - `.brand-mark` 44×44，x=130 y=18；`display:grid;place-items:center;border-radius:16px;background:var(--accent);color:#fff`；投影 `0 10px 22px -12px rgba(155,91,50,.82)`。内嵌 24×24 品牌标（x140 y28）：`viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"`，三条横线 `M4 7h16 M4 12h16 M4 17h16`，三枚实心圆点 `circle(9,7) r2.2`、`circle(15,12) r2.2`、`circle(10,17) r2.2`（`fill=currentColor; stroke=none`）。
+  - 文本容器距品牌标 13px → x=187。`.brand-name`（`p`，margin 0）：文本「Claude 模型切换器」，19px / 1.25（23.75px）/ 700 / `letter-spacing:.01em`（0.19px）/ `--fg`；y≈19.08..42.83。`.brand-sub`：`margin-top:2px`，11.5px / 1.4（16.09px）/ 400 / `letter-spacing:.12em`（1.38px）/ `--muted`；y≈44.83..60.92。**副标题在原型里是「交互原型 · 演示数据」，见 §0.2 必须替换。**
+- 右侧 `.topbar-actions`：`display:flex;align-items:center;gap:10px`；实测 x=1056.53..1310、h=44。
+  - `.session-badge`：`inline-flex;align-items:center;gap:9px;height:44px;padding:0 16px;border-radius:9999px;border:1px solid var(--border-soft);background:rgba(255,253,248,.82);color:var(--fg-2);font-size:13px;font-weight:600;white-space:nowrap`。文字 line-height 继承 1.55→20.15px。默认 success 态实测盒 (1056.53, 18, 155.47×44)；内圆点 8×8 位于 x1073.53 y36；文字 x1090.53 w104.47。三态配色见 §1.4-C，文案见 §4.2。`role="status" aria-live="polite"`。
+  - `#refreshBtn`：`.btn.btn-outline`，实测 (1222, 18, 88×44)，与徽标间距 10。内容 `[i-refresh 18×18] + 8px gap + 「刷新」`；字 14px/1/650，底 `--surface` `#fffdf8`，边 1px `#b0a598`，字 `--fg`，圆角16，padding 0 16。`title="刷新（重新检测）"`。检测中：disabled + `.is-busy`（隐藏 icon）→宽缩为 62，opacity .42，不可点。
+
+### 2.3 当前 Claude 配置卡 `.current-card`（深烘主视觉）
+
+- 盒：`position:relative; isolation:isolate; overflow:hidden; border-radius:24px; padding:22px 32px 20px; min-height:214px; margin-bottom:18px; color:var(--surface); background: 见§1.4-B 的 hero 渐变; box-shadow:var(--elev-raised)`。实测 (130,78,1180×226.78)，内容宽 1180−64=1116，x=162..1278。`::before` 光环见 §1.4-B，`z-index:0`；所有直接子元素 `position:relative;z-index:1`，`pointer-events:none`（仅光环）。
+- `.hero-eyebrow`（`p`）：`display:flex;align-items:center;gap:10px;margin:0 0 12px;font-size:12.5px;font-weight:650;line-height:1.4;letter-spacing:.1em;color:rgba(255,253,248,.88)`；实测 (162,100,1116×22.5)。`::before` 短横线 18×1.5、圆角2、`rgba(255,253,248,.58)`。文本「当前 Claude 配置」。内置 `.readonly-pill`：文本「只读」，`margin-left:2px;padding:2px 9px;border:1px solid rgba(255,253,248,.24);border-radius:9999px;color:rgba(255,253,248,.80);font-size:11px;font-weight:500;letter-spacing:.08em;line-height:1.5`，实测 (317.47,100,43.77×22.5)。
+- `#heroWarning.hero-warning`（默认 hidden，未驱动）：`display:flex;align-items:flex-start;gap:8px;margin-bottom:12px;padding:9px 12px;border-radius:12px;border:1px solid rgba(201,130,47,.46);background:#3b2a18;color:var(--surface);font-size:13px;line-height:1.5`；图标 `.icon` 18×18 `margin-top:1px`；正文在 `#heroWarningText`（`span`）。出现时把下方 hero-grid/槽位整体下推自身高度+12px。
+- `.hero-grid`：`display:grid; grid-template-columns:minmax(0,1.08fr) minmax(0,.92fr); gap:36px; align-items:end`；实测 (162,134.5,1116×84.28)，两列 583.19 / 496.81。
+  - 左 `.hero-lead`：实测 (162,145.86,583.19×72.92)，底对齐 grid 底 218.78。
+    - `.hero-model-label`（`span`，block）：`margin-bottom:2px;font-size:11.5px;line-height:1.5;font-weight:400;letter-spacing:.12em;color:rgba(255,253,248,.68)`；文本「主模型」；实测 (162,145.86,583.19×17.25)。
+    - `h1.hero-model#currentHeading`：`margin:0;font-family:Georgia,"Times New Roman",serif;font-size:clamp(38px,3.55vw,52px);font-weight:400;line-height:1.05;letter-spacing:-.025em;color:#fffdf8;overflow-wrap:anywhere`。**1440 下字号 = 3.55vw = 51.12px，行高 53.676px，字距 -1.278px**，实测 (162,165.11,583.19×53.67)。这是全页唯一巨号衬线字；中文/空态「未设置」同样落此样式（中文由 Georgia 回退字体显示）。
+  - 右 `.hero-info`：`display:flex;flex-direction:column;gap:8px;padding-left:28px;padding-bottom:1px;border-left:1px solid rgba(255,253,248,.15)`；实测盒 (781.19,134.5,496.81×84.28)，内容区 x=810.19..1278（宽 467.81）。内部两枚 `.hero-field`，各高 37.64，上下间距 8：
+    - 标签 `.hero-field > span`：`display:block;margin-bottom:1px;font-size:11px;font-weight:500;line-height:1.5;letter-spacing:.1em;color:rgba(255,253,248,.66)`；文本固定「Base URL」「认证 Key」。
+    - 值 `.hero-field code`：`display:block;font-family:"SF Mono",ui-monospace,Menlo,monospace;font-size:13px;font-weight:400;line-height:1.55;color:#fffdf8;overflow-wrap:anywhere`。字段1 标签 y134.5..151、值 y152..172.14；字段2（认证 Key）标签 y180.14..196.64、值 y197.64..217.78。
+- `.hero-slots`（可选槽位，容器 `#heroSlots`，无槽位时整个 `hidden`）：`display:grid;grid-template-columns:188px minmax(0,1fr);gap:16px;align-items:start;margin-top:16px;padding-top:12px;border-top:1px solid rgba(255,253,248,.13)`；实测盒 (162,234.78,1116×50)。左 `.slots-heading` 宽188：`strong`「可选槽位」12.5px/1.5/600、`rgba(255,253,248,.90)`；`small`「已设置才同步替换」`display:block;margin-top:1px`，11.5px/1.5/400、`rgba(255,253,248,.62)`。右 `.slots-grid` 实测 (366,247.78,912×35.64)：`display:grid;grid-template-columns:repeat(auto-fit,minmax(205px,1fr));gap:10px 24px;min-width:0`；3 槽位时每列宽 288，x=366 / 678 / 990。每个 `.slot`：`.slot-key` block、等宽 10.5px / 1.55 / 400 / `letter-spacing:.01em`（0.105px）/ `rgba(255,253,248,.65)`；`.slot-value` block、等宽 12.5px / 1.55 / 400 / `#fffdf8`；两者 `overflow-wrap:anywhere`。示例键：`ANTHROPIC_DEFAULT_OPUS_MODEL`、`ANTHROPIC_DEFAULT_SONNET_MODEL`、`CLAUDE_CODE_SUBAGENT_MODEL`。槽位多时自动换行，行距 10、列距 24。
+- 卡片实高随内容变化：默认演示数据为 226.78px（padding 22+20+内容 184.78）。空态（主模型/地址/认证均为未设置、无槽位）时 `.hero-grid` 仍保留两列骨架，槽位容器隐藏；卡片高度由内容决定，不小于 214px。**hero 为只读展示，无输入控件、无 hover 态。**
+
+### 2.4 工作台头部 `.wb-head`
+
+- 盒：`display:flex;align-items:center;justify-content:space-between;gap:16px;padding:15px 24px 14px 28px`；实测 (131,323.78,1178×76.14)，内容 x159..1285。
+- 左侧标题组（宽 ≈267.89）：
+  - `h2#workbenchHeading`「供应商与模型」：`margin:0;font-size:19px;font-weight:700;line-height:1.35;letter-spacing:.005em;color:var(--fg)`；实测 y338.78..364.42、行高25.65、字距0.095。
+  - `p`「选择供应商与模型，再检测或应用到 Claude。」：`margin:2px 0 0;font-size:13px;font-weight:400;line-height:1.5;color:var(--muted)`；实测 y366.42..385.92。
+- `#addProviderBtn`：`.btn.btn-soft`，实测 (1155, 340.34, 130×44)。内容 `[i-plus 18] + 8px + 「新增供应商」`；14px/1/650，`padding:0 16px`，圆角16，底 `#f7eee0`，边 1px `#eee4d7`，字 `--fg-2`。检测中禁用（opacity .42）。
+
+### 2.5 工作台三栏 `.wb-grid`
+
+- 盒：`display:grid; grid-template-columns:286px 318px minmax(0,1fr); border-top:1px solid var(--border-soft)`；实测 (131,399.92,1178×342.75)，顶边线占据 y399.92..400.92。三栏等高于 341.75（由供应商栏内容决定）。第 2、3 栏 `.column + .column { border-left:1px solid var(--border-soft) }`，竖线分别落在 x=417、x=735。
+- `.column`：`min-width:0;display:flex;flex-direction:column;padding:17px 24px 16px`。
+
+| 栏 | 盒 (x, y, w×h) | padding | 内容区 (x..right, 宽) | 顶边线/左分隔线 |
+| --- | --- | --- | --- | --- |
+| 供应商 `.providers-col` | (131, 400.92, 286×341.75) | 上17 右24 下16 左28 | x159..393，宽234 | 无左线 |
+| 模型 `.models-col` | (417, 400.92, 318×341.75) | 17 24 16 24 | x442..711，宽269 | 左线 x417 |
+| 连接档案 `.details-col` | (735, 400.92, 574×341.75) | 17 28 16 24 | x760..1281，宽521 | 左线 x735 |
+
+#### 2.5.1 列头 `.col-head`（三栏共用）
+
+- `display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:22px;margin-bottom:10px`。设计稿中 `h3.col-title` 保留浏览器默认上下 margin 12.5px，因此列头实测高 **43.75px**、y=417.92..461.67；再加 margin-bottom 10px，列表首行顶从 y=471.67 开始（列表容器因 padding2/margin−2 盒顶在 469.67）。原生实现请保留 43.75px 的列头占位与 10px 下间距，保证三栏首行对齐。
+- `.col-title`：`margin:12.5px 0;font-size:12.5px;font-weight:700;line-height:1.5;letter-spacing:.07em;color:var(--fg-2)`；文本依次「供应商列表」「模型列表」「连接档案」，实测 y430.42..449.17。
+- `.col-count`：等宽 `font-size:11.5px;line-height:1.5;color:var(--muted);white-space:nowrap`；内容 `${n} 家` / `${n} 个` 或 `—`；实测 x370..393（右对齐）、y431.17。
+- 第三栏 `.readonly-tag`：`display:inline-flex;align-items:center;gap:5px;font-size:11.5px;font-weight:500;letter-spacing:.03em;color:var(--muted)`；`[i-lock 13×13]` + 「只读」；实测 (1239.3,430.89,41.7×17.81)。
+
+#### 2.5.2 供应商栏：列表、行、头像、勾选、底部操作
+
+- `.provider-list`（`#providerList`，`role="listbox" aria-label="供应商列表"`）：`display:flex;flex-direction:column;gap:6px;min-height:0;overflow-y:auto;padding:2px;margin:-2px;scrollbar-width:thin;scrollbar-color:var(--border) transparent;flex:1 0 auto;max-height:204px`。3 条时实测盒 (157,469.67,238×196)，首行顶 y471.67；超过 3 条（4×60+3×6+4=262>204）在列表内滚动，最多显示约 3.2 行；**不撑高工作台**。padding2/margin−2 用于避免焦点环被滚动容器裁切。
+- `.provider-row`（`button role="option"`）：`appearance:none;width:100%;min-height:60px;display:flex;align-items:center;gap:11px;padding:9px 11px;border:1px solid transparent;border-radius:16px;background:transparent;color:var(--fg);text-align:left`；实测行宽 234、高 60；三条 y=471.67 / 537.67 / 603.67（行距 6）。内部由左至右：
+  1. `.provider-avatar` 36×36（首行 x171 y483.67）：`display:grid;place-items:center;flex:0 0 auto;border-radius:12px;border:1px solid var(--border-soft);background:var(--bg);color:var(--fg-2);font-size:13.5px;font-weight:700;line-height:1`。**未选中**：底 `#fbf6ee`、边 `#eee4d7`、字 `#4c4037`；**选中**：底 `--fg` `#201914`、边 `--fg`、字 `--surface` `#fffdf8`。
+  2. `.provider-body`（`flex:1 1 auto;min-width:0`，实测 x218..350 宽132）：`.provider-name` block，14.5px / 1.4（20.3px）/ 650 / `--fg`，`overflow-wrap:anywhere`；`.provider-meta` block，`margin-top:1px`，11.5px / 1.45（16.675px）/ 400 / `--muted`，内容 `${models.length} 个模型`。行 hover 或选中时 meta 改 `--fg-2`。
+  3. `.row-check` 20×20（首行 x361 y491.67）：`display:grid;place-items:center;flex:0 0 auto;border-radius:50%;border:1.5px solid var(--border);color:transparent`。未选中：空心圆、边框 `--border`、内部 `#i-check` 12×12 透明不可见；行 hover 时边框 `--muted`。选中：底 `--fg`、边 `--fg`、字 `--surface`（白色勾可见）；`.row-check .icon { width:12px;height:12px;stroke-width:2.4 }`。注：Chrome 在 DPR1 把 1.5px 边框折算显示为 1px；设计值为 1.5px，原生可按 1.5px 绘制。
+- 列表为空（无供应商）：`#providerList` 内渲染 `.empty-state`，样式见 §2.5.4。
+- `.library-actions`：`display:flex;align-items:center;gap:2px;margin-top:10px;padding-top:8px;border-top:1px solid var(--border-soft)`；实测 (159,673.67,234×53)。内含：
+  - `#editProviderBtn`「编辑」、`#deleteProviderBtn`「删除」：`.btn.btn-ghost.btn-small`，各 70×44，y682.67；编辑 x159..229，删除 x231..301。`min-height:44px;padding:0 10px;border-radius:10px;font-size:13px;font-weight:650;gap:6px;border:1px solid transparent;background:transparent;color:var(--fg-2)`；图标 `[i-pencil]/[i-trash]` 16×16。无供应商或检测中禁用。
+  - `.library-hint`：`margin-left:auto;font-size:11px;line-height:1.4;color:var(--muted);white-space:nowrap`，文本「双击可编辑」；实测 x338..393、y696.97（与按钮垂直居中）。≤1120px 时隐藏。
+
+#### 2.5.3 模型栏
+
+- `.model-list`（`#modelList`，`role="listbox" aria-label="所选供应商的模型列表"`）：`display:flex;flex-direction:column;gap:6px;min-height:0;overflow-y:auto;padding:2px;margin:-2px;scrollbar-width:thin;scrollbar-color:var(--border) transparent;max-height:214px`；3 条实测 (440,469.67,273×148)，首行 y471.67；超出时在列表内滚动（214px 上限）。
+- `.model-row`（`button role="option"`）：`appearance:none;width:100%;min-height:44px;display:flex;align-items:center;gap:10px;padding:8px 11px;border:1px solid transparent;border-radius:13px;background:transparent;color:var(--fg-2);text-align:left`；实测三条各 269×44，y=471.67 / 521.67 / 571.67。
+  - `.model-id`：`flex:1 1 auto;min-width:0;font-family:var(--font-mono);font-size:12.5px;line-height:1.5;letter-spacing:-.01em;overflow-wrap:anywhere`；实测 x454..671、宽217、字距 -0.125px。**颜色继承行**：未选中 `--fg-2`，hover `--fg`，选中 `--fg`。
+  - `.row-check`：模型行缩小为 18×18，内部勾 11×11；实测首行 x681 y484.67。选中时同为深底白勾；未选中空心边 `--border`；**模型行 hover 不改勾圈边框**（仍 `--border`）；点击/选中不改变模型名称字重（始终 400，只靠颜色、暖底与勾标记区分）。
+  - 行状态：默认透明底、透明边、字 `--fg-2`；hover（非禁用）底 `#f7efe1`、字 `--fg`、边保持透明；选中底 `--surface-warm #f1e3cf`、边 `--border #ded2c3`、字 `--fg`。选中行再次 hover 时因 `.model-row:hover:not(:disabled)` 特异性更高，底色被临时提亮为 `#f7efe1`，选中边框仍保留；移开后回到暖底。
+
+#### 2.5.4 空态 `.empty-state`（两列表共用；连接档案无供应商时也用同款）
+
+- `flex:1 1 auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;min-height:132px;padding:16px 8px;text-align:center;color:var(--muted)`。结构 `[.icon 24×24，margin-bottom:4px，color muted] + strong + span`；`strong { font-size:13px;font-weight:650;color:var(--fg-2) }`；`span { font-size:12px;line-height:1.55;color:var(--muted);overflow-wrap:anywhere }`。图标均为 `#i-inbox`。文案见 §4.4。
+
+### 2.6 连接档案（`.details-col` → `#providerDetails`）
+
+- 头部 `.detail-headline`：`display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px`；实测 (760,471.67,521×43.14)。
+  - 左块：`.detail-label` block「名称」，`margin-bottom:1px;font-size:11px;font-weight:400;line-height:1.5;letter-spacing:.08em;color:var(--muted)`（实测 y471.67..488.17、字距0.88）；`h4.detail-name`：`margin:0;font-size:19px;font-weight:700;line-height:1.35;color:var(--fg);overflow-wrap:anywhere`（实测 y489.17..514.81、宽95、行高25.65）。
+  - 右块 `.id-chip`：`flex:0 0 auto;margin-top:2px;padding:3px 10px;border-radius:9999px;background:var(--bg);border:1px solid var(--border-soft);color:var(--fg-2);font-family:var(--font-mono);font-size:11px;line-height:1.5;white-space:nowrap`；文本 `供应商 ID · ${id}`；实测 (1182,473.67,99×24.5)，右贴 1281。
+- 字段列表 `dl.detail-list`：`display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 22px;margin:0`；实测 (760,526.81,521×188.48)，两列各 249.5，列距 22 → 右列 x=1031.5。`.detail-item { min-width:0 }`；`.detail-item.wide { grid-column:1 / -1 }`。
+  - `dt`：`margin-bottom:2px;font-size:11px;font-weight:500;line-height:1.5;letter-spacing:.06em;color:var(--muted)`（行高16.5、字距0.66）。
+  - `dd`：`margin:0;font-size:13.5px;font-weight:400;line-height:1.55;color:var(--fg);overflow-wrap:anywhere`（行高20.925）。
+  - `dd code`：等宽 `font-size:12px;font-weight:400;line-height:1.6;letter-spacing:-.01em;color:var(--fg);overflow-wrap:anywhere`（行高19.2、字距-0.12，inline）。
+  - `.detail-note`：`color:var(--fg-2)`（继承13.5/1.55）。
+  - `.inline-tag`：`display:inline-block;margin-left:6px;padding:1px 7px;border-radius:6px;background:var(--bg);border:1px solid var(--border-soft);font-size:11px;font-weight:500;line-height:1.6;color:var(--fg-2);white-space:nowrap`。
+- 实测各字段（演示选中「主力工作台」；右列 = 左列 x+271.5）：
+
+| # | 字段（标签原文） | 排布 | 盒位置（dt / dd） | 值内容与空值规则（原型 `renderDetails`） |
+| --- | --- | --- | --- | --- |
+| 1 | （头部）`名称` | headline 左 | label y471.67..488.17；h4 y489.17..514.81 | `h4.detail-name = p.name`。原型对空名不设回退（直接渲染空串）；真实库名称必填 1–80 字，异常空值建议显示「未设置」。字 19/700/1.35 fg。 |
+| 2 | `供应商 ID · {id}`（头部右胶囊） | headline 右 | chip (1182,473.67,99×24.5) | `供应商 ID · ${p.id}`，id 为整数（演示 `1`）；等宽11/1.5 fg-2。 |
+| 3 | `Base URL` | wide 第1行 | dt (760,526.81,521×16.5)；dd (760,545.31,521×21.19)；code 行内 | `code = esc(p.base_url)` 原样（演示 `https://api.example.com/anthropic`）。空串原型无回退，建议真实产品空值显示「未设置」。等宽12/1.6 fg，可任意断行。 |
+| 4 | `Messages 端点` | wide 第2行 | dt (760,576.5,521×16.5)；dd (760,595,521×21.19) | `code = messagesEndpoint(p.base_url) = base_url.replace(/\/+$/,'') + '/v1/messages'`（仅去末尾斜杠，不改大小写；演示 `https://api.example.com/anthropic/v1/messages`）。空 base 在原型会得到 `/v1/messages`（无回退）；真实 Base URL 必填。等宽12/1.6 fg。 |
+| 5 | `认证方式` | 半栏 左列 | dt (760,626.19,249.5×16.5)；dd (760,644.69,249.5×20.92) | `auth === 'bearer'` → `Bearer 认证（AUTH_TOKEN）`；其余 → `API Key 认证（x-api-key）`。普通文本 13.5/1.55 fg。 |
+| 6 | `API Key` | 半栏 右列 | dt (1031.5,626.19,249.5×16.5)；dd (1031.5,644.69,249.5×21.19) | `code = maskKey(p.api_key)`：无 Key → `（未设置）`；长度<20 或含控制字符 → `***************`（15 个星号）；否则取前 10 个 Unicode 码点 + `***************`（15 个星号）。演示 `sk-ant-dem***************`。等宽12/1.6 fg。**永不显示明文。** |
+| 7 | `模型列表地址` | wide 末行（原型） | dt (760,675.88,521×16.5)；dd (760,694.38,521×20.92) | `p.models_url` 非空 → `code = ${p.models_url}/models` + 紧跟 `span.inline-tag` 文本 `OpenAI 兼容`（margin-left 6px）；为空/null → `span.detail-note` 文本 `未单独设置（沿用主 Base URL 的 /v1/models）`（实测行内文本宽294.05、字距普通、fg-2）。存储的 `models_url` 是去掉末尾 `/models` 与斜杠后的基址；显示时统一追加 `/models`。 |
+| 8 | **`模型数`（原型缺失，必须补）** | 建议半栏左列，位于 #6 之后、#7 之前 | 原型无。建议 dt 样式同 #5（11/500/1.5/.06em muted，mb2）；dd 13.5/1.55 fg | 真实值 `p.models.len()` 十进制整数（演示数据为 `3`；无模型显示 `0`）。补齐后 #7 整体下移约 49.7px，列表底约 715.3→765，栏高随行扩至约 391。 |
+
+- `#providerDetails` 总盒 (760,471.67,521×243.63)。无供应商时整块替换为 `.empty-state`（见 §4.4）；有供应商但模型为空时仍显示档案，「模型数」显示 0，模型列表显示空态。
+
+### 2.7 底部操作台 `.command-deck`
+
+- 盒：`display:flex;align-items:center;gap:22px;padding:14px 24px 14px 28px;border-top:1px solid var(--border-soft);background:color-mix(in oklab, var(--bg) 72%, var(--surface))` → 底 `#fcf8f1`；实测 (131,742.67,1178×95.13)，内容区 x159..1285，垂直中心 y796.94。
+- 左 `.status-stack`：`flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:4px`；实测 (159,757.67,587.73×66.13)。三行 `.status-line`：`display:flex;align-items:flex-start;gap:8px;margin:0;font-size:12.5px;line-height:1.55;color:var(--fg-2)`；每行图标 `.icon` 15×15、`margin-top:2px`、`color:var(--muted)`、`flex:0 0 auto`；文本起点 x=182（159+15+8）。三行 y 与文本：
+  1. `#guardLine.status-line.is-primary`：`font-weight:600;color:var(--fg)`；y757.67..777.05；默认演示文本「运行中 Claude 会话：空闲（未检测到正在运行的 Claude 会话）」（宽363.44）。图标 `#i-shield` + `tone-success` → 实测色 `#466f41`。
+  2. `#lastSwitchLine.status-line`：y781.05..800.42；默认「上次切换：主力工作台 / claude-sonnet-5-5（2026-12-18 14:32:08）」（宽396.22）；图标 `#i-history`，muted。
+  3. `#checkLine.status-line`（`role="status" aria-live="polite"`）：y804.42..823.8；默认「Key 检测：尚未检测。选择供应商与模型后点击“测试所选 Key”。」（宽359.77）；图标 `#i-key`，muted；span `#checkText` 无 tone 类。三行之间各 4px。文本超长自动换行，撑高状态带（deck 随之增高）；实际产品须允许长告警/长端点换行，不截断。
+- 右 `.deck-actions`：`flex:0 0 auto;display:flex;align-items:center;gap:8px`；实测 (768.73,767.73,516.27×46)。`.deck-actions .btn { padding-left:14px;padding-right:14px }`、`.deck-actions .btn-primary { min-height:46px;padding-left:20px;padding-right:20px }`。三按钮自左至右：
+
+| 按钮 | 类 | 实测盒 (x,y,w×h) | 内容顺序与样式 |
+| --- | --- | --- | --- |
+| `#undoBtn`「撤销上次切换」 | `.btn.btn-ghost` | (768.73, 768.73, 140×44) | `[i-undo 18×18] + 8px + 文字`；圆角16，透明底/透明边（1px），color `--fg-2`，14px/1/650，padding 左右14。 |
+| `#testBtn`「测试所选 Key」 | `.btn.btn-outline` | (916.73, 768.73, 141.91×44) | `[i-key 18×18] + 8px + 文字`；底 `#fffdf8`、边 1px `#b0a598`、字 `--fg`。检测中见 §4.9（变 `.btn-soft`、隐藏钥匙换 x 图标、宽112）。 |
+| `#applyBtn`「应用所选模型到 Claude」 | `.btn.btn-primary` | (1066.64, 767.73, 218.36×46) | 文本（150.36）+ 8px + `[i-arrow 18×18]`（箭头在右）；底 `--accent` `#9b5b32`、边同色、字 `#fff`、圆角16、padding 左右20、min-height46、投影 `rgba(155,91,50,.90) 0 12px 24px -14px`。`#applyLabel` 文本固定。 |
+
+### 2.8 toast（`.toast#toast`）
+
+- 位置：`position:fixed; z-index:60; left:50%; bottom:24px; transform:translateX(-50%)`；宽度 `width:max-content; max-width:min(780px, calc(100vw - 32px))`；居中悬浮在视口底部，位于 `.app` 之后、`<dialog>` 之前；不参与布局，不挤压卡片；打开模态时被顶层遮罩压暗。≤720px 时 bottom:16px。
+- 外观：`display:flex;align-items:flex-start;gap:10px;padding:12px 10px 12px 16px;border-radius:16px;background:var(--fg) #201914;color:var(--surface) #fffdf8;box-shadow:var(--elev-raised);font-size:13.5px;line-height:1.6`（行高21.6）。无边框。`role="status" aria-live="polite"`。
+- 子项：
+  - 图标 `.toast > .icon`：18×18，`margin-top:2px`，color `--surface-warm #f1e3cf`；按 tone 映射 `#use`（见 §4.7）。
+  - 文本 `.toast-text`：`flex:1 1 auto;min-width:0;overflow-wrap:anywhere`。
+  - 关闭 `#toastClose.toast-close`：44×44、`margin:-10px -4px -10px 0`（实测相对 toast 右上溢出 2px 水平、2px 垂直内缩）、`display:grid;place-items:center;border:none;border-radius:10px;background:transparent;color:rgba(255,253,248,.72)`；内含 `[i-x]` 16×16；hover 底 `rgba(255,253,248,.12)` 字 `#fffdf8`；`aria-label="关闭提示"`。
+- 动效：`animation:toastIn var(--motion-base) var(--ease-standard)`（240ms）；`@keyframes toastIn { from{opacity:0;transform:translate(-50%,8px)} to{opacity:1;transform:translate(-50%,0)} }`。每次 `showToast` 重置动画（设 `animation:none` 强制重排再清空）。
+- 实测（1440×1000，单行，字体度量相关）：高恒为 **48px**，底 y=976（≥ bottom 24）；信息提示刷新 (479.65,928,480.71×48)，内容文本宽376.7、图标 (495.65,942,18×18)、关闭钮 (910.35,930,44×44)；「已取消 Key 检测。」宽216.19；「Key 可用…」宽445.5；应用成功长句宽681.09（未触及780上限）；422px 左右时文本自动换行增高。短时显示：`tone === 'error' ? 8000ms : 5600ms` 后自动隐藏；新 toast 覆盖旧计时与文本；点关闭或按 Esc 隐藏。on copy feedback 不是 toast，是按钮内「已复制」1600ms。
+
+### 2.9 模态 `dialog.modal#modal`
+
+- 原生 `<dialog>` 顶层居中；`width:min(464px, calc(100vw - 32px)); padding:0; border:1px solid var(--border-soft); border-radius:24px; background:var(--surface) #fffdf8; color:var(--fg); box-shadow:var(--elev-raised)`。打开时 `showModal()`（不支持则退回 `open` 属性）；遮罩 `::backdrop` 为 `rgba(32,25,20,.52)` + `backdrop-filter:blur(3px)`。无关闭叉号；`aria-labelledby="modalTitle" aria-describedby="modalMessage"`；打开后聚焦动作区按钮：优先 `[data-autofocus]`，否则第一个按钮；Esc 由原生 dialog 关闭（删除确认的 `close` 事件按取消处理）。
+- 结构 `.modal-inner`：`padding:26px 26px 22px` → 内容宽 410px（实测删除模态：dialog (488,346,464×308)，inner (489,347,462×306) 内边距后内容 x515..925）。
+  - `.modal-icon`：44×44，`display:grid;place-items:center;margin-bottom:14px;border-radius:14px;background:var(--surface-warm);color:var(--fg-2)`；内部 `.icon` **21×21**。删除确认 `.modal.is-danger .modal-icon` 底 `#f8ebe7`、字 `--danger #b33a3a`，图标 `#i-trash`；其他提示图标 `#i-alert`、暖底 `#f1e3cf` 字 `#4c4037`。实测删除模态图标 (515,373,44×44)。
+  - `h2.modal-title#modalTitle`：`margin:0 0 8px;font-size:20px;font-weight:700;line-height:1.4;color:var(--fg);overflow-wrap:anywhere`；行高28；实测删除模态 (515,431,410×28)。
+  - `p.modal-message#modalMessage`：`margin:0;white-space:pre-line;font-size:14px;font-weight:400;line-height:1.75;color:var(--fg-2);overflow-wrap:anywhere`；行高24.5，`\n` 生效、空行成段；实测删除模态 (515,467,410×98)。
+  - `.modal-actions`：`display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:22px`；实测 (515,587,410×44)。按钮由 JS 创建 `button.btn + kind`（kind 缺省 `btn-soft`）：删除确认左「取消」`.btn.btn-soft` 62×44，右「确认删除」`.btn.btn-danger` 90×44；普通提示仅「知道了」`.btn.btn-primary` 84×44。所有按钮高44（primary 在 modal 中没有 deck 的46覆盖）、圆角16、padding 左右16（primary 为左右20）、14px/1/650；危险底 `--danger #b33a3a` 字 `#fff` 边同色；柔底 `#f7eee0` 字 `#4c4037` 边 `#eee4d7`；主底 `#9b5b32` 白字带主按钮投影。非危险提示模态实测（校验失败）：dialog (488,382.75,464×234.5)，icon (515,409.75,44×44)，title y467.75，message y503.75，按钮「知道了」(841,550.25,84×44)。模态高度随正文行数变化，始终视口居中。
+
+### 2.10 响应式断点（参考；验收视口为 1440×1000）
+
+设计稿保留桌面比例、小屏重排，不把三栏硬挤。若原生窗口可缩放，按同规则适配：
+- `≤1120px`：`.app` 宽 `calc(100% - 48px)`、padding-top 18；三栏 `252px 278px minmax(0,1fr)`；供应商栏 padding `17px 18px 16px 22px`、模型栏 `17px 18px 16px 20px`、详情栏 `17px 22px 16px 20px`；操作台 padding 左右 22/20、gap14；deck 按钮左右 padding 11（主按钮16）；`.library-hint{display:none}`；hero-grid gap26、hero-info padding-left22、current-card padding 左右28；editor-body 左右26、editor-hero 左右28、editor-footer 左右26；表单 `162px minmax(0,1fr)` gap22；models-layout 侧栏 236px。
+- `≤980px`：`.app` 宽 `calc(100% - 32px)`、padding-top16；topbar 可换行；hero-grid 单列 gap16，hero-info 改 `padding-left:0;padding-top:12px;border-left:none;border-top:1px solid rgba(255,253,248,.15)`；hero-slots 单列 gap8；wb-grid 两列 `1fr 1fr`，详情栏跨两列 `grid-column:1/-1`、`border-left:none;border-top:1px solid var(--border-soft)`，左右 padding24；command-deck 可换行、顶部对齐，status-stack 占整行，deck-actions 整行右对齐；form-section 单列 gap14、section-intro p max-width560；editor-footer 可换行、editor-buttons margin-left auto。
+- `≤720px`：brand-name 18px；topbar-actions 整行宽，session-badge 参与拉伸居中；current-card padding 22 22 20；wb-head 纵向、padding 18 20 14；wb-grid 单列；column padding 18 20；模型栏 `border-left:none;border-top:1px solid var(--border-soft)`；两列表 max-height260px；library-hint 恢复显示；command-deck padding16 20 gap14，deck-actions 换行铺满，按钮可伸缩，主按钮 `flex-basis:100%; order:-1`（独占首行）；editor-hero padding22 20、editor-body 左右20、editor-footer padding16 20；name-url / auth-key / models-layout 全部单列；editor-buttons 整行宽、按钮等分伸展；toast bottom16。
+- `prefers-reduced-motion: reduce`：所有元素 `animation-duration:.01ms!important; transition-duration:.01ms!important`。
+
+## 3. 编辑页几何与滚动（1440 × 1000）
+
+### 3.1 页面切换与滚动关系
+
+- **同窗口切页，不是路由/新窗口**：点「新增供应商」或对已有供应商点「编辑」/双击行（检测中禁止）→ `#mainPage` 加 `hidden`（`display:none!important`），`#editPage` 去掉 `hidden` 显示；顶部 `.topbar`（品牌、会话徽标、刷新）原样保留在编辑页上方；`<dialog>`、`.toast` 仍是页面级固定浮层。
+- 进入时 `openEditor(provider)`：清掉旧的 copy/fetch 计时器与 fetching 状态；重置错误区与拉取状态；写入标题/回填/提示；`requestAnimationFrame` 后聚焦 `#editName` 并 `select()` 全选。此时是**脚本聚焦**，Chrome 不认为 `:focus-visible`，所以初始姓名框无焦点环（见 §5.5）；键盘 Tab 进入控件时才出现焦点环。
+- **文档流滚动，footer 不吸底**：新编辑器卡片实测 `#editPage`/`.editor-card` 盒 (130,78,1180×817.23)，底 y=895.23；`.app` 高 915.23（含上下 padding 18+20），文档 `scrollHeight=1000` → 在 1440×1000 **整页恰好完整可见、不滚动**（`scrollY=0`）。窗口更矮时由整个文档纵向滚动：顶栏、editor-hero、三节表单、footer 一起滚，没有内部固定页脚；`#editPage` 自身 `overflow` 可见；卡片 `overflow:hidden` 仅裁圆角/光环。内部滚动只发生在 textarea 自身（可 `resize:vertical`，滚动条细、滑块 `--border` 透明轨道）。
+- 失败内联提示出现只把 `.editor-note` 下推约 13px，footer 高度在新数据下仍 71px；多行长错误/更长标题会增高文档。toast 固定 `bottom:24` 不受滚动影响；modal 顶层固定居中。滚动到卡片底部时 `.editor-footer` 实测仍在 (131,823.23,1178×71)。
+- 退出：取消按钮 `#cancelEditBtn`（或保存成功）→ 隐藏编辑页、恢复主页面、清空 `#editKey` 与错误；`renderMain()` 后把焦点还给选中的供应商行（无选中行则 `#addProviderBtn`）。手动滚到别处再返回，`scrollY` 归 0（主页面不滚动）。拉取进行中「取消」按钮 disabled，`closeEditor()` 也有 `if(state.fetching) return` 防护。
+
+### 3.2 外壳 `.editor-card` 与深色标题区 `.editor-hero`
+
+- `.editor-card`：`overflow:hidden;border:1px solid var(--border-soft);border-radius:24px;background:var(--surface);box-shadow:0 26px 60px -42px rgba(32,25,20,.36)`。实测 (130,78,1180×817.23)。左/右/下边框内缘 x=131/1309、底894.23。
+- `.editor-hero`：`position:relative;isolation:isolate;overflow:hidden;padding:17px 32px 15px;color:var(--surface);background:编辑页 hero 渐变（§1.4-B）`。实测 (131,79,1178×127.19)，内容 x163..1277、宽1114；`::before` 光环（390×390、right:-110、top:-190、两圈）在 z0，直接子元素 z1。
+
+| 子元素 | 盒 (x, y, w×h) | 排版与样式 |
+| --- | --- | --- |
+| `.hero-eyebrow` | (163, 96, 1114×22.5)；生效 `margin-bottom:8px` | 同主界面 eyebrow 12.5/650/1.4 `ls:.1em` surface88%，18×1.5 短横；文本「供应商与模型」；内嵌 `.readonly-pill` 文案 **「资料编辑」**（同款半透明胶囊，实测 x285.5、宽67.53、高22.5） |
+| `h1.editor-title#editorTitle` | (163, 126.5, 920×38.09) | `margin:0;max-width:920px;font-size:clamp(24px,2.1vw,30px);font-weight:700;line-height:1.27;letter-spacing:-.01em;color:#fffdf8;overflow-wrap:anywhere`。1440 下 2.1vw→封顶 **30px**，行高38.1，字距 -0.3px；无衬线（`--font-body`）。新增：「新增供应商」；编辑：`编辑供应商：${provider.name}` |
+| `p.editor-lead` | (163, 169.59, 620×21.59) | `max-width:620px;margin:5px 0 0;font-size:13.5px;font-weight:400;line-height:1.6;color:rgba(255,253,248,.78)`；文案「更新连接信息与模型目录。保存只写入本工具的供应商库，不会改动 Claude 配置。」 |
+
+- hero 顶 79+17=96（eyebrow 顶），eyebrow 底 118.5 + 8 → title 顶126.5，title 底164.59 + margin-top5 → lead 顶169.59，lead 底191.19 + 15 padding-bottom → 表单顶 **206.19**。整高127.19。
+
+### 3.3 表单三节 `.editor-body` / `.form-section`
+
+- `#providerForm` 实测 (131,206.19,1178×688.05)，底894.23。`.editor-body { padding:0 32px }` 实测 (131,206.19,1178×617.05) → 内部宽1114、x163..1277。`.editor-body > .form-section:first-child { border-top:none; padding-top:17px }`。
+- `.form-section`：`display:grid;grid-template-columns:184px minmax(0,1fr);gap:28px;padding:15px 0;border-top:1px solid var(--border-soft)`。左说明列 x163 宽184；右字段列 x375..1277 宽 **902**（184+28 gap 后 x=375）。第 2、3 节顶边的 1px 分隔线横贯整个 1114 内容宽（x163..1277）。
+
+| 节 | 盒 (x, y, w×h) | `.section-num` 文本/实测 | `h3`（17px/700/1.4）实测 | 说明 `p`（12.5px/400/1.65=20.625px，muted，margin-top5） | 右侧 `.fields` |
+| --- | --- | --- | --- | --- | --- |
+| 01 连接信息 | (163, 206.19, 1114×232.63) | `01`；(163,231.44,34.33×16.5) | 「连接信息」(163,251.94,184×23.8) | 「给供应商起个名字，并填写 Claude Code 要访问的兼容地址。」(163,280.73,184×61.88，3行) | `.fields` (375,223.19,902×200.63)：首行 name+url 高93.81，gap13 → 第二行模型列表地址高93.81，底423.81 |
+| 02 认证凭据 | (163, 438.81, 1114×150.42) | `02`；(163,463.06,34.33×16.5) | 「认证凭据」(163,483.56,184×23.8) | 「按供应商的 Anthropic 兼容文档，选择认证方式并填写对应凭据。」(163,512.36,184×61.88，3行) | `.fields` (375,454.81,902×119.42)：单行 auth+key 高119.42，底574.23 |
+| 03 模型目录 | (163, 589.23, 1114×234) | `03`；(163,613.48,34.33×16.5) | 「模型目录」(163,633.98,184×23.8) | 「手动维护，或从供应商接口拉取列表。第一行模型将作为该供应商的默认选择。」(163,662.78,184×61.88，3行) | `.fields` (375,605.23,902×203)：models-layout 高203，底808.23 |
+
+- `.section-num`：`display:inline-flex;align-items:center;gap:8px;margin-bottom:4px;font-family:var(--font-mono);font-size:11px;font-weight:400;line-height:1.5;letter-spacing:.06em;color:var(--muted)`；`::before {content:"";width:14px;height:1px;background:var(--border)}`。编号与标题靠字重/留白分层，不用衬线。
+- `.section-intro h3 {margin:0;font-size:17px;font-weight:700;line-height:1.4;color:var(--fg)}`；`.section-intro p {margin:5px 0 0;font-size:12.5px;line-height:1.65;color:var(--muted)}`。说明列宽仅184，故三节说明均折 3 行；右侧字段列宽 902 从 y223.19 开始，高过左列顶部，不要按左列标题顶对齐右列。
+
+### 3.4 字段、输入框、标签、提示（第 01 / 02 节）
+
+- 通用：`.fields {display:grid;gap:13px;min-width:0}`；`.field-row {display:grid;gap:16px;min-width:0}`；`.field {min-width:0}`。
+  - `.field-row.name-url {grid-template-columns:minmax(170px,.58fr) minmax(0,1.42fr)}`：902 宽下实测姓名 **256.94**（x375..631.94）+16 gap + Base URL **629.06**（x647.94..1277）。
+  - `.field-row.auth-key {grid-template-columns:264px minmax(0,1fr);align-items:start}`：认证方式 **264**（x375..639）+16 gap + API Key **622**（x655..1277）。
+- `.field-label`：`display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:22px;margin-bottom:5px`；内部 `label`/`.label-text`：`font-size:13px;font-weight:650;line-height:1.5;color:var(--fg)`（行高19.5）。普通字段标签带 y=字段顶，高22；**认证凭据行的两个标签带** `.field-row.auth-key .field-label { min-height:44px; margin-bottom:3px }`（实测 44 高，文字在其中垂直居中 y467.06..486.56），给右侧复制按钮留同高行，使两个输入框顶对齐 y501.81。
+- 输入框 `.input`：`display:block;width:100%;height:44px;padding:0 14px;border:1px solid var(--border);border-radius:13px;background:color-mix(in oklab, var(--bg) 48%, var(--surface)) #fdfaf3;color:var(--fg);font-family:var(--font-body);font-size:14px;font-weight:400;line-height:1.5;transition:border-color/box-shadow/background 150ms ease-standard`。`::placeholder {color:var(--muted);opacity:1}`。
+  - `.input.mono {font-family:var(--font-mono);font-size:13px;letter-spacing:-.01em}`（实测13px、行高19.5、字距-0.13px）。
+  - `.input.secret {font-family:var(--font-mono);letter-spacing:.02em}`（**字号仍14px**，行高21，字距0.28px）；`.input.secret.is-masked {color:var(--fg-2)}`。
+- 下拉 `.select-wrap {position:relative}`；`.select {appearance:none;display:block;width:100%;height:44px;padding:0 38px 0 14px;border:1px solid var(--border);border-radius:13px;background:#fdfaf3;color:var(--fg);font-family:var(--font-body);font-size:14px;line-height:1.5;cursor:pointer}`；`.select-wrap .icon {position:absolute;right:13px;top:50%;width:16px;height:16px;margin-top:-8px;color:var(--muted);pointer-events:none}`，使用 `#i-chevron`。实测 `#editAuth` (375,501.81,264×44)，chevron (610,515.81,16×16)。选项文本：value `bearer` →「Bearer 认证（AUTH_TOKEN）」；value `apikey` →「API Key 认证（x-api-key）」。新增默认 `bearer`；编辑回填真实值。
+- 文本域 `.textarea`：`display:block;width:100%;height:176px;padding:11px 14px;resize:vertical;border:1px solid var(--border);border-radius:13px;background:#fdfaf3;color:var(--fg);font-family:var(--font-mono);font-size:13px;font-weight:400;line-height:1.7;letter-spacing:-.01em;scrollbar-width:thin;scrollbar-color:var(--border) transparent`；实测 `#editModels` (375,632.23,614×176)，行高22.1、字距-0.13px。placeholder 为三行（见 §4.10），显示为 muted。
+- `.field-hint`：`margin:4px 0 0;font-size:12px;font-weight:400;line-height:1.55;color:var(--muted);overflow-wrap:anywhere`（行高18.6）；`.field-hint.key-hint {color:var(--fg-2)}`；`.field-hint code {font-family:var(--font-mono);font-size:11.5px}`（继承行高约17.825）。
+
+逐字段实测（新增态为空、编辑态回填值见 §4.10）：
+
+| 字段 | 标签文本 | 控件实测盒 (x,y,w×h) / 类 | 占位符或回填 | 提示文案与位置 |
+| --- | --- | --- | --- | --- |
+| 01-1 供应商名称 | `供应商名称`（label for=editName，x375 y224.44） | `#editName.input` (375,250.19,256.94×44)，type=text，Inter14/21 | placeholder「例如：主力工作台」；新增空；编辑回填真实名称（演示「主力工作台」） | 无 hint |
+| 01-2 Base URL | `Base URL`（label for=editUrl，x647.94 y224.44） | `#editUrl.input.mono` (647.94,250.19,629.06×44)，type=url、inputmode=url、spellcheck=false，等宽13/19.5 | placeholder「https://api.example.com/anthropic」；编辑回填真实 base_url | `#editUrl + .field-hint` 实测 (647.94,298.19,629.06×18.81)：文本「勿以 `/v1` 结尾；Claude Code 会追加 `/v1/messages`。」其中两段反引号处为 `code` 等宽11.5px。 |
+| 01-3 模型列表地址 | `模型列表地址（OpenAI 兼容，可选）`（label for=editModelsUrl，x375 y331.25 w222.3） | `#editModelsUrl.input.mono` (375,357,902×44)，type=url、inputmode=url、等宽13 | placeholder「留空则沿用主 Base URL 的 /v1/models」；编辑回填 `models_url` 或空 | 紧邻 `.field-hint` 实测 (375,405,902×18.81)：「可填基址（如 `https://api.minimax.cn/v1`）或完整 `/v1/models`；只用于本工具拉取模型目录，不会写入 Claude 配置。」两段 `code` 等宽11.5px。字段整体盒 (375,330,902×93.81)。 |
+| 02-1 认证方式 | `认证方式`（label for=editAuth，x375 y467.06） | `.select-wrap > select#editAuth.select` (375,501.81,264×44)；chevron 绝对定位 | 两个 `<option>`；新增默认 Bearer；编辑回填 | 无 hint |
+| 02-2 API Key | `API Key`（label for=editKey，x655 y467.06） | `#editKey.input.secret` (655,501.81,622×44) | **新增**：class `input secret`、`type=password`、value 空、placeholder「粘贴 API Key 或 Token」。**编辑初始**：class `input secret is-masked`、`type=text`、value 为掩码串（如 `sk-ant-dem***************`，25字符）、字色 `--fg-2`。**聚焦瞬间（编辑态）**：清空 value、`type=password`、移除 `.is-masked`、字色回到 `--fg`，之后输入以圆点隐藏。 | `#keyHint.field-hint.key-hint` 实测 (655,549.81,622×18.59)，color `--fg-2`。新增：「必填：请粘贴 API Key；输入框为密码样式，不会显示明文。」编辑：「留空保留现有 Key」（聚焦后不变）。 |
+
+- 复制按钮 `#copyKeyBtn.btn.copy-btn`：仅编辑已有供应商时显示（`hidden=false`），新增 `hidden`。在 API Key 标签带右端：实测 (1183.375,454.8125,93.625×44)，右贴 1277；`min-height:44px;padding:0 11px;border-radius:10px;font-size:12px;font-weight:650;gap:6px;border:1px solid var(--border-soft);background:var(--bg) #fbf6ee;color:var(--fg-2)`；内容 `[i-copy 14×14] + 6px + span#copyKeyLabel「复制 Key」`；label 实测宽49.625、字距 normal。hover：底 `#f1e3cf`、边 `--border`、字 `--fg`。点击后加 `.is-copied`：字「已复制」、颜色见 §1.4-D（绿字绿边浅绿底），宽度缩为约 80、x≈1197；**1600ms 后**恢复「复制 Key」并移除类。拉取期间复制按钮仍可用且 `disabled=false`（始终针对已保存 Key；真实产品写系统剪贴板）。新增态不存在复制入口。
+- 输入框禁用（拉取进行中）：`opacity:.52;cursor:not-allowed;background:#fcf8f1`；边框保持 `--border`；见 §4.9/§4.10。
+- 表单 `novalidate autocomplete="off"`；实际校验由 JS 执行并弹错（§4.11），不依赖浏览器原生气泡。
+
+### 3.5 第 03 节右列：模型目录与拉取卡片
+
+- `.models-layout {display:grid;grid-template-columns:minmax(0,1fr) 272px;gap:16px;align-items:stretch}`，实测 (375,605.23,902×203)。
+  - 左 `.field` 实测 (375,605.23,614×203)：`.field-label` 高22（x375 y605.23），文本「模型 ID（每行一个；第一行为默认选择）」13/650 fg；下方 `#editModels.textarea` (375,632.23,614×176)。新增为空（显示三行占位符）；编辑回填 `provider.models.join('\n')`（演示三行）。第一行是保存后默认模型。
+  - 右 `aside.fetch-aside`（`aria-label="拉取模型列表"`）实测 (1005,605.23,272×203)：`display:flex;flex-direction:column;padding:15px;border-radius:16px;border:1px solid var(--border-soft);background:#f8f0e4;min-height:176px`（行拉伸至与左列同高203）。内部 x1021..1261 宽240：
+    1. `button#fetchModelsBtn.btn.btn-outline`：`.fetch-aside .btn {width:100%;background:var(--surface)}`；实测 (1021,621.23,240×44)，圆角16，边 `#b0a598`，字 `--fg` 14px / 行高1（14px）/ 650，gap 8px。结构：`[svg.icon i-cloud 18×18] + span.spin#fetchSpinner[hidden] + span#fetchModelsLabel`。空闲图标 x1086 y634.23、标签 x1112..1196 文本「拉取模型列表」。hover：底 `#f1e3cf`、边 `#93897e`。忙碌：`.is-active` 底 `#f5eada`（优先级高于 hover），原生图标 `display:none`，spinner 显示，标签「取消拉取」；取消请求中禁用+spinner+「正在取消…」。spinner 16×16、`border:2px solid rgba(32,25,20,.32);border-top-color:#201914;border-radius:50%`（currentColor=fg），`animation:spinActor .8s linear infinite`（`to{transform:rotate(360deg)}`）。
+    2. `.fetch-status#fetchStatus`（`role="status" aria-live="polite"`）：`display:flex;align-items:flex-start;gap:8px;margin:13px 2px 0;font-size:13px;font-weight:400;line-height:1.68;color:var(--fg-2);overflow-wrap:anywhere`；图标 `.icon` 16×16、`margin-top:4px`、颜色继承文本色；文本 `span#fetchStatusText`。默认 `class="fetch-status tone-neutral"`（`<use>` 指向 `#i-info`），实测盒 (1023,678.23,236×43.66)：图标 (1023,682.23,16×16)，文本 x1047..1259 宽212、2行。各状态图标/色调/文案见 §4.10。
+    3. `.aside-caption#fetchCaption`：`margin-top:auto;padding-top:12px;font-size:11.5px;font-weight:400;line-height:1.55;color:var(--fg-2)`；实测新增态 (1021,733.11,240×47.63)，吸在卡片底部，随文案行数变高；拉取中文案变长时状态区文字自动换行，卡片允许被内容撑高（grid stretch 保持与左列同高或更高）。
+
+### 3.6 编辑页页脚 `.editor-footer`
+
+- 盒：`display:flex;align-items:center;justify-content:space-between;gap:24px;padding:12px 32px;border-top:1px solid var(--border-soft);background:#fcf8f1`；实测 (131,823.23,1178×71)，底与卡片内底 894.23 对齐。内容 x163..1277，高46（823.23+1border+12padding=836.23）。
+- 左 `.editor-feedback`：`flex:1 1 auto;min-width:0`，实测宽882（x163..1045）。
+  - `#editError.edit-error`（`role="alert"`，默认 `hidden`）：`display:flex;align-items:flex-start;gap:8px;margin:0 0 6px;font-size:13px;font-weight:600;line-height:1.55;color:#8d3431;overflow-wrap:anywhere`；图标 `.icon` 16×16（`#i-alert`）、`margin-top:3px`；文本 `#editErrorText`。可见时实测盒 (163,836.56,882×20.14)，文本 x187 宽182，下方 `.editor-note` 被推到 y862.70..881.89。
+  - `.editor-note`：`display:flex;align-items:flex-start;gap:7px;margin:0;font-size:12px;font-weight:400;line-height:1.6;color:var(--muted)`；图标 `#i-shield` 14×14、`margin-top:3px;flex:0 0 auto`；文本「拉取结果只填入当前编辑框；保存只会更新本工具的供应商库，不会修改 Claude 配置。」。无错误时实测 (163,849.64,882×19.19)，图标 (163,852.64,14×14)，span x184..650.84（宽466.84）。
+- 右 `.editor-buttons`：`flex:0 0 auto;display:flex;align-items:center;gap:8px`，实测 (1069,836.23,208×46)。
+  - `#cancelEditBtn.btn.btn-ghost`「取消」：实测 (1069,837.23,62×44)；14/1/650，透明底边，字 `--fg-2`，圆角16，padding左右16。拉取中 disabled（opacity .42）。
+  - `#saveProviderBtn.btn.btn-primary`：`.editor-buttons .btn-primary {min-height:46px}`；实测 (1139,836.23,138×46)，内容 `[i-check 18×18（x1160 y850.23）] + 8px + 「保存供应商」`；底/边 `--accent`，字白，padding左右20，圆角16，带主按钮投影。拉取中 disabled（opacity .42、无投影、not-allowed）。它是编辑页唯一实心按钮。
+
+### 3.7 编辑态 / 新增态 / 保存返回的差异
+
+| 项 | 新增（`openEditor(null)`） | 编辑（`openEditor(provider)`） |
+| --- | --- | --- |
+| 标题 | 「新增供应商」 | `编辑供应商：${provider.name}`（演示「编辑供应商：主力工作台」） |
+| eyebrow / lead | 「供应商与模型」「资料编辑」/ 固定 lead | 同左 |
+| 名称/Base URL/模型列表地址/认证方式/模型列表 | 空 / 空 / 空 / `bearer` / 空 | 回填真实值；模型每行一个；认证回填 |
+| API Key | `password`、空、placeholder 可见、无复制钮 | 初始 `text` + 掩码显示（`is-masked`、fg-2）、hint「留空保留现有 Key」、显示复制钮 |
+| key hint | 「必填：请粘贴 API Key；输入框为密码样式，不会显示明文。」 | 「留空保留现有 Key」 |
+| fetch caption | 「未填写模型列表地址时，默认请求 {Base URL}/v1/models。」 | `models_url` 非空：「已单独设置模型列表地址：将请求该地址下的 /models。」；否则「沿用主 Base URL：将请求 {Base URL}/v1/models，自动翻页最多 20 页。」 |
+| 保存语义（原型） | 校验通过 → 以 `max(id)+1` 新增供应商、选中它、默认选其第一个模型、回主界面 | 校验通过 → 覆盖该供应商字段、选中它、选其第一个模型（不是保留原来选中的模型）、回主界面 |
+
+- 保存成功（原型实测，编辑「主力工作台」拉取成功后保存）：回主界面，toast 成功「已保存供应商：主力工作台」；选中行仍是「主力工作台」，模型数「3 个模型」/列计数「3 个」，详情名称/URL/掩码正确，模型列表首项 `claude-opus-5-5` 选中；焦点落在选中供应商行。保存后清空 `#editName` 与 `#editKey`。真实产品的持久化、加密写库、选中保持策略按后端契约执行。
+
+## 4. UI 文案与状态总表（取自 `design.js` 与 HTML 标记）
+
+> 所有引号均为中文弯引号 `“ ”`，省略号为 `…`，间隔号为 `·`，破折号为 `—`，顿号为 `、`；以下均为原文，不要替换成英文标点或改写措辞。
+
+### 4.1 静态框架文案
+
+| 位置 | 原文 |
+| --- | --- |
+| skip-link / `<title>`（浏览器标题，原生可作窗口标题参考） | 「跳到主要内容」/ HTML title「Claude 模型切换器 · Cafe 高保真设计稿」（后者是设计稿标题，成品用真实产品标题） |
+| `.brand-name` / `.brand-sub` | 「Claude 模型切换器」/「交互原型 · 演示数据」**（副标题按 §0.2 替换）** |
+| 顶栏按钮 `#refreshBtn` | 可见「刷新」；`title="刷新（重新检测）"` |
+| hero eyebrow / pill | 「当前 Claude 配置」/「只读」 |
+| hero 字段标签 | 「主模型」「Base URL」「认证 Key」 |
+| 槽位标题 strong / small | 「可选槽位」/「已设置才同步替换」 |
+| 工作台标题 / 副标题 | 「供应商与模型」/「选择供应商与模型，再检测或应用到 Claude。」 |
+| 工作台头部按钮 | 「新增供应商」 |
+| 三列列头 | 「供应商列表」「模型列表」「连接档案」；第三列右侧锁标记「只读」 |
+| 供应商栏底部 | 「编辑」「删除」「双击可编辑」 |
+| 底部操作台按钮 | 「撤销上次切换」「测试所选 Key」「应用所选模型到 Claude」 |
+| toast 关闭钮 | `aria-label="关闭提示"`（图标无可见文字） |
+| 编辑页 eyebrow / pill | 「供应商与模型」/「资料编辑」 |
+| 编辑页标题 | 新增「新增供应商」；编辑 `编辑供应商：${provider.name}` |
+| 编辑页 lead | 「更新连接信息与模型目录。保存只写入本工具的供应商库，不会改动 Claude 配置。」 |
+| 节编号 / 标题 / 说明 | `01`「连接信息」「给供应商起个名字，并填写 Claude Code 要访问的兼容地址。」<br>`02`「认证凭据」「按供应商的 Anthropic 兼容文档，选择认证方式并填写对应凭据。」<br>`03`「模型目录」「手动维护，或从供应商接口拉取列表。第一行模型将作为该供应商的默认选择。」 |
+| 全部字段标签 | 「供应商名称」「Base URL」「模型列表地址（OpenAI 兼容，可选）」「认证方式」「API Key」「模型 ID（每行一个；第一行为默认选择）」 |
+| 编辑页下拉选项 | `bearer`：「Bearer 认证（AUTH_TOKEN）」；`apikey`：「API Key 认证（x-api-key）」 |
+| 编辑页 hint（详见 §3.4） | Base URL：「勿以 `/v1` 结尾；Claude Code 会追加 `/v1/messages`。」<br>模型列表地址：「可填基址（如 `https://api.minimax.cn/v1`）或完整 `/v1/models`；只用于本工具拉取模型目录，不会写入 Claude 配置。」<br>Key 新增：「必填：请粘贴 API Key；输入框为密码样式，不会显示明文。」/ 编辑：「留空保留现有 Key」 |
+| 拉取按钮标签 | 空闲「拉取模型列表」；拉取中「取消拉取」；取消请求中「正在取消…」 |
+| 拉取卡片初始状态文案 | 「点击按钮后，才会按当前连接信息请求模型目录。」 |
+| 拉取卡片底部说明 `.aside-caption` | 静态 HTML 默认「单次响应最多读取 1 MiB，最长等待 15 秒。」（首次 `openEditor` 会被下列文案覆盖，正常流程看不到默认值；若真实产品限制不同按真实值写）<br>新增态：「未填写模型列表地址时，默认请求 {Base URL}/v1/models。」<br>编辑态且已设 `models_url`：「已单独设置模型列表地址：将请求该地址下的 /models。」<br>编辑态且未设 `models_url`：「沿用主 Base URL：将请求 {Base URL}/v1/models，自动翻页最多 20 页。」 |
+| 编辑页页脚说明 `.editor-note` | 「拉取结果只填入当前编辑框；保存只会更新本工具的供应商库，不会修改 Claude 配置。」 |
+| 编辑页页脚按钮 | 「取消」「保存供应商」；复制按钮「复制 Key」↔「已复制」 |
+| 表单占位符（空值时显示） | 名称「例如：主力工作台」；Base URL「https://api.example.com/anthropic」；模型列表地址「留空则沿用主 Base URL 的 /v1/models」；API Key「粘贴 API Key 或 Token」；模型文本框三行：`claude-opus-5-5`↵`claude-sonnet-5-5`↵`claude-haiku-5-5` |
+
+### 4.2 会话徽标与守卫状态行（`guardStatus()` / `guardErrorText()`）
+
+真实产品状态来自后端会话守卫。原型用 `?guard=` 切换演示（`busy` / `unknown` / `idle-pids`，缺省 `idle`）；`guardReport()` 的演示进程 PID 仅用于评审。徽标只反映守卫，不随 Key 检测变化。
+
+| 真实语义（原型 mode） | 徽标 `data-tone` / 文案 | `#guardLine` 图标与色调 | `#guardText` 原文（变量代入后） |
+| --- | --- | --- | --- |
+| 空闲且无进程（默认） | `success` /「会话空闲 · 可切换」 | `#i-shield` + `.tone-success`（图标 `#466f41`） | 「运行中 Claude 会话：空闲（未检测到正在运行的 Claude 会话）」 |
+| 空闲但仍有未在回复的进程（`idle-pids`） | `success` /「会话空闲 · 可切换」 | `#i-shield` + `.tone-success` | `运行中 Claude 会话：空闲（${进程数} 个会话均未在回复，PID ${PIDs}）；可切换或撤销。` 演示：`运行中 Claude 会话：空闲（2 个会话均未在回复，PID 11940、27104）；可切换或撤销。` |
+| 忙碌（`busy`） | `danger` /「会话忙碌 · 暂不可写入」 | `#i-alert` + `.tone-danger`（图标 `#b33a3a`） | `运行中 Claude 会话：正在回复/忙碌中（PID ${PIDs}）；请等当前回复结束后再切换或撤销。` 演示：`…（PID 18472）；…` |
+| 无法确认（`unknown`） | `warning` /「状态待确认 · 暂不可写入」 | `#i-alert` + `.tone-warning`（图标 `#a46b2c`） | `运行中 Claude 会话：无法确认是否空闲（${详情}）；切换与撤销会被拒绝。` 详情=`warnings.join('；')`，无警告时回退「进程或会话状态不可信」；演示：`运行中 Claude 会话：无法确认是否空闲（claude agents --json 查询超时）；切换与撤销会被拒绝。` |
+
+- `PIDs`：忙碌取「忙碌会话的 pid ∪ 全部 processes 的 pid」，空闲取 processes 的 pid；去重、数值升序，用顿号 `、` 连接。
+- 徽标三态配色见 §1.4-C。图标色调类只加在 `#guardLine .icon` 上（每次渲染先移除再按 tone 添加 success/danger/warning）；文本颜色始终主行 `--fg` 加粗 600，不随 tone 变色。
+- 守卫阻止写入时，`guardErrorText()` 返回给 toast 与模态的正文（不是 `guardText`）：
+  - 忙碌：`检测到 Claude 会话正在回复或执行任务（PID ${PIDs}），请等当前回复结束后再切换或撤销`（这里 PID 用 `, ` 英文逗号+空格连接）。
+  - 无法确认：`无法确认 Claude 会话是否空闲，已取消写入：${详情}`；详情无 warnings 时为「请先刷新状态；若仍失败，请结束相关 Claude 会话后再切换或撤销」。演示：`无法确认 Claude 会话是否空闲，已取消写入：claude agents --json 查询超时`。
+  - 空闲：空串（允许写入）。
+
+### 4.3 Hero 当前配置渲染状态（`renderHero()` / `maskKey()`）
+
+| 项 | 规则 / 文案 |
+| --- | --- |
+| 主模型标题 | `primary_model` 非空原样显示（演示 `claude-sonnet-5-5`）；空 →「未设置」 |
+| Base URL 值 | `base_url` 非空原样显示（演示 `https://api.example.com/anthropic`）；空 →「未设置」 |
+| 认证 Key 值 | 仅 `auth_token`：`ANTHROPIC_AUTH_TOKEN = ${maskKey(auth_token)}`<br>仅 `api_key`：`ANTHROPIC_API_KEY = ${maskKey(api_key)}`<br>两者都有：`ANTHROPIC_AUTH_TOKEN = ${maskKey(auth_token)}；ANTHROPIC_API_KEY = ${maskKey(api_key)}（同时设置，有歧义）`<br>都没有：`未设置`<br>演示默认（仅 auth_token）：`ANTHROPIC_AUTH_TOKEN = sk-ant-dem***************` |
+| 可选槽位 | `slot_models` 为空数组/未定义 → 整个 `.hero-slots` 隐藏（含「可选槽位」标题与分隔线）；非空则每项输出 `.slot`（键、值等宽两行）。演示三项：`ANTHROPIC_DEFAULT_OPUS_MODEL`=`claude-opus-5-5`、`ANTHROPIC_DEFAULT_SONNET_MODEL`=`claude-sonnet-5-5`、`CLAUDE_CODE_SUBAGENT_MODEL`=`claude-haiku-5-5`。提示语「已设置才同步替换」是规则说明，真实同步语义由后端决定。 |
+| `maskKey(key)` | ① 空/未定义 → `（未设置）`（全角括号，两个汉字）；② `Array.from(key).length < 20` 或含控制字符 `[\u0000-\u001f\u007f]` → `***************`（固定 15 个星号）；③ 否则取前 10 个 Unicode 码点 + `***************`（15 个星号）。演示完整 Key 前10位 `sk-ant-dem`。仅用于展示，真实产品不得把明文拼进界面字符串。 |
+| 警告条 | `#heroWarning` 默认 `hidden`；真实读配置歧义/失败/待恢复等警告 → 去掉 hidden，图标 `#i-alert` 18×18 + `#heroWarningText` 原文。原型不产生。 |
+| 应用/撤销后的联动 | 原型应用成功后立即重渲染：主模型标题变为新应用到的主模型、认证方式按所选供应商切换（`bearer` 只留 AUTH_TOKEN；`apikey` 只留 API_KEY）、所有已存在可选槽位的 value 同步为新模型；撤销恢复切换前快照（标题、Base URL、认证、槽位、上次切换记录全部回滚）。真实界面同样以实际写入结果为准重新读取展示。 |
+
+### 4.4 列表与档案动态文案 / 空态
+
+| 场景 | 计数 | 列表内容 |
+| --- | --- | --- |
+| 有供应商（演示 3 家） | `#providerCount`：`${providers.length} 家` →「3 家」 | 每行：头像首字 + 名称 + `${p.models.length} 个模型` →「3 个模型」；勾选圈由 `aria-selected` 控制可见性 |
+| 无供应商 | 「0 家」 | `#providerList` → `.empty-state`：`[i-inbox]` + strong「还没有供应商」+ span「点击上方“新增供应商”创建第一个。」；无行 |
+| 选中了有模型的供应商 | `#modelCount`：`${p.models.length} 个` →「3 个」 | 每行仅 `.model-id` 模型 ID + `.row-check`；无额外副标题/价格等 |
+| 选中供应商但模型为空 | 「0 个」 | `#modelList` → `.empty-state`：`[i-inbox]` + strong「还没有模型」+ span「可在“编辑”中手动填写或拉取模型 ID。」 |
+| 未选供应商（`currentProvider()` 为 null） | `#modelCount`：「—」（U+2014 单条破折号） | `#modelList` → `.empty-state`：`[i-inbox]` + strong「等待选择供应商」+ span「模型列表会随所选供应商更新。」 |
+| 未选供应商时的连接档案 | — | `#providerDetails` → `.empty-state`：`[i-inbox]` + strong「未选择供应商」+ span「可点击“新增供应商”创建第一个供应商。」 |
+| 有供应商时的连接档案 | — | 始终渲染头部+字段（不因模型为空而空态），字段见 §2.6。 |
+
+选择逻辑：初始选中第 1 家、其第 1 个模型；单击其它供应商 → 切换选中并自动把它第 1 个模型（或 null）设为选中；单击模型 → 仅更新模型选中态与状态行/按钮，不改变供应商；双击供应商 → 先选中再进入编辑。头像/名称来自真实数据；名称首 Unicode 字符为空时回退「供」。
+
+### 4.5 连接档案 8 个字段的标签与空值（与 §2.6 对照）
+
+- 8 个字段标签原文：`名称`、`供应商 ID · {id}`、`Base URL`、`Messages 端点`、`认证方式`、`API Key`、`模型列表地址`、`模型数`（最后一项原型缺失，必须补，见 §0.1）。
+- `authLabel(auth)`：`bearer` → `Bearer 认证（AUTH_TOKEN）`；否则 → `API Key 认证（x-api-key）`（真实产品以 `apikey` 为准，未知值建议按真实枚举处理）。
+- `messagesEndpoint(base)`：`base.replace(/\/+$/,'') + '/v1/messages'`，只剥末尾斜杠与追加路径，不重写路径前缀。
+- `maskKey(p.api_key)` 同 §4.3：空 → `（未设置）`；<20 字符或控制字符 → 15 星；否则前 10 码点 + 15 星。
+- 模型列表地址：非空 → `<code>{models_url}/models</code>` + `<span class="inline-tag">OpenAI 兼容</span>`；空/未设置 → `<span class="detail-note">未单独设置（沿用主 Base URL 的 /v1/models）</span>`。真实产品若 `models_url` 已是完整 `/models` 结尾，显示前应按真实存储约定规范化，避免重复 `/models/models`。
+- 模型数（补）：整数，无模型为 `0`；不要显示为空或省略该行。
+- 其它字段空值：原型仅对 API Key 与模型列表地址给了回退；名称/Base URL/Messages 端点直接输出原始值。真实产品 Base URL 与名称是必填校验项，正常不会空；若读库损坏为空，建议统一显示「未设置」/`0`，不要画空白。
+
+### 4.6 底部状态带其余两行（`renderStatus()` / `renderCheckLine()`）
+
+**上次切换行 `#lastSwitchLine`**（图标 `#i-history` muted，常规 400，fg-2）：
+- 有历史：`上次切换：${rec.providerName} / ${rec.model}（${rec.createdAt}）`，`createdAt` 形如 `2026-12-18 14:32:08`。
+- 无历史：`上次切换：无（没有可撤销的切换）`。
+
+**Key 检测行 `#checkLine` / `#checkText`**（图标先重置为 `#i-key`，行本身无 tone 类；只有 span 可能带 `.tone-*`）：
+
+| 条件 | `#checkText` 原文 | span 类 / 文本色 | 图标 `<use>` 与实测色 |
+| --- | --- | --- | --- |
+| 从未检测、非检测中 | `Key 检测：尚未检测。选择供应商与模型后点击“测试所选 Key”。` | 无类 / `--fg-2` `#4c4037` | `#i-key`，muted `#7a6d63` |
+| 检测中（未请求取消） | `Key 检测：检测中…（发送 hi，超时 15 秒）— ${providerName} / ${model}`<br>演示：`Key 检测：检测中…（发送 hi，超时 15 秒）— 主力工作台 / claude-opus-5-5` | `.tone-info` / `#7b4a2b` | `#i-alert`，**仍为 muted** `#7a6d63` |
+| 检测中（已请求取消、尚未结束） | `Key 检测：正在取消…` | `.tone-info` / `#7b4a2b` | `#i-alert`，muted |
+| 已有 `lastCheck` 且供应商+模型仍是当前选择 | 前缀 `Key 检测：`；整行 `${前缀}${c.summary}（${c.providerName} / ${c.model}）` | 由 `c.status` 决定（下表） | 由 tone 决定 |
+| 已有 `lastCheck` 但之后改了选择 | 前缀 `上次检测（非当前选择）：`；其余同格式 | 色调沿用原结果（不因过期而变淡） | 同上 |
+
+`lastCheck.status → tone` 映射与原型可达示例：
+
+| 后端状态 | tone | span 类 / 文本色（实测） | 图标 | 原型实测整行示例 |
+| --- | --- | --- | --- | --- |
+| `usable` | `success` | `.tone-success` / `#41613a`（`color-mix(in oklab, success, fg 34%)`） | `#i-check-circle`，muted | `Key 检测：Key 可用：模型已正常回应（HTTP 200，286 ms）（主力工作台 / claude-opus-5-5）`；切到第二模型后同一结果：`上次检测（非当前选择）：Key 可用：模型已正常回应（HTTP 200，286 ms）（主力工作台 / claude-opus-5-5）` |
+| `cancelled` | `neutral` | 无类 / `--fg-2` `#4c4037` | `#i-key`，muted | `Key 检测：检测已取消（主力工作台 / claude-opus-5-5）`（summary 原文「检测已取消」） |
+| `rateLimited`、`serverError`、`timeout`、`networkError`、`protocolError` | `warning` | `.tone-warning` / `#7c5327` | `#i-alert`，muted | 原型不触发；由真实后端返回 summary，按公式拼接 |
+| 其它任何非上述状态（兜底） | `danger` | `.tone-danger` / `#8a3330` | `#i-alert`，muted | 同上 |
+
+- 说明：`.status-line .icon.tone-success/.tone-danger/.tone-warning/.tone-info` 的图标调色规则在 CSS 中存在，但 `renderCheckLine()` 只给文本 span 加 tone，**钥匙行图标始终 muted**；不要误把图标也染成状态色。前缀里的「Key 检测：」与原型 summary 自带的「Key 可用：」会相邻出现两个冒号，这是原型原文；真实后端 summary 若不同，统一保持「前缀 + summary +（供应商 / 模型）」结构即可，不重复叠加「Key 检测：」之类前缀（可读性微调由验收与设计负责人裁定）。
+- 检测中时界面其它区域锁定（见 §5.3），但守卫行、徽标、上次切换行保持原值；检测完成后恢复。
+
+### 4.7 toast 消息全集（`showToast(tone, text)`）
+
+`tone → 图标` 映射：`info`→`#i-info`，`success`→`#i-check-circle`，`warning`→`#i-alert`，`error`→`#i-alert`，`neutral`→`#i-info`。所有 toast 共用深底暖白字（§2.8）。显示时长：`error` 8000ms，其余 5600ms；手动关闭/Esc 立即隐藏。
+
+| tone | 触发 | 文案原文（变量代入后） |
+| --- | --- | --- |
+| `info` | 点击刷新 | `已刷新：重新读取 Claude 配置、供应商库与运行中会话状态。` |
+| `info` | 应用时当前配置已等于目标（供应商 base/auth/key + 主模型 + 槽位全等） | `当前 Claude 配置已是该供应商 / 模型，无需切换。` |
+| `info` | 应用时目标缺少 base_url 或主模型（防御分支） | `没有需要切换的字段。` |
+| `info` | 开始检测所选 Key | `Key 检测已开始（后台进行，不阻塞界面）。` |
+| `warning` | 应用时无供应商（防御，按钮通常已禁用） | `请先选择供应商与模型。` |
+| `warning` | 应用时无有效选中模型（防御） | `请先选择要应用的模型。` |
+| `warning` | 撤销时无历史（防御） | `没有可撤销的切换。` |
+| `warning` | 检测时无供应商（防御） | `请先选择供应商与模型。` |
+| `warning` | 检测时无有效选中模型（防御） | `请先选择要检测的模型。` |
+| `error` | 应用被会话守卫拒绝 | `切换失败：` + `guardErrorText()`（示例见 §4.2；同时弹「无法应用所选模型」） |
+| `error` | 撤销被会话守卫拒绝 | `撤销失败：` + `guardErrorText()`（同时弹「无法撤销上次切换」） |
+| `error` | Key 检测终态非 `usable`/`cancelled` | `${summary}`（后端摘要原文，原型不触发） |
+| `success` | 删除确认成功后 | `已删除供应商：${p.name}`（演示「已删除供应商：主力工作台」） |
+| `success` | 应用成功（真实写入成功后） | `已切换：${p.name} / ${m}。请新开 Claude 会话；运行中的旧会话不会被更改。` |
+| `success` | 撤销成功 | `已撤销上次切换（${rec.providerName} / ${rec.model}）。已恢复到切换前的配置。请新开 Claude 会话。` |
+| `success` | Key 检测 `usable` | `Key 可用：${inflight.providerName} / ${inflight.model} 已正常回应。`（演示「Key 可用：主力工作台 / claude-opus-5-5 已正常回应。」） |
+| `success` | 保存供应商成功 | `已保存供应商：${saved.name}`（演示「已保存供应商：主力工作台」） |
+| `neutral` | Key 检测已取消 | `已取消 Key 检测。` |
+
+### 4.8 模态对话框全集（`openDialog()` / `confirmDelete()`）
+
+| 场景 | `.modal` 类 / 图标 | 标题 `#modalTitle` | 正文 `#modalMessage`（保留换行） | 按钮（左→右）与焦点 |
+| --- | --- | --- | --- | --- |
+| 删除供应商二次确认 | `modal is-danger`；`#i-trash`；危险图标底 | `确认删除` | `确定要删除供应商“${provider.name}”吗？`↵`将同时删除它的 ${provider.models.length} 个模型配置，且无法恢复。`↵↵`此操作只修改本工具的加密供应商库，不会修改 Claude 配置。`（演示名「主力工作台」、3 个） | 「取消」`.btn-soft`（默认焦点）+「确认删除」`.btn-danger`。取消/Esc/关闭 → 不删除；确认 → 删除并弹成功 toast、自动选中剩余列表第一家及其首模型；若删空则无选中。 |
+| 应用被守卫拒绝 | `modal`；`#i-alert`；普通暖底图标 | `无法应用所选模型` | `切换失败：` + `guardErrorText()`（忙碌/无法确认两型，见 §4.2） | 「知道了」`.btn-primary`（唯一钮，默认焦点）；关闭后无额外动作。同时有 error toast。 |
+| 撤销被守卫拒绝 | `modal`；`#i-alert` | `无法撤销上次切换` | `撤销失败：` + `guardErrorText()` | 「知道了」`.btn-primary`；同时有 error toast。 |
+| 保存校验失败 | `modal`；`#i-alert` | `无法保存供应商` | `保存失败：` + 校验消息（消息全集见 §4.11） | 「知道了」`.btn-primary`；同时编辑页 footer 内联显示同一句 `保存失败：…` 于 `#editError`。 |
+| 保存时供应商已被外部删除（编辑态） | `modal`；`#i-alert` | `无法保存供应商` | `保存失败：该供应商已不存在。` | 「知道了」`.btn-primary`；同时内联 `#editError` 同一句。 |
+
+- 所有模态按钮点击后先执行回调再 `dialog.close()`；`alertDialog()` 通用助手（标题+正文+单个主按钮「知道了」）当前流程未直接调用，交互等价。无右上角关闭按钮。焦点陷阱、Esc、顶层遮罩由原生 `<dialog>` 负责。真实产品保存失败若来自后端（如加密写库失败），沿用「保存失败：${后端消息}」并保留内联+模态双反馈。
+
+### 4.9 按钮文案与加载/取消状态
+
+| 按钮 | 常态：类 / 文案 / 图标 | 加载、取消或反馈态 | 禁用条件（另见 §5.3） |
+| --- | --- | --- | --- |
+| 刷新 `#refreshBtn` | `btn btn-outline` /「刷新」/ `#i-refresh` | 检测中加 `.is-busy`：`.btn.is-busy .icon{display:none}` 隐藏图标，**文案仍「刷新」、无 spinner**；宽度 88→62，opacity .42 | 检测中 |
+| 新增供应商 `#addProviderBtn` | `btn btn-soft` /「新增供应商」/ `#i-plus` | 无加载态 | 检测中 |
+| 编辑 `#editProviderBtn`、删除 `#deleteProviderBtn` | `btn btn-ghost btn-small` /「编辑」「删除」/ 16px 图标 | 无加载态 | 检测中或无选中供应商 |
+| 撤销 `#undoBtn` | `btn btn-ghost` /「撤销上次切换」/ `#i-undo` | 无加载态、无 spinner；成功/失败以 toast 呈现 | 检测中或无历史 |
+| 测试 `#testBtn` | `btn btn-outline` /「测试所选 Key」/ `#i-key` 18×18 | 检测中（未请求取消）：类改 `btn btn-soft`，`aria-busy="true"`，内容 `[#i-x 18×18] + 「取消检测」`，仍可点，宽约112；点击请求取消后：内容变 `[span.spin 16×16 aria-hidden] + 「取消检测」`，`disabled=true`（opacity .42），`aria-busy` 保持 true；检测结束还原 `btn btn-outline` + key +「测试所选 Key」并移除 `aria-busy` | 非检测中时：无供应商或无有效选中模型。检测中第一下保持可点，取消请求发出后禁用至结束 |
+| 应用 `#applyBtn` / `#applyLabel` | `btn btn-primary` /「应用所选模型到 Claude」/ 尾部 `#i-arrow` | **无 loading/cancel 文案**，文案恒定；会话忙碌/无法确认时按钮仍可点，由点击后的守卫拒绝弹错。真实异步写入建议等待期间沿用 disabled 视觉 | 检测中、无供应商、无有效选中模型 |
+| 取消编辑 `#cancelEditBtn` | `btn btn-ghost` /「取消」 | 拉取中禁用；无 spinner/改字 | 拉取中 |
+| 保存供应商 `#saveProviderBtn` | `btn btn-primary` /`#i-check` +「保存供应商」 | **无 loading 文案**；拉取中禁用+opacity .42+投影移除；校验失败不切 loading，直接内联+模态报错 | 拉取中 |
+| 拉取模型列表 `#fetchModelsBtn` / `#fetchModelsLabel` | `btn btn-outline`（在 aside 内白底）/ `#i-cloud` +「拉取模型列表」/ `#fetchSpinner` 隐藏、原生图标 `display:block` | 拉取中：类加 `is-active`（底 `#f5eada`），仍可点；`aria` 无 busy；原生图标 `display:none`，`#fetchSpinner.hidden=false`（显示 16×16 转圈），标签「取消拉取」。取消请求中：标签「正在取消…」，按钮 `disabled=true`（opacity .42），spinner 仍显示。结束后标签回「拉取模型列表」，spinner 隐藏，原生图标恢复 | 空闲时从不因表单空而禁用（点后才校验报错）；仅取消请求期间禁用 |
+| 复制 Key `#copyKeyBtn` | `btn copy-btn` / `#i-copy` +「复制 Key」，仅编辑态可见 | 点击后加 `.is-copied`、文字「已复制」1600ms 后恢复（真实产品此时应已把已保存 Key 写入剪贴板，界面仍只显掩码）；拉取期间仍可点 | 正常不主动禁用（新增强制 hidden） |
+| 模态按钮 | 「取消」「确认删除」「知道了」 | 无加载态；点击即关闭 | — |
+
+### 4.10 Key 检测与拉取模型的状态机、文案与计时
+
+**Key 检测（主界面，原型模拟约 1500ms）**
+
+| 阶段 | 时间/触发 | 状态带第三行 | toast | 控件 |
+| --- | --- | --- | --- | --- |
+| 空闲 | 初始 / 结束 | 见 §4.6 | — | 按 §5.3 |
+| 检测中 | 点「测试所选 Key」→ 立即 | `Key 检测：检测中…（发送 hi，超时 15 秒）— 供应商 / 模型`，`.tone-info` | info「Key 检测已开始（后台进行，不阻塞界面）。」 | 全部写操作与列表锁定；测试钮变「取消检测」 |
+| 正在取消 | 检测中再点测试钮 → 立即 | `Key 检测：正在取消…`，`.tone-info` | 保持上一条（不新增） | 测试钮变 spinner+「取消检测」并禁用；其余仍锁 |
+| 已取消 | 约 450ms 后 | `Key 检测：检测已取消（供应商 / 模型）`，neutral | neutral「已取消 Key 检测。」 | 全部解锁；`lastCheck.summary='检测已取消'` |
+| 可用 | 不取消约 1500ms 后 | `Key 检测：Key 可用：模型已正常回应（HTTP 200，286 ms）（供应商 / 模型）`，`.tone-success` | success「Key 可用：${供应商} / ${模型} 已正常回应。」 | 全部解锁；`lastCheck.summary='Key 可用：模型已正常回应（HTTP 200，286 ms）'` |
+| 失败（原型不触发） | 真实后端终态 | 按 §4.6 tone 映射 | error：后端 summary 原文；8 秒 | 全部解锁 |
+
+**拉取模型列表（编辑页）**——下列为原型实测状态；真实产品耗时/摘要由网络结果决定，但状态位、色调、文案外壳与锁定规则照用：
+
+| 状态 | `#fetchStatus` 类 / 颜色 | 图标 | `#fetchStatusText` 原文 | 按钮 / 表单 |
+| --- | --- | --- | --- | --- |
+| 初始（`openEditor` 重置） | `fetch-status tone-neutral`，`--fg-2` `#4c4037` | `#i-info`，fg-2 | `点击按钮后，才会按当前连接信息请求模型目录。` | 空闲：标签「拉取模型列表」，spinner 隐藏；表单可用 |
+| 本地校验失败（如空 Key） | `fetch-status tone-danger`，`#8a3330` | `#i-alert`，`#8a3330` | `无法拉取：API Key / Token 不能为空，请先填写 Key。`（其它校验错误见 §4.11，统一加 `无法拉取：`） | 不变：空闲、不锁定、左侧模型文本不动；错误只落在卡片状态区，不弹 modal |
+| 拉取中 | `fetch-status tone-info`，`--fg-2` | `#i-info`，fg-2 | `正在拉取模型列表…（最多等待 15 秒；可点击“取消拉取”，期间输入框和保存暂时锁定）` | 按钮 `btn btn-outline is-active`、可用、标签「取消拉取」、spinner 显示、云图标隐藏；6 个输入控件 disabled（opacity .52、bg #fcf8f1、not-allowed）；保存/取消 disabled（opacity .42）；复制钮若可见仍启用 |
+| 正在取消 | `fetch-status tone-info`，`--fg-2` | `#i-info` | `正在取消拉取，请稍候…` | 按钮标签「正在取消…」、disabled、opacity .42、spinner 显示；输入仍禁用；约 320ms 后进入已取消 |
+| 已取消 | `fetch-status tone-neutral`，`--fg-2` | `#i-info` | `拉取已取消。左侧列表未改动。` | 全部解锁；标签回「拉取模型列表」；spinner 隐藏；左侧手填内容不变（实测 `manual-model` 保留） |
+| 成功 | `fetch-status tone-success`，`#3f5c38` | `#i-check-circle`，`#3f5c38` | `成功获取 ${n} 个模型。已替换左侧模型列表；点击“保存供应商”后才会写入供应商库。`（原型去重后 n=3：`成功获取 3 个模型。…`） | 全部解锁；textarea 值整体替换为 `models.join('\n')`（原型结果三行：`claude-opus-5-5`、`claude-sonnet-5-5`、`claude-haiku-5-5`）；保存前不写库 |
+| 空结果（原型不触发，真实 0 个模型） | `fetch-status tone-warning`，`#795127` | `#i-alert` | `${summary}。左侧列表未改动；可稍后重试或继续手动填写。` | 解锁；左侧模型文本保持不变 |
+| 认证失败 | `fetch-status tone-danger`，`#8a3330` | `#i-alert` | `认证失败：API Key 或 Token 无效，无法拉取模型列表。左侧列表未改动；可修改后重试或继续手动填写。`（summary=`认证失败：API Key 或 Token 无效，无法拉取模型列表`） | 解锁；textarea 保持手填内容（实测 `manual-model-alpha` 未被清空/覆盖）；可改后重试 |
+| 接口失败（未单独设模型列表地址） | `fetch-status tone-danger`，`#8a3330` | `#i-alert` | `模型列表接口不可用：请确认供应商支持 GET /v1/models 且 Base URL 正确；也可以手动填写模型 ID。左侧列表未改动；可修改后重试或继续手动填写。` | 同上 |
+| 接口失败（单独设了模型列表地址） | `fetch-status tone-danger`，`#8a3330` | `#i-alert` | `模型列表接口不可用：请检查“模型列表地址（OpenAI 兼容）”是否正确（通常以 /v1 结尾，将请求 /models）；也可以清空该地址改用主 Base URL，或手动填写模型 ID。左侧列表未改动；可修改后重试或继续手动填写。` | 同上 |
+
+- 通用外壳：成功 = `${summary}。已替换左侧模型列表；点击“保存供应商”后才会写入供应商库。`；取消 = `${summary}。左侧列表未改动。`（summary 原型为「拉取已取消」）；空 = `${summary}。左侧列表未改动；可稍后重试或继续手动填写。`；其它失败 = `${summary}。左侧列表未改动；可修改后重试或继续手动填写。`。真实后端 summary 自带句末标点时注意不要出现重复句号（原型 summary 都不带句号）。
+- 原型模拟规则（**不要照搬**）：点击拉取先校验 Key 非空、`normalizeBaseUrl(base_url)`、`validateBaseForClaude(base)`、`normalizeModelsUrl(models_url)`；通过后置 `fetching`，1500ms 后按 `/invalid/i.test(key)` → 认证失败；否则 `/fail/i.test(base_url)` → 接口失败（按有无 `models_url` 二选一）；否则成功返回去重后的演示模型（编辑已有供应商时以现有 `current.models` 为底，若设置了自定义 `models_url` 仍返回现有列表；上限 5000 条）。取消在第二次点击后 320ms 落 `cancelled`。真实实现应调用 `GET {models_url}/models` 或 `{Base URL}/v1/models`（自动翻页、单次响应上限、15 秒总预算等按真实 `netcheck` 契约），取消应真正中止请求；失败/取消/空结果绝不覆盖左侧模型列表。
+- 锁定期间（`renderEditorBusy`）：`#editName #editUrl #editModelsUrl #editAuth #editKey #editModels` 全部 `disabled=true`；`#saveProviderBtn`、`#cancelEditBtn` disabled；`#fetchModelsBtn` 仅 cancelRequested 时 disabled；`#copyKeyBtn` 若可见强制 `disabled=false`，复制对象是已保存 Key，与当前输入框内容无关。结束时全部恢复。
+- 编辑已有供应商时原型实测：拉取期间 Key 输入仍显示掩码文本且禁用；复制钮可点；拉取成功提示「成功获取 3 个模型。…」，模型框替换为三行标准 ID；保存后 toast 成功并回主界面。
+
+### 4.11 校验错误文案全集
+
+所有保存校验错误先由 `validateDraft()` 抛出，`onSaveProvider()` 捕获后 `msg = '保存失败：' + e.message`，同时写入 `#editErrorText`（内联）并 `openDialog({title:'无法保存供应商', message:msg, iconName:'alert', actions:[知道了]})`。拉取前校验由 `startFetch()` 捕获，`msg = '无法拉取：' + e.message`，只写入拉取卡片的 `#fetchStatus`（加 `tone-danger`，文本在 `#fetchStatusText`），不弹窗、不写 `#editError`。以下为 `e.message` 原文：
+
+| 校验器 | 触发条件 | 原文 |
+| --- | --- | --- |
+| `validateDraft` | 名称 `trim()` 后为空 | `供应商名称不能为空` |
+| `validateDraft` | 名称 `Array.from(name).length > 80` 或含 C0/DEL 控制字符 | `供应商名称最多 80 个字符，且不能包含控制字符` |
+| `normalizeBaseUrl`（先 `trim`） | 空串 | `Base URL 不能为空` |
+| 同上 | 长度 > 2048 | `Base URL 过长` |
+| 同上 | 含空白、C0/DEL 控制字符或反斜杠 | `Base URL 不能包含空白、控制字符或反斜杠` |
+| 同上 | 含 `?` 或 `#` | `Base URL 不能包含查询参数或片段` |
+| 同上 | 不以 `https://` 开头（且非合法 `http://` 候选） | `Base URL 必须以 https:// 开头（本机回环或局域网私有地址可用 http://）` |
+| 同上 | 取 `://` 后第一段 authority 为空，或解析出的 host 为空 | `Base URL 缺少主机名` |
+| 同上 | authority 含 `@` | `Base URL 不能内嵌用户名或密码` |
+| 同上 | `[` 起头的 IPv6 无 `]`、`]` 后紧跟非 `:` 字符 | `Base URL 的 IPv6 主机格式不正确` |
+| 同上 | 端口文本不是纯数字或 `Number > 65535` | `Base URL 的端口格式不正确` |
+| 同上（仅 `http://`） | host 不是 `localhost`（忽略大小写）、不是合法私网 IPv4（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16；各段 ≤255），也不是 IPv6 `::1` 或以 `fc`/`fd` 开头 | `为避免明文传输 Key，http:// 仅允许本机回环或局域网私有地址（10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、IPv6 ULA）` |
+| `normalizeBaseUrl` 成功后 | 合法时返回 `scheme + '://' + rest去掉末尾全部斜杠`（保留大小写、路径、端口写法） | — |
+| `validateBaseForClaude` | 规范化后的 base，其路径（`://` 后按 `/` 切分并去掉首段）等于 `v1` 或以 `/v1` 结尾（忽略大小写） | `Base URL 不能以 /v1 结尾：Claude Code 会再追加 /v1/messages。请改用 Anthropic 兼容地址（例如 MiniMax 为 https://api.minimax.cn/anthropic），并按供应商文档选择认证方式` |
+| `normalizeModelsUrl` | `trim` 后为空 | 返回 `null`（合法：表示不单独设置） |
+| 同上 | 非空时复用 `normalizeBaseUrl`，把消息里的 `Base URL` 全替换为 `模型列表地址`；若替换后的消息不含「模型列表地址」则前置 `模型列表地址无效：` | 例：`模型列表地址 过长`、`模型列表地址 不能包含空白、控制字符或反斜杠`、`模型列表地址 不能包含查询参数或片段`、`模型列表地址 必须以 https:// 开头（本机回环或局域网私有地址可用 http://）`、`模型列表地址 缺少主机名`、`模型列表地址 不能内嵌用户名或密码`、`模型列表地址 的 IPv6 主机格式不正确`、`模型列表地址 的端口格式不正确`；私网限制那条因原文无「Base URL」会变成 `模型列表地址无效：为避免明文传输 Key，http:// 仅允许本机回环或局域网私有地址（10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、IPv6 ULA）` |
+| 同上规范化 | 若结果忽略大小写以 `/models` 结尾：去掉末尾 7 个字符再剥末尾斜杠；否则只剥末尾斜杠；返回保留原大小写的基址 | — |
+| `validateDraft` / `startFetch` | `api_key.trim()` 为空。**保存**报下面第一条；**拉取**报带后半句那条 | `API Key / Token 不能为空`<br>`API Key / Token 不能为空，请先填写 Key。` |
+| `validateDraft` | Key 长度 > 8192 或含控制字符 | `API Key / Token 不能包含控制字符且不能过长` |
+| `parseModelsText` | 按 `[\r\n]+` 拆行、`trim`、跳空行后，某行长度 > 200（JS UTF-16 单元） | `模型 ID 最长 200 个字符` |
+| `validateDraft` | 解析后没有任何模型 | `至少填写一个模型` |
+| `onSaveProvider` | 编辑目标已不在库中 | `保存失败：该供应商已不存在。`（内联+模态，已是完整显示句） |
+| `onCopyKey` | 编辑态不存在正在编辑的已有供应商（防御） | `请先保存供应商，再复制已保存的 Key。`（仅内联 `#editError`） |
+| `onCopyKey` | 正在编辑的供应商已不在库中 | `该供应商已不存在，无法复制 Key。`（仅内联 `#editError`） |
+
+补充：`parseModelsText` 成功时对模型 ID **去重并保持首次出现顺序**（同一行多次只留第一个），忽略空行，行的首尾空白被 trim。`validateDraft` 返回 `{name, base_url, models_url, auth, api_key, models}` 规范化结果。上述文案是原型与原工具一致的校验措辞；成品若由后端校验，优先原样显示后端返回的同一套消息。
+
+### 4.12 计时与动效汇总
+
+| 项 | 原型值（设计意图） | 真实产品映射 |
+| --- | --- | --- |
+| 通用按钮/行/输入过渡 | `background,border-color,color,box-shadow,transform` 各 `150ms cubic-bezier(.2,0,0,1)` | 同左；原生可用等价缓动或即时切换 |
+| toast 进入 | `240ms cubic-bezier(.2,0,0,1)`，向上淡入 8px | 同左 |
+| toast 停留 | error 8000ms；其它 5600ms | 同左；新消息覆盖旧消息并重置计时 |
+| 复制反馈 | 「已复制」1600ms 后还原 | 真实剪贴板写入成功后显示同反馈 |
+| Key 检测模拟 | 1500ms 自动可用；取消后 450ms 落定 | 真实异步时长；不设假延迟 |
+| 拉取模拟 | 1500ms 返回；取消后 320ms 落定；等待提示写「最多等待 15 秒」 | 真实网络时长（默认总预算 15s，可取消即中止） |
+| `.spin` 转圈 | 16×16、2px 环、`spinActor .8s linear infinite` | 同左；减少动效时停转/近似静止 |
+| `prefers-reduced-motion` | 动画与过渡时长全部压到 `.01ms !important` | 原生若有系统减少动效偏好则禁用过渡/转圈动画 |
+
+## 5. 交互约定（hover / active / disabled / focus / 选中）
+
+### 5.1 焦点环、键盘与焦点归还
+
+- 全局键盘焦点：`:where(button, input, select, textarea):focus-visible { outline:2px solid var(--accent); outline-offset:2px }`。实测按钮键盘 Tab 聚焦后 `outline:2px solid rgb(155,91,50); outline-offset:2px`；不占布局、圆角外描边随元素形状。`outline-offset:2` 可能超出列表滚动容器，`.provider-list/.model-list` 的 `padding:2px;margin:-2px` 就是为此预留；原生绘制焦点框时不要裁掉它。
+- 输入类控件获得 `:focus-visible` 时更细：`outline:none; border-color:var(--accent); box-shadow:var(--focus-ring)` = 边框 `#9b5b32` + 外圈 `0 0 0 4px rgba(155,91,50,.24)`。鼠标聚焦与键盘聚焦输入框都显示该环（实测点击 `#editKey` 后同款）；脚本打开编辑页对 `#editName` 的初始聚焦不带环（`:focus-visible` 不匹配），首次 Tab 到 `#editUrl` 即出现环。原生实现建议：键盘/输入光标在控件内时显示与 focus-visible 一致的强调边+外发光。
+- `.toast-close:focus-visible { outline-color: var(--surface-warm) }`（深底上用暖白描边）。`.skip-link:focus { top:12px }`（Tab 首站可见，平时藏在视口外 top −64）。
+- 列表方向键：`#providerList` 与 `#modelList` 的 `keydown` 监听 `ArrowDown / ArrowUp / Home / End`（检测中或其它键忽略）。当前焦点在行上时以该行为基准；否则从 `aria-selected="true"` 的行起（找不到取 0）。下一个索引：Home→0，End→末项，ArrowDown→`(i+1)%n`，ArrowUp→`(i-1+n)%n`（循环）；`preventDefault()` 后 `rows[next].focus()` 并立即执行对应的 `selectProvider` / `selectModel`，所以键盘移动即改变选中、右侧档案/状态行/按钮实时联动。行禁用时不响应。Enter/Space 由原生 button 触发 click 选中。
+- 双击供应商行：`selectProvider(id)` 成功（非检测中）后立刻 `openEditor(p)`；双击模型无特殊行为。编辑/新增入口：按钮点击。
+- 模态：原生 `<dialog>.showModal()` 焦点陷阱；打开时聚焦动作区按钮（删除确认默认聚焦「取消」，普通提示默认聚焦「知道了」）；Esc 触发 `cancel` → 关闭；删除确认的 `close` 若未点确认按取消处理。「知道了」点击执行回调（如有）后关闭。
+- Esc 全局监听：若 `#toast` 可见则隐藏 toast（不加 `preventDefault`；同时有模态打开时原生 dialog 自己处理 Esc）。编辑页 Esc **不会**退出（尽管注释提到可作取消；实现仅隐藏 toast），退出用「取消」或保存成功。
+- 焦点归还：编辑器打开后 `name.focus(); name.select()`；关闭（取消或保存）后 `requestAnimationFrame` 聚焦选中的供应商行（若无则 `#addProviderBtn`）。原型实测保存后 `activeElement` 为选中的 `.provider-row`。删除确认取消后焦点由浏览器还原到触发按钮。
+- 语义标记：两列表 `role="listbox"`，行 `role="option" aria-selected="true|false"`；徽标与 toast `role="status" aria-live="polite"`；`#checkLine role="status" aria-live="polite"`、`#fetchStatus role="status" aria-live="polite"`；hero 警告、内联编辑错误 `role="alert"`；dialog `aria-labelledby="modalTitle" aria-describedby="modalMessage"`；`<main id="mainContent" tabindex="-1">` 作为 skip-link 目标；toast-close `aria-label="关闭提示"`；装饰图标与 svg sprite `aria-hidden="true"`。原型检查中测试钮 `aria-busy="true"`，结束移除。原生 Win32 用等价无障碍/UIA 名称与实时区域通报。
+
+### 5.2 按钮状态矩阵
+
+通用 `.btn`：`inline-flex;align-items:center;justify-content:center;gap:8px;min-height:44px;padding:0 16px;border:1px solid transparent;border-radius:16px;font-size:14px;font-weight:650;line-height:1;white-space:nowrap;user-select:none;cursor:pointer`；过渡 `background,border-color,color,box-shadow,transform` 全部 `150ms var(--ease-standard)`。`:active:not(:disabled) { transform:translateY(1px) }`（所有变体的按下反馈）。hover/active 规则均带 `:not(:disabled)`：禁用时悬停不变色。`font-weight:650` 为可变字重语义；原生无 650 字重时取 600 或 650（SemiBold/Bold 间按字体可用性，以视觉相近优先，参考表实测来自浏览器合成）。
+
+| 变体 | 常态 | hover（可用时） | active（可用时） | disabled |
+| --- | --- | --- | --- | --- |
+| `.btn-primary` | 底 `--accent #9b5b32`，边同色，字 `#ffffff`；padding 左右20；投影 `rgba(155,91,50,.90) 0 12px 24px -14px`（deck 下 min-height46） | 底/边 `--accent-hover #8a512c`，字白，投影不变 | 底/边 `--accent-active #7e4927`，字白，投影不变，另整体下移1px | opacity .42，`box-shadow:none`，字仍白但随整体变淡；底声明仍 accent。not-allowed |
+| `.btn-outline` | 底 `--surface #fffdf8`，边 `#b0a598`（border mix22%），字 `--fg #201914` | 底 `--surface-warm #f1e3cf`，边 `#93897e`（mix36%），字 `--fg` | 无独立变色，仅下移1px（若同时仍悬停则保持 hover 色） | 同上 opacity .42、投影 none、not-allowed；声明底/边/字不变 |
+| `.btn-soft` | 底 `#f7eee0`，边 `--border-soft #eee4d7`，字 `--fg-2 #4c4037` | 底 `--surface-warm #f1e3cf`，边 `--border #ded2c3`，字 `--fg #201914` | 仅下移1px | opacity .42；声明色不变 |
+| `.btn-ghost` | 透明底、透明边（占1px），字 `--fg-2 #4c4037` | 底 `rgba(241,227,207,.72)`，字 `--fg #201914`，边仍透明 | 仅下移1px | opacity .42，bg 仍透明（悬停不变） |
+| `.btn-danger`（仅模态确认删除） | 底/边 `--danger #b33a3a`，字 `#fff` | 底/边 `#a03333`（danger 混黑8%），字白 | 仅下移1px（无额外深色） | opacity .42、`box-shadow:none`；合成约 #dfaba8/#fffefb |
+| `.btn-small`（编辑/删除） | 在 ghost 基础上 `min-height:44px;padding:0 10px;border-radius:10px;font-size:13px;gap:6px`；图标16×16 | 同 ghost hover（实测底 rgba(241,227,207,.72)、字 fg） | 同 btn 下移1px | 同 `.btn:disabled` |
+| `.copy-btn`（复制 Key） | 见 §3.4：底 `#fbf6ee` 边 `#eee4d7` 字 fg-2，12px/650，radius10，padding 0 11，gap6，图标14 | 底 `#f1e3cf` 边 `#ded2c3` 字 fg | 同 btn 下移1px | 原型不主动禁用；`.is-copied` 覆盖为绿系（见 §1.4-D），`opacity:1` |
+| `.deck-actions .btn` | 左右 padding 14（primary 20）；primary min-height46 | 同各自变体 | 同各自变体 | 同上；检测中所有 deck 按钮 disabled（测试钮按钮态例外见 §4.9） |
+
+### 5.3 禁用与锁定矩阵
+
+**主界面（`renderControlStates()`）**——`checking = !!state.checking`；`hasProvider = !!currentProvider()`；`hasModel = hasProvider && selectedModel && p.models.includes(selectedModel)`：
+
+| 状态 | 刷新 | 新增 | 编辑 | 删除 | 撤销 | 测试 | 应用 | 供应商/模型行 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 非检测，有供应商+有效模型，有历史（初始演示） | 可用 | 可用 | 可用 | 可用 | 可用 | 可用（outline） | 可用（primary） | 可用 |
+| 非检测，无历史（如用户删光或撤销到底） | 可用 | 可用 | 视供应商 | 视供应商 | **禁用**（opacity .42） | 可用 | 可用 | 可用 |
+| 非检测，无供应商 | 可用 | 可用 | 禁用 | 禁用 | 视历史 | 禁用 | 禁用 | 无行 |
+| 非检测，有供应商但无有效模型 | 可用 | 可用 | 可用 | 可用 | 视历史 | 禁用 | 禁用 | 模型可能为空态 |
+| Key 检测中（含取消请求中） | **禁用** + `.is-busy` 隐藏图标、文案仍「刷新」 | **禁用** | **禁用** | **禁用** | **禁用** | 特例：取消前可用且软底「取消检测」+ x；请求取消后禁用并换 spinner | **禁用** | 全部 `disabled`，整行 opacity .42、not-allowed |
+
+- 会话守卫 `busy` / `unknown` **不会**把应用或撤销预先置灰；它们保持可用，点击后由 `guardErrorText()` 拒绝：error toast + 对应模态，不修改配置。这是原型也是真实产品必须保留的「点击时二次守卫」语义（守卫状态可能在用户停留期间变化）。`idle` 放行。
+- 禁用态视觉统一：整控件 opacity .42、`box-shadow:none`、`cursor:not-allowed`；行禁用由 `.provider-row:disabled,.model-row:disabled` 同一规则处理；原底色/文字/勾选不换色，只整体淡出并禁止悬停高亮。禁用控件不能聚焦/触发点击，不响应方向键选择。
+- 编辑页锁定矩阵（`renderEditorBusy()`，拉取期间）：`#editName #editUrl #editModelsUrl #editAuth #editKey #editModels` 禁用（opacity .52、底 `#fcf8f1`、not-allowed）；`#saveProviderBtn #cancelEditBtn` 禁用（opacity .42、投影移除、not-allowed）；`#fetchModelsBtn` 取消请求前保持可用（软高亮 `.is-active`），请求取消后禁用 opacity .42；`#copyKeyBtn` 若可见保持可用。拉取结束（成功/失败/取消）全部恢复。原型 `onSaveProvider` 在 fetching 时直接 return，`closeEditor` 同样防护；真实产品也必须保证进行中的请求不能被重复提交或关页丢失。
+
+### 5.4 列表选中、悬停、点击与滚动
+
+- 供应商行：默认透明底/透明边，头像奶油底；**hover**（未选中、可用）底 `#f7efe1`、meta 变 `--fg-2`、空心勾圈边框 `#7a6d63`；**选中**底 `--surface-warm #f1e3cf`、边 `--border #ded2c3`、头像变深烘底白字、勾圈深底白勾、meta `--fg-2`。选中后再 hover：底被 hover 规则提亮为 `#f7efe1`，边框/头像/勾仍为选中态（实测）。
+- 模型行：默认透明底/透明边、字 `--fg-2`、空心勾边 `--border`；**hover** 底 `#f7efe1`、字变 `--fg`、勾圈仍空心且边不变；**选中**底 `#f1e3cf`、边 `#ded2c3`、字 `--fg`、勾圈深底白勾；选中后再 hover 底同样暂时变 `#f7efe1`。字重不随状态变化。
+- 单击切换选中即时联动：供应商 → 模型列表重绘并默认选其首项、连接档案重绘、检查行可能变成「上次检测（非当前选择）」、按钮可用性更新；模型 → 只更新选中态、检查行新旧前缀判断、按钮。检测中行整体被 disabled，点击/双击/方向键均不生效。
+- 滚动：列表 `overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--border) transparent`，供应商上限 204px、模型上限 214px；滚动只发生在栏内，列头、底部操作条不动。选择长名称/长模型 ID 时 `overflow-wrap:anywhere` 允许折行并增高行（`min-height` 而非固定高度），不横向溢出。模型/端点的长文本同理（hero、detail、toast）。
+- 编辑页切换文案与状态见 §4.10；返回主界面后选中供应商/模型保持 `renderMain()` 结果并把焦点放到选中行。
+
+### 5.5 输入框 / 下拉 / 文本域状态
+
+| 状态 | 样式（`.input/.select/.textarea` 共用，特例注明） |
+| --- | --- |
+| 默认 | 底 `#fdfaf3`（bg 48% + surface），1px 边 `--border #ded2c3`，圆角13，字 `--fg`；输入类 44px 高（textarea 176px）；placeholder `--muted #7a6d63` 不透明 |
+| hover（可用） | 边 `color-mix(in oklab, var(--border), var(--fg) 26%)` ≈ `#a89d90`（实测可能显示 oklab 原值）；底/字不变；textarea/select 同规则 |
+| 键盘/点击聚焦 | 边 `--accent #9b5b32` + `box-shadow:0 0 0 4px rgba(155,91,50,.24)`；`outline:none`；hover + focused 时边仍 accent；过渡 border-color/box-shadow/background 150ms |
+| disabled（拉取中） | `opacity:.52;cursor:not-allowed;background:#fcf8f1`；边保持 `--border`，placeholder/值随整体淡出；不响应输入；select 仍显示当前选项，textarea 仍显示手填文本 |
+| `.input.mono` | SF Mono 13px / 行高19.5 / 字距-.13px（URL、模型列表地址） |
+| `.input.secret` / `.is-masked` | SF Mono 14px / 行高21 / 字距+.28px；`is-masked` 字色 `--fg-2`（编辑初始掩码文本）；聚焦后移除类回到 `--fg` 并用 `type=password` 圆点 |
+| select | `appearance:none` 去掉原生箭头，自绘 `#i-chevron` 16×16 位于右侧13px 垂直居中，颜色 `--muted`，不截获鼠标；右侧预留 padding38px |
+| textarea | 行高1.7（22.1px），字距-.13px，padding 11px 14px，`resize:vertical`，细滚动条滑块 `--border`；placeholder 可多行 |
+| 全局选区 | `::selection` 底 `#dcc0a7` 字 `#201914` |
+
+- Key 输入框完整焦点行为（编辑已有）：初始 `type=text` + 掩码值 + `is-masked` → 任一聚焦方式（鼠标/键盘）触发 `focus` → 清空可见掩码、`type=password`、去 `is-masked`、边框+焦点环出现；输入的字符只显示为圆点；提示仍为「留空保留现有 Key」；失焦不恢复掩码（保持密码框，空值保存时沿用已保存 Key；输入了新值则用新值）。新增态始终 `type=password` 空白+占位符。真实产品按相同交互把新 Key 写入真实库，绝不把已保存明文回填到可见控件；掩码串仅用于展示/占位。
+- 点击复制钮不会改变 Key 输入框的掩码/UIA 值；只更新按钮为「已复制」1600ms。
+
+### 5.6 浮层交互与动效
+
+- toast：任意时刻可由 `showToast` 替换文本/图标并重置 240ms 入场上滑淡入动画与计时；非 error 5.6s、error 8s 自动消失；点关闭钮或 Esc 立即隐藏；`hidden` 用 `display:none!important`。toast 不抢焦点（`role=status` 非阻塞）。真实产品错误提示保留到 8s 且同样在适当位置留可追溯信息（原型对内联/模态双写只用于保存报错，其它错误为 toast+可能的模态）。
+- 模态：顶层居中、遮罩 `rgba(32,25,20,.52)+blur(3px)` 覆盖全屏含 toast（实测打开删除确认时底部 toast 被压暗模糊）；动作按钮悬停/按下/聚焦遵循 §5.2；不提供右上角 X；背景交互被原生 dialog 阻断。删除确认成功后弹 success toast 并回到主界面更新；取消无任何状态变化。
+- 减少动效：`@media (prefers-reduced-motion: reduce)` 下所有元素动画/过渡缩到 `.01ms !important`（入场位移几乎瞬时）；原生遵守系统「显示动画」关闭时同理。
+
+---
+
+## 6. 验收清单（逐项勾选）
+
+**A. Token 与颜色**
+- [ ] 六个核心色、辅助色、语义色值与 §1.1 一致；深色块文字只用 surface 及透明度混合，无新色相；未出现渐变按钮、玻璃拟态、emoji。
+- [ ] 主按钮 hover `#8a512c` / active `#7e4927`；描边按钮 hover 底 `#f1e3cf` 边 `#93897e`；幽灵 hover `rgba(241,227,207,.72)`；柔和 hover `#f1e3cf` 边 `#ded2c3`；危险 hover `#a03333`。
+- [ ] 徽标三态（success/danger/warning）文字、底、边、圆点及 4px 光晕与 §1.4-C 一致；状态带成功/警告/危险/信息文字使用混合后的深色（如 `#41613a`、`#7c5327`、`#8a3330`、`#7b4a2b`），不是原色浅底小字。
+- [ ] 焦点环 2px `--accent` offset2（按钮）/ 边框 accent + 4px `rgba(155,91,50,.24)`（输入）；选区底 `#dcc0a7`。
+- [ ] 禁用态整控件 opacity .42、无投影；输入框禁用 opacity .52、底 `#fcf8f1`。
+
+**B. 主界面 1440×1000**
+- [ ] app 宽 1180 居中（x130..1310），上内边距18/下20；顶栏 y18..62 高44；hero y78..304.78 高226.78；工作台 y322.78..838.8；页面不滚动。
+- [ ] 品牌标 44×44 圆角16 赤陶底白标；主名19/700、副标11.5/.12em muted 且**已替换演示字样**。
+- [ ] hero：左列宽583.19 主模型衬线 51.12px/53.676/400/-1.278px 暖白；右列宽496.81 左边线15%白、padding-left28；Base URL 与认证 Key 标签11/500/.1em/66%白，值等宽13/1.55；字段间距8；槽位三列各288、键10.5/65%白、值12.5/暖白；只读胶囊、光环位置与透明度正确。
+- [ ] 工作台头部 padding `15 24 14 28`，标题19/700，说明13 muted；新增按钮 44 高软底 130 宽（字体度量容差）。
+- [ ] 三栏 286/318/574，竖分隔 x417、x735 为 1px `--eee4d7`；列头三栏同一水平线；行首 y471.67。
+- [ ] 供应商行 60 高、234 宽、gap6、padding 9/11、圆角16、gap11；头像36圆角12、选中反色；名称14.5/650、元信息11.5；勾圈20（模型18）选中深底白勾；编辑/删除幽灵小按钮 44 高圆角10；「双击可编辑」11px muted 右靠。
+- [ ] 模型行 44 高、269 宽、圆角13、padding 8/11、gap10，ID 等宽12.5；选中暖底暖边+勾；未选字 fg-2。
+- [ ] 连接档案 8 字段齐全（含**模型数**）：名称19/700；ID 等宽11 胶囊；dt 11/500/.06em muted；dd 13.5/1.55 fg；代码等宽12/1.6/-.12px；两列各249.5 gap22 行距10；API Key/地址规则与空值回退正确；模型列表地址默认文案与 `OpenAI 兼容` inline-tag 或「未单独设置（沿用主 Base URL 的 /v1/models）」正确；补入模型数后 1440×1000 仍完整可见不溢出。
+- [ ] 底部操作台高约95（内容增长可撑高）、浅暖底 `#fcf8f1`、顶边线、padding `14 24 14 28` gap22；状态带三行 12.5/1.55 gap4，首行加粗 fg，图标15×15 上偏2px；三按钮：幽灵撤销140×44、描边测试约142×44、赤陶主按钮约218×46 箭头在右、圆角16 gap8、主按钮带投影。
+- [ ] toast 底部居中 fixed bottom24、z60、最大宽780、深底暖白字、圆角16、阴影 elev-raised、图标18暖色、关闭44×44、单行高48；error 8s/其它5.6s；模态 464 宽圆角24、标题20/700、正文14/1.75 fg-2、内边距26/26/22、遮罩52%+3px 模糊；删除确认危险图标底 `#f8ebe7` 字 danger、取消/确认按钮正确，默认焦点取消。
+
+**C. 编辑页**
+- [ ] 同窗口切页：主页面隐藏、顶栏保留；卡片 (130,78,1180×817.23)，1440×1000 无滚动；footer 不吸底、整页随窗口变矮滚动；取消/保存后回主界面并聚焦选中行。
+- [ ] editor hero 127.19 高：padding `17 32 15`，eyebrow 下边距8、胶囊「资料编辑」、标题30/700/38.1/-0.3px、lead 13.5/1.6/78%白 max-width620、光环390×390；新/旧标题正确。
+- [ ] 三节左说明184 + gap28 + 右字段902；分隔线仅在第2、3节顶；第一节 padding-top17，其余 padding15 0；编号等宽11 muted 带14×1短横；h3 17/700/23.8、说明12.5/1.65 muted；节起止 y206.19/438.81/589.23/底823.23。
+- [ ] 名称/URL 行 256.94+16+629.06；认证/Key 行 264+16+622；标签13/650、普通标签带22高下距5、认证行标签带44高下距3；输入框44高圆角13底 `#fdfaf3` 边 `--border` padding 水平14；URL/模型地址等宽13；Key 等宽14字距.28；下拉自绘 chevron；textarea 614×176 等宽13行高22.1 padding 11/14 resize vertical。
+- [ ] 提示12/1.55 muted 上距4，`code` 等宽11.5；key-hint fg-2；新增/编辑 hint 文案正确；复制钮仅编辑态显示在 API Key 标签带右端，44高圆角10 bg底 fg-2字，点击「已复制」绿系1600ms、禁用态不受拉取影响。
+- [ ] Key 新增密码框空白；编辑初始 text+掩码字色 fg-2；点击/聚焦立刻清空转 password 去掩码类，输入圆点；留空保留行为说明正确。
+- [ ] 模型目录左列614 + gap16 + aside 272；aside 圆角16底 `#f8f0e4` padding15 min-height176；拉取按钮 240×44 白底描边，含云标；状态行13/1.68 gap8 图标16 上偏4px；caption 11.5/1.55 fg-2 吸底；忙碌时按钮 `#f5eada` + spinner 替换云标 + 标签「取消拉取」，取消请求禁用+「正在取消…」；状态文案/颜色/图标全表一致。
+- [ ] footer 高71 padding `12 32` 顶边线 `#fcf8f1`；说明12/1.6 muted gap7 图标14；错误内联13/600 `#8d3431` 上图标16 mt3 下距6；按钮「取消」幽灵62×44 + 8 +「保存供应商」主按钮138×46 对勾在左；拉取中均禁用。
+
+**D. 文案 / 状态 / 交互**
+- [ ] 会话徽标三态文案与守卫行/图标色调/长句标点完全一致；忙碌/无法确认时不预先禁用应用/撤销，点击弹对应标题正文并 toast。
+- [ ] Hero 空态「未设置」、双认证歧义原文、槽位隐藏条件、maskKey 三规则正确；警告条接口已接入真实告警而不是永远隐藏。
+- [ ] 供应商/模型空态三套文案、计数单位「家/个/—」、头像首字回退「供」、meta `${n} 个模型` 正确。
+- [ ] 连接档案 8 标签（含模型数）与空值显示逐项正确，掩码永不明文。
+- [ ] 状态带上次切换有/无历史两句；Key 检测六种展示行（未检测/检测中/正在取消/可用/已取消/过期结果前缀）颜色与图标正确；真实更多终态按映射落色。
+- [ ] toast 17 条文案、图标映射、时长、关闭钮、Esc、替换重置正确；4 类模态标题正文按钮焦点与关闭语义正确；保存错误内联+模态同句。
+- [ ] 按钮加载/取消：刷新 `.is-busy` 隐图标不改字；测试变 soft+x「取消检测」→ spinner+禁用；拉取「取消拉取」→「正在取消…」；复制「已复制」；应用/保存无虚构 loading 文案；所有禁用条件矩阵正确。
+- [ ] 校验错误文案（§4.11）与真实后端一致；保存与拉取前缀不同；拉取失败/取消/空结果不覆盖手填模型；成功只填编辑框、保存才写库。
+- [ ] 悬停/按下/焦点/选中/禁用状态按 §5 实现；键盘方向键/Home/End/双击/Esc/焦点归还/跳转链接可用；长端点与长名称换行不截断、不横向溢出。
+
+---
+
+## 附录 A：SVG 图标 sprite（`target/ui-ref/sprite.txt`）
+
+统一 24×24 viewBox、线性描边（`.icon` 默认 18px、stroke-width 1.8、round 线帽/连接、`fill:none`、`stroke:currentColor`），特殊尺寸见各节。共 20 个符号：
+
+| 符号 id | 形态要点 | 使用位置 |
+| --- | --- | --- |
+| `i-refresh` | 不闭合圆弧箭头（回转刷新） | 顶栏刷新按钮 |
+| `i-plus` | 十字加号 | 新增供应商 |
+| `i-pencil` | 斜铅笔+底线 | 编辑按钮 |
+| `i-trash` | 垃圾桶带竖线 | 删除按钮、删除确认模态图标（21px） |
+| `i-check` | 对勾 | 行选中勾（12/11px，stroke2.4）、保存供应商按钮18px |
+| `i-check-circle` | 圆环内对勾 | toast success、Key 检测可用图标、拉取成功状态 |
+| `i-shield` | 盾牌内对勾 | 守卫空闲行图标、编辑页说明 `.editor-note` |
+| `i-history` | 逆时针历史钟箭头 | 上次切换行 |
+| `i-key` | 钥匙圆环+齿 | 测试按钮、Key 检测默认/取消态图标 |
+| `i-alert` | 三角感叹号 | toast warning/error、守卫忙碌/无法确认、检查行 info/warning/danger、hero 警告、内联错误、模态、拉取失败/警告状态 |
+| `i-info` | 圆环内 i | toast info/neutral、拉取状态 neutral/info |
+| `i-x` | 叉号 | 测试按钮取消态图标、toast 关闭 |
+| `i-copy` | 两层重叠文档 | 复制 Key 按钮（14px） |
+| `i-arrow` | 右箭头 | 应用主按钮尾部（18px） |
+| `i-undo` | 回弯箭头 | 撤销按钮 |
+| `i-lock` | 闭合挂锁 | 连接档案列头「只读」（13px） |
+| `i-cloud` | 云+向下箭头 | 拉取按钮云标（拉取中隐藏） |
+| `i-chevron` | 向下折线 | 下拉自绘箭头（16px） |
+| `i-inbox` | 收件托盘方框 | 所有 `.empty-state`（24px，muted） |
+| `i-arrow-up` | 右上斜箭头方框 | sprite 保留，当前流程未引用 |
+
+另有品牌标（非 sprite，见 §2.2）：三条横线+三圆点、stroke-width 1.9。所有装饰性图标 `aria-hidden="true"`。
+
+## 附录 B：原型初始演示状态（验收对照预览图用）
+
+| 项 | 演示值 |
+| --- | --- |
+| 供应商库（顺序） | ① id1「主力工作台」`https://api.example.com/anthropic`，models_url=null，auth=`bearer`，3 模型 `claude-opus-5-5 / claude-sonnet-5-5 / claude-haiku-5-5`<br>② id2「团队中转」`https://relay.example.com/anthropic`，models_url=null，auth=`apikey`，模型顺序 `claude-sonnet-5-5 / claude-haiku-5-5 / claude-opus-5-5`<br>③ id3「本机实验网关」`http://192.168.1.12:3425`，models_url=`http://192.168.1.12:8000/v1`，auth=`bearer`，模型 `local-coder-32b / local-reasoner-14b / qwen3-coder-next` |
+| 初始选中 | 供应商 id1「主力工作台」；模型 `claude-opus-5-5`（其首项） |
+| 初始当前 Claude 配置 | `primary_model=claude-sonnet-5-5`，`base_url=https://api.example.com/anthropic`，`auth_token=sk-ant-demo-7f3a9c2e-4b1d-4e2f-9a7c-000000000000`，`api_key=null`；槽位 3 项见 §4.3 |
+| 初始历史 | 1 条：`主力工作台 / claude-sonnet-5-5 / 2026-12-18 14:32:08`，before 为团队中转配置（relay URL、apikey、主模型 haiku、原三槽位）。故初始撤销可用；撤销后回到该快照。 |
+| 初始守卫 | `idle`：无进程，徽标 success 空闲，文案见 §4.2 |
+| 初始 lastCheck | `null`：Key 检测尚未检测 |
+| 页面 | `main`，toast/modal 隐藏，编辑页 hidden |
+| 连接档案（id1 选中时） | 名称主力工作台；ID 1；Base URL `https://api.example.com/anthropic`；Messages 端点 `https://api.example.com/anthropic/v1/messages`；认证方式「Bearer 认证（AUTH_TOKEN）」；API Key `sk-ant-dem***************`；模型列表地址默认说明；模型数 3（待补字段）。切到 id2 时 API Key `sk-team-de***************`（TEAM_KEY 前10码 `sk-team-de` + 15 星）、认证方式变「API Key 认证（x-api-key）」、Messages 端点 `https://relay.example.com/anthropic/v1/messages`、模型列表地址仍为「未单独设置（沿用主 Base URL 的 /v1/models）」。切到 id3 时 Base URL `http://192.168.1.12:3425`、Messages 端点 `http://192.168.1.12:3425/v1/messages`、API Key `local-demo***************`（LOCAL_KEY 前10码 `local-demo` + 15 星）、模型列表地址显示 `http://192.168.1.12:8000/v1/models` + `OpenAI 兼容` 标签。 |
+
+> 以上演示数据仅用于设计走查与原型回归；成品实现严禁硬编码这些值，所有显示从真实状态读取。规范正文中的实测盒坐标/宽度均可在 1440×1000、DPR1、字体栈回退一致的环境复现；若系统字体不同，文本宽度会有几像素差异，属于允许的字体度量容差，布局间距、字号、行高、字重、颜色不得偏离。
+
+
+
+

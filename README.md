@@ -2,7 +2,7 @@
 
 一个面向 Windows 的原生小工具，用来查看 Claude Code 当前的模型配置、拉取并整理供应商的模型列表、检测 Key 是否可用，并把选定的「供应商 / 模型」一键应用到 Claude Code。
 
-- 原生 Win32 图形界面，单个约 0.63 MiB 的 exe，无安装器、无 WebView、无常驻后台服务
+- 原生 Win32 图形界面（「咖啡工坊」暖色主题，自绘 GDI+/ClearType 双缓冲渲染 + 原生 EDIT 输入控件），单个约 0.80 MiB 的 exe，无安装器、无 WebView、无常驻后台服务
 - 窗口可拖拽放大或最大化；输入框、列表和底部操作区按可用空间同步展开，不小于 1060×700 的基准布局
 - 应用空闲时工作集约 12 MB（私有内存约 2 MB），无常驻后台服务或高频轮询
 - 只在 Claude 的 `settings.json` 里改动白名单字段，不生成长期备份文件，不改任何其他文件
@@ -22,6 +22,20 @@
    - 点击 **撤销上次切换**：恢复到切换前这些字段的值。
 6. 切换或撤销成功后，请**新开 Claude Code 会话**；已经在运行的旧会话不会热更新模型。
 7. 可拖拽窗口边缘或右下角放大窗口，也可以使用最大化按钮；输入框、两个列表、详情区与底部按钮会随窗口同步扩展，文字和控件不会重叠。
+
+## 界面结构
+
+界面按 `H:\OpenDesign-design-draft\claude-switch` 的「咖啡工坊」设计稿施工（量化规范见 `docs/ui-design-spec.md`）：
+
+- **磨砂标题条**：无系统外框；自绘圆角 + 浅暖白霜面 + 柔和外投影。标题条左侧是品牌标记与「Claude 模型切换器」，中段内嵌会话守护状态徽章（会话空闲 · 可切换 / 会话忙碌 · 暂不可写入 / 状态待确认 · 暂不可写入）与「刷新」按钮，右侧是最小化/最大化(还原)/关闭；整条可拖动（按钮区域除外）。
+- **深烘 Hero（紧凑配置摘要条）**：展示当前 Claude 配置（主模型以约 24–36px Georgia 展示，默认宽约 135px 高、无槽位时约 84px；Base URL、认证 Key 掩码）；本地配置读取失败或不可用时给出简短原因；存在未完成的写入时在 Hero 内显示警示条；已设置的可选槽位才列出，按可用宽度自动分列。
+- **三栏工作台（紧凑、流体铺满）**：内容宽度 = 窗口宽度 − 32px（左右各留 16px 呼吸边，没有固定 1180 容器、不居中），供应商列 220–300px、模型列 250–420px、连接档案吃剩余宽度，三列等高。供应商列表每条为一行（首字头像 + 名称 + 模型数，行高 36px；单击选中、双击编辑；右上角「新增供应商」）；模型列表每条为一行（单选圆点 + 名称，行高 28px，默认模型勾选）；连接档案展示名称、供应商 ID、Base URL、Messages 端点、认证方式、Key 掩码、模型数、模型列表地址。列表视口随窗口高度拉伸、工作台一直铺到窗口底部，默认窗口（逻辑 1252×920）一屏可显示 10 条以上的供应商与模型（列表超出时可用滚轮/键盘滚动）。
+- **命令栏**：运行中会话状态、上次切换记录、Key 检测结果/进度，以及「撤销上次切换」「测试所选 Key / 取消检测」「应用所选模型到 Claude」三个动作。
+- **编辑页**：通栏流体（卡片左右各留 16px、随窗口变宽；三节左列说明约 184px，字段区随宽度伸展，右侧拉取卡片 240–360px）：深色标题区 + 三段表单（连接信息 / 认证凭据 / 模型目录）；输入框为空时显示占位符（Key 与模型文本域同样支持），聚焦的输入框带橙色描边与光晕，编辑已有供应商时密码框先显示固定长度掩码；右侧「拉取模型列表」卡片显示空闲说明、按当前「模型列表地址」变化的请求说明、拉取进度/结果与底部限制说明。
+- **反馈**：左下/底部居中的 Toast（信息 / 成功 / 警示 / 错误，可手动关闭并自动消失）、删除确认弹窗（危险操作）、错误弹窗；所有文案与状态由真实数据驱动。
+- **键盘**：Tab / Shift+Tab 在控件与输入框间循环，Enter / Space 激活当前控件，方向键移动列表选择或切换认证方式，Esc 关闭弹窗或退出编辑页（后台检测/拉取进行中时不退出）。
+- **滚动**：鼠标滚轮滚动页面或指针所在的供应商 / 模型列表；焦点不在输入框时，PageUp / PageDown 翻页、Home / End 直达页首 / 页尾。界面完全自绘，**不画浏览器式滚动条**（原生窗口、原生 EDIT 输入框与 GDI+ 自绘，不使用 Electron / WebView）。
+- **缩放与 HiDPI**：进程启用 Per-Monitor V2 DPI 感知。有效缩放 = 系统 DPI 缩放 × 大屏舒适系数，其中舒适系数 = `clamp(min(工作区宽/1920, 工作区高/1040), 1.0, 1.75)`（例如本机工作区 2560×1392 @100% 时取 1.333；4K@150% 时被工作区适配限制在约 2.21），并始终把默认窗口限制在工作区内（极端小屏才允许低于系统 DPI 缩放）。因此高分辨率或大尺寸屏幕上文字、控件与间距会随分辨率自动放大，而不是维持 13px 的物理小字；默认窗口在工作区居中，跨不同缩放的显示器时由 `WM_DPICHANGED` 用新显示器 DPI 重算缩放并重建字体。
 
 ## 改动边界
 
@@ -112,6 +126,25 @@ cargo test --locked
 
 产物为 `target\release\ClaudeSwitch.exe`。测试只使用临时目录和本地回环 mock 服务，不读写真实 Claude 配置、不访问真实模型服务。
 
+界面与交互验收（同样在隔离沙箱与本机回环 mock 中运行，不触碰真实 Claude 配置）：
+
+```powershell
+python scripts\ui_round3_verify.py --exe target\release\ClaudeSwitch.exe --out target\ui-round3
+python scripts\ui_closure_verify.py --out target\ui-closure
+```
+
+脚本真实启动成品窗口、模拟鼠标/键盘/滚轮输入并逐像素比对截图，报告分别写入 `target\ui-round3\report.json` 与 `target\ui-closure\report.json`（含被测 exe 的 SHA-256、每项检查与截图哈希）。
+
+本轮最终验收记录（exe SHA-256 `042ee86f…baf0`，815104 字节）：
+
+- `cargo test --locked`：单元 121 + 界面 92 + 跨模块 3 全部通过（另 1 个既有 `#[ignore]` 用例会临时改写系统剪贴板，需显式 `--ignored` 运行；剪贴板往返由收尾验收覆盖）。
+- `ui_round3_verify.py`：27 pass / 0 fail / 3 not_tested（该脚本未执行的成功保存 toast、复制 Key、toast 关闭三项）。
+- `ui_closure_verify.py`：21 pass / 0 fail / 0 not_tested —— 补证保存成功 toast 与落盘、复制 Key 的剪贴板逐字节往返、toast 自动消失（Apply / Undo / Save 实测 3995 / 4017 / 4013 ms）与手动关闭，以及新增 / 编辑 / 删除 / 撤销等完整交互。
+
+第三轮原生适配的改动对照、缩放公式、验收中修复的问题（无菜单窗口的 Alt 菜单模式吞键、滚轮后悬停跟随旧行、Toast 到点补时）与验收说明见 `docs/ui-round3-native-adaptation.md`。
+
+第四轮（玻璃外壳拖动卡顿/拖影/无法鼠标缩放修复、徽章与刷新并入标题条、紧凑响应式 Hero、列表与按钮去粗体）见 `docs/ui-round4-glass-typography.md`；该轮的实测数据、鼠标交互与截图记录在 `target\ui-round4\report.json`。
+
 项目结构：
 
 - `src/settings.rs`：严格读取、保留原始字节的字段级修改与回滚计划
@@ -121,7 +154,15 @@ cargo test --locked
 - `src/clipboard.rs`：用户点击「复制 Key」时的 Windows 剪贴板写入
 - `src/instance.rs`：同一登录会话内只允许一个运行实例的命名互斥体，以及唤回已有窗口
 - `src/service.rs`：供应商管理、应用/撤销、崩溃恢复与审计日志
-- `src/ui.rs`：Win32 原生界面（含可缩放窗口布局、已有 Key 的掩码显示与聚焦清空）
+- `src/ui.rs`：Win32 原生界面控制器（窗口过程、可缩放布局与几何计算、命中测试、焦点/键盘/滚动、原生 EDIT 对齐与占位符覆盖层、已有 Key 的掩码显示与聚焦清空、后台检测/拉取/剪贴板/Toast 定时器）
+- `src/ui/theme.rs`：设计 token（咖啡工坊色板、圆角、字号）与颜色混合工具
+- `src/ui/glass.rs`：无边框圆角玻璃外壳（锚定窗口的霜面纹理、分层亮沿/柔影、外轮廓圆角区域、移动只平移表面、交互式缩放延迟重建）
+- `src/ui/view_caption.rs`：磨砂标题条自绘标题与窗口控制按钮
+- `src/ui/paint.rs`：双缓冲 Canvas（GDI+ 抗锯齿矢量与半透明合成、GDI ClearType 文字、段落换行与椭圆裁剪）
+- `src/ui/icons.rs`：矢量图标（SVG path 解析与栅格化，含 Spinner 旋转帧）
+- `src/ui/view.rs`、`src/ui/view_main.rs`、`src/ui/view_editor.rs`、`src/ui/view_overlay.rs`、`src/ui/view_common.rs`：主界面（顶栏、深烘 Hero、三栏工作台、状态带）、编辑页（三节表单、拉取卡片）与 Toast/模态的纯绘制层与视图模型
+- `docs/ui-design-spec.md`：按设计稿量化出的设计规范（色值、逐区盒坐标、字体、全部状态与文案）
+- `scripts/`：设计原型基准截图（`capture-prototype-shots.py`）、成品窗口截图（`ui-shot.ps1`、`test-ui-shot.ps1`）与真实鼠标/键盘/滚轮驱动的交互验收脚本（`ui_interaction_acceptance.py`、`ui_round3_verify.py`、`ui_closure_verify.py`）
 - `resources/app.ico`、`resources/app.rc`：由 `docs/cli-256.png` 生成并内嵌的窗口/可执行文件图标与清单
 - `tests/lead_acceptance.rs`：跨模块验收测试
 - `docs/v1-internal-contract.md`：第一版内部接口与行为契约
