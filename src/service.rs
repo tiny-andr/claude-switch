@@ -1,0 +1,1712 @@
+//! 应用服务：配置检测、供应商库管理、带 guard 与写前日志的切换/撤销、崩溃恢复。
+//!
+//! 这是 UI 与底层 `settings` / `vault` / `guard` 之间的集成层：
+//! - 所有对 Claude 配置的写入都通过 `settings::plan_*` + `settings::apply_plan`；
+//! - 写入前先把 `pending` 写进加密库（写前日志），成功后推进 history 并清 pending；
+//! - 启动时按 `settings::locate_record` 的实际状态恢复未完成操作；
+//! - 运行中的 Claude 会话 / 无法确认的扫描结果一律拒绝写入；
+//! - 日志只记脱敏摘要，绝不记录 Key 或原始配置。
+
+use std::path::{Path, PathBuf};
+
+use crate::guard;
+use crate::model::{
+    normalize_base_url, AppData, AuthMode, PendingOperation, Provider, ProviderDraft, SwitchRecord,
+};
+use crate::settings::{self, ApplyTarget, ChangePosition, SettingsInspection};
+use crate::vault::{self, Vault};
+
+/// 有未完成（或状态冲突）的 pending 时，后续写入统一返回的提示。
+pub(crate) const PENDING_BLOCKED_MESSAGE: &str = "存在未完成的切换记录，请先检查 Claude 配置";
+
+/// 旧版自动导入到供应商库的内部记录名称；界面不把它当作可管理的供应商展示。
+pub const AUTO_IMPORT_NAME: &str = "当前 Claude 配置";
+
+/// `apply` 的结果。
+#[derive(Clone, Debug)]
+pub struct ApplyOutcome {
+    pub already_active: bool,
+    pub record: Option<SwitchRecord>,
+}
+
+/// 集成层核心控制器。
+pub struct AppService {
+    settings_path: PathBuf,
+    vault_path: PathBuf,
+    /// 业务日志与本地库放在同一目录：默认是 %LOCALAPPDATA%\ClaudeSwitch，
+    /// 注入路径（测试/复用）时跟随传入的库目录，绝不回落到真实用户目录。
+    log_path: Option<PathBuf>,
+    vault: Vault,
+    data: AppData,
+    notices: Vec<String>,
+}
+
+impl AppService {
+    /// 使用默认的 `~/.claude/settings.json` 与 `%LOCALAPPDATA%\ClaudeSwitch\state.dat`。
+    pub fn new_default() -> Result<Self, String> {
+        let settings_path = settings::default_settings_path()?;
+        let vault_path = vault::default_vault_path()?;
+        Self::with_paths(settings_path, vault_path)
+    }
+
+    /// 指定配置路径与本地加密库路径（测试 / 复用入口）。只读写传入的路径。
+    pub fn with_paths(settings_path: PathBuf, vault_path: PathBuf) -> Result<Self, String> {
+        let vault = Vault::new(vault_path.clone());
+        let log_path = vault_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(|parent| parent.join("claude-switch.log"));
+        let mut data = vault
+            .load()
+            .map_err(|err| format!("读取本地数据失败：{err}"))?;
+        let mut notices: Vec<String> = Vec::new();
+
+        recover_pending(
+            &settings_path,
+            &vault,
+            &mut data,
+            &mut notices,
+            log_path.as_deref(),
+        )?;
+
+        // 仅当供应商库为空时，才尝试从当前 Claude 配置自动导入（只写本地库，不改 Claude）。
+        if data.providers.is_empty() {
+            let inspection = settings::inspect_settings(&settings_path);
+            if let Some(draft) = auto_import_draft(&inspection, &mut notices) {
+                match data.add_provider(draft) {
+                    Ok(id) => {
+                        if let Err(err) = vault.save(&data) {
+                            return Err(format!("保存自动导入的当前 Claude 配置失败：{err}"));
+                        }
+                        notices.push(format!(
+                            "已从当前 Claude 配置自动导入供应商（id={id}），可继续添加或切换模型。"
+                        ));
+                        log_to_path(
+                            log_path.as_deref(),
+                            "INFO",
+                            &format!("已从当前 Claude 配置自动导入供应商（provider_id={id}）"),
+                        );
+                    }
+                    Err(err) => {
+                        notices.push(format!("当前 Claude 配置无法自动导入：{err}"));
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            settings_path,
+            vault_path,
+            log_path,
+            vault,
+            data,
+            notices,
+        })
+    }
+
+    /// best-effort 业务日志：只写与当前库同目录的日志文件。
+    fn log_line(&self, level: &str, message: &str) {
+        log_to_path(self.log_path.as_deref(), level, message);
+    }
+
+    pub fn settings_path(&self) -> &Path {
+        &self.settings_path
+    }
+
+    pub fn vault_path(&self) -> &Path {
+        &self.vault_path
+    }
+
+    /// 每次调用都重新读取磁盘上的 Claude 配置文件。
+    pub fn inspect_claude(&self) -> SettingsInspection {
+        settings::inspect_settings(&self.settings_path)
+    }
+
+    pub fn providers(&self) -> &[Provider] {
+        &self.data.providers
+    }
+
+    pub fn provider(&self, id: u64) -> Option<&Provider> {
+        self.data.provider(id)
+    }
+
+    pub fn last_record(&self) -> Option<&SwitchRecord> {
+        self.data.last_record()
+    }
+
+    pub fn pending(&self) -> bool {
+        self.data.pending.is_some()
+    }
+
+    pub fn startup_notices(&self) -> &[String] {
+        &self.notices
+    }
+
+    /// 新增（`id=None`）或修改（`id=Some`）供应商。先在克隆上修改并成功落库，
+    /// 才替换内存中的状态；任何失败都不改变内存、不改变磁盘上的库。
+    pub fn save_provider(&mut self, id: Option<u64>, draft: ProviderDraft) -> Result<u64, String> {
+        let mut new_data = self.data.clone();
+        let saved_id = match id {
+            Some(existing_id) => {
+                new_data.update_provider(existing_id, draft)?;
+                existing_id
+            }
+            None => new_data.add_provider(draft)?,
+        };
+
+        self.vault
+            .save(&new_data)
+            .map_err(|err| format!("保存供应商库失败：{err}"))?;
+        self.data = new_data;
+
+        match self.data.provider(saved_id) {
+            Some(provider) => self.log_line(
+                "INFO",
+                &format!(
+                    "已保存供应商：provider_id={} name={} models={}",
+                    provider.id,
+                    provider.name,
+                    provider.models.join(",")
+                ),
+            ),
+            None => self.log_line(
+                "INFO",
+                &format!("已保存供应商：provider_id={saved_id}"),
+            ),
+        }
+        Ok(saved_id)
+    }
+
+    /// 删除供应商（先在克隆上删除并成功落库，才替换内存）。
+    pub fn delete_provider(&mut self, id: u64) -> Result<(), String> {
+        let mut new_data = self.data.clone();
+        if !new_data.remove_provider(id) {
+            return Err("找不到要删除的供应商".to_string());
+        }
+        self.vault
+            .save(&new_data)
+            .map_err(|err| format!("保存供应商库失败：{err}"))?;
+        self.data = new_data;
+        self.log_line("INFO", &format!("已删除供应商：provider_id={id}"));
+        Ok(())
+    }
+
+    /// 把所选供应商的模型应用到 Claude 配置。
+    ///
+    /// 生产入口：两次 guard 都调用真实 `guard::find_running_claude()`（含官方会话状态探测）。
+    pub fn apply(&mut self, provider_id: u64, model: &str) -> Result<ApplyOutcome, String> {
+        let mut guard_check = real_guard_check;
+        self.apply_with_guard(provider_id, model, &mut guard_check)
+    }
+
+    /// 与 `apply` 相同，但接受可注入的 guard 判断（仅用于测试；生产入口不走这里）。
+    fn apply_with_guard<F>(
+        &mut self,
+        provider_id: u64,
+        model: &str,
+        guard_check: &mut F,
+    ) -> Result<ApplyOutcome, String>
+    where
+        F: FnMut() -> Result<(), String>,
+    {
+        if self.data.pending.is_some() {
+            return Err(PENDING_BLOCKED_MESSAGE.to_string());
+        }
+
+        let provider = match self.data.provider(provider_id) {
+            Some(provider) => provider.clone(),
+            None => return Err("找不到所选的供应商".to_string()),
+        };
+        let model = model.trim();
+        if model.is_empty() {
+            return Err("请选择要应用的模型".to_string());
+        }
+        if !provider.models.iter().any(|candidate| candidate == model) {
+            return Err("所选模型不在该供应商的模型列表中".to_string());
+        }
+
+        // 第一次 guard：确认没有运行中的 Claude 会话、扫描结果可信。
+        guard_check()?;
+
+        let target = ApplyTarget {
+            base_url: provider.base_url.clone(),
+            auth: provider.auth,
+            api_key: provider.api_key.clone(),
+            model: model.to_string(),
+        };
+        let plan = settings::plan_apply(&self.settings_path, &target)?;
+        if plan.changes.is_empty() {
+            self.log_line(
+                "INFO",
+                &format!(
+                    "apply 无需切换：当前配置已是目标（provider_id={provider_id} model={model}）"
+                ),
+            );
+            return Ok(ApplyOutcome {
+                already_active: true,
+                record: None,
+            });
+        }
+
+        let record = SwitchRecord {
+            created_at: crate::log::local_timestamp(),
+            provider_id,
+            provider_name: provider.name.clone(),
+            model: model.to_string(),
+            changes: plan.changes.clone(),
+        };
+
+        // 写前日志：先把 pending 落进加密库；失败则 Claude 完全未改。
+        let mut pending_data = self.data.clone();
+        pending_data.pending = Some(PendingOperation::Apply {
+            record: record.clone(),
+        });
+        if let Err(err) = self.vault.save(&pending_data) {
+            self.log_line(
+                "ERROR",
+                &format!("apply 写前日志保存失败，已取消（provider_id={provider_id}）"),
+            );
+            return Err(format!("无法保存切换写前日志，已取消切换：{err}"));
+        }
+        self.data = pending_data;
+        self.log_line(
+            "INFO",
+            &format!(
+                "apply 已写入写前日志：provider_id={provider_id} name={} model={model} changes=[{}]",
+                provider.name,
+                change_key_list(&record.changes)
+            ),
+        );
+
+        // 第二次 guard：防止在写前日志落盘期间新启动了 Claude。
+        if let Err(err) = guard_check() {
+            let cleanup = self.clear_pending_and_save();
+            self.log_line(
+                "WARN",
+                &format!("apply 第二次 guard 未通过，已取消（provider_id={provider_id}）"),
+            );
+            return Err(join_cleanup_error(err, cleanup));
+        }
+
+        // 真正写 Claude 配置。失败则清 pending（保存失败也如实说明）。
+        if let Err(err) = settings::apply_plan(&plan) {
+            let cleanup = self.clear_pending_and_save();
+            self.log_line(
+                "ERROR",
+                &format!("apply 写入 Claude 配置失败（provider_id={provider_id}）"),
+            );
+            let message = format!("写入 Claude 配置失败：{err}");
+            return Err(join_cleanup_error(message, cleanup));
+        }
+
+        // 成功：推进 history、清 pending，再保存本地库。
+        let mut finalized = self.data.clone();
+        finalized.push_record(record.clone());
+        finalized.pending = None;
+        if let Err(err) = self.vault.save(&finalized) {
+            // 磁盘仍是 pending 状态，内存也保持 pending，阻止继续写入。
+            self.log_line(
+                "ERROR",
+                &format!("apply 已写 Claude，但本地历史保存失败（provider_id={provider_id}）"),
+            );
+            return Err(format!(
+                "Claude 配置已更新，但本地历史保存失败，请重启应用核对状态：{err}"
+            ));
+        }
+        self.data = finalized;
+        self.log_line(
+            "INFO",
+            &format!(
+                "apply 成功：provider_id={provider_id} name={} model={model} changes=[{}]",
+                provider.name,
+                change_key_list(&record.changes)
+            ),
+        );
+        Ok(ApplyOutcome {
+            already_active: false,
+            record: Some(record),
+        })
+    }
+
+    /// 撤销最近一次成功切换，恢复到切换前的配置。
+    ///
+    /// 生产入口：两次 guard 都调用真实 `guard::find_running_claude()`（含官方会话状态探测）。
+    pub fn undo_last(&mut self) -> Result<SwitchRecord, String> {
+        let mut guard_check = real_guard_check;
+        self.undo_last_with_guard(&mut guard_check)
+    }
+
+    /// 与 `undo_last` 相同，但接受可注入的 guard 判断（仅用于测试）。
+    fn undo_last_with_guard<F>(&mut self, guard_check: &mut F) -> Result<SwitchRecord, String>
+    where
+        F: FnMut() -> Result<(), String>,
+    {
+        if self.data.pending.is_some() {
+            return Err(PENDING_BLOCKED_MESSAGE.to_string());
+        }
+        let record = match self.data.last_record() {
+            Some(record) => record.clone(),
+            None => return Err("没有可撤销的切换".to_string()),
+        };
+
+        guard_check()?;
+        let plan = settings::plan_rollback(&self.settings_path, &record)?;
+
+        let mut pending_data = self.data.clone();
+        pending_data.pending = Some(PendingOperation::Undo {
+            record: record.clone(),
+        });
+        if let Err(err) = self.vault.save(&pending_data) {
+            self.log_line(
+                "ERROR",
+                &format!("undo 写前日志保存失败，已取消（provider_id={}）", record.provider_id),
+            );
+            return Err(format!("无法保存撤销写前日志，已取消撤销：{err}"));
+        }
+        self.data = pending_data;
+        self.log_line(
+            "INFO",
+            &format!(
+                "undo 已写入写前日志：provider_id={} name={} model={} changes=[{}]",
+                record.provider_id,
+                record.provider_name,
+                record.model,
+                change_key_list(&record.changes)
+            ),
+        );
+
+        if let Err(err) = guard_check() {
+            let cleanup = self.clear_pending_and_save();
+            self.log_line(
+                "WARN",
+                &format!("undo 第二次 guard 未通过，已取消（provider_id={}）", record.provider_id),
+            );
+            return Err(join_cleanup_error(err, cleanup));
+        }
+
+        if let Err(err) = settings::apply_plan(&plan) {
+            let cleanup = self.clear_pending_and_save();
+            self.log_line(
+                "ERROR",
+                &format!("undo 恢复 Claude 配置失败（provider_id={}）", record.provider_id),
+            );
+            let message = format!("恢复 Claude 配置失败：{err}");
+            return Err(join_cleanup_error(message, cleanup));
+        }
+
+        let mut finalized = self.data.clone();
+        let popped = finalized.pop_record();
+        if !popped
+            .as_ref()
+            .map(|last| records_match(last, &record))
+            .unwrap_or(false)
+        {
+            // 理论不可达（&mut self，无并发）。此时 Claude 已恢复，保留 pending 阻止写入。
+            return Err(
+                "Claude 配置已恢复，但无法确认本地历史记录，请重启应用核对状态".to_string(),
+            );
+        }
+        finalized.pending = None;
+        if let Err(err) = self.vault.save(&finalized) {
+            self.log_line(
+                "ERROR",
+                &format!("undo 已恢复 Claude，但本地历史保存失败（provider_id={}）", record.provider_id),
+            );
+            return Err(format!(
+                "Claude 配置已恢复，但本地历史保存失败，请重启应用核对状态：{err}"
+            ));
+        }
+        self.data = finalized;
+        self.log_line(
+            "INFO",
+            &format!(
+                "undo 成功：provider_id={} name={} model={} changes=[{}]",
+                record.provider_id,
+                record.provider_name,
+                record.model,
+                change_key_list(&record.changes)
+            ),
+        );
+        Ok(record)
+    }
+
+    /// 清 pending 并保存；成功才替换内存。失败时内存仍保持 pending，阻止继续写入。
+    fn clear_pending_and_save(&mut self) -> Result<(), String> {
+        let mut cleared = self.data.clone();
+        cleared.pending = None;
+        self.vault.save(&cleared)?;
+        self.data = cleared;
+        Ok(())
+    }
+}
+
+/// 真实环境的 guard 判断（生产入口使用）。
+fn real_guard_check() -> Result<(), String> {
+    guard_check_from_report(&guard::find_running_claude())
+}
+
+/// best-effort 业务日志：没有注入日志目录时静默跳过，绝不回落到真实用户目录。
+fn log_to_path(path: Option<&Path>, level: &str, message: &str) {
+    if let Some(path) = path {
+        let _ = crate::log::log_to_file(path, level, message);
+    }
+}
+
+/// 把 `GuardReport` 映射为是否允许写入的中文判断（纯函数，可测试）。
+fn guard_check_from_report(report: &guard::GuardReport) -> Result<(), String> {
+    use guard::SessionActivity;
+    match report.activity {
+        SessionActivity::Idle => Ok(()),
+        SessionActivity::Busy => {
+            let mut pids: Vec<u32> = report
+                .sessions
+                .iter()
+                .filter(|session| session.activity == SessionActivity::Busy)
+                .map(|session| session.pid)
+                .collect();
+            if pids.is_empty() {
+                pids = report.processes.iter().map(|process| process.pid).collect();
+            }
+            pids.sort_unstable();
+            pids.dedup();
+            let pids = pids
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "检测到 Claude 会话正在回复或执行任务（PID {pids}），请等当前回复结束后再切换或撤销"
+            ))
+        }
+        SessionActivity::Unknown => {
+            let detail = if report.warnings.is_empty() {
+                "请先刷新状态；若仍失败，请结束相关 Claude 会话后再切换或撤销".to_string()
+            } else {
+                report.warnings.join("；")
+            };
+            Err(format!("无法确认 Claude 会话是否空闲，已取消写入：{detail}"))
+        }
+    }
+}
+
+/// 在错误文案后追加清理 pending 失败的信息（若有）。
+fn join_cleanup_error(message: String, cleanup: Result<(), String>) -> String {
+    match cleanup {
+        Ok(()) => message,
+        Err(err) => format!("{message}；清理未完成的切换记录也失败：{err}"),
+    }
+}
+
+fn change_key_list(changes: &[crate::model::FieldChange]) -> String {
+    changes
+        .iter()
+        .map(|change| change.env_key.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// 比较两条切换记录是否表示同一次操作（用于 Undo Before 恢复时校验 history 最后一条）。
+fn records_match(left: &SwitchRecord, right: &SwitchRecord) -> bool {
+    if left.created_at != right.created_at
+        || left.provider_id != right.provider_id
+        || left.provider_name != right.provider_name
+        || left.model != right.model
+        || left.changes.len() != right.changes.len()
+    {
+        return false;
+    }
+    left.changes.iter().zip(right.changes.iter()).all(|(a, b)| {
+        a.env_key == b.env_key && a.before == b.before && a.after == b.after
+    })
+}
+
+/// 启动时恢复未完成的写前日志。
+///
+/// 只根据 `settings::locate_record` 的实际状态推进；无法确认（Mixed / Err）时保留
+/// pending、绝不伪造历史记录，并给出醒目警告，后续写入一律被 `pending` 拒绝。
+fn recover_pending(
+    settings_path: &Path,
+    vault: &Vault,
+    data: &mut AppData,
+    notices: &mut Vec<String>,
+    log_path: Option<&Path>,
+) -> Result<(), String> {
+    let log = |level: &str, message: &str| {
+        log_to_path(log_path, level, message);
+    };
+    let Some(pending) = data.pending.clone() else {
+        return Ok(());
+    };
+    let record = pending.record().clone();
+    let located = settings::locate_record(settings_path, &record.changes);
+
+    let save_after_recovery = |data: &AppData| -> Result<(), String> {
+        vault
+            .save(data)
+            .map_err(|err| format!("保存本地数据失败：{err}"))
+    };
+
+    match pending {
+        PendingOperation::Apply { .. } => match located {
+            Ok(ChangePosition::After) => {
+                data.push_record(record);
+                data.pending = None;
+                notices.push("已恢复上次已完成的切换记录".to_string());
+                save_after_recovery(data)?;
+                log("INFO", "启动恢复：已恢复上次已完成的切换记录");
+            }
+            Ok(ChangePosition::Before) => {
+                data.pending = None;
+                notices.push("上次切换未写入 Claude 配置，已清理未完成记录".to_string());
+                save_after_recovery(data)?;
+                log("INFO", "启动恢复：上次切换未写入 Claude 配置，已清理未完成记录");
+            }
+            Ok(ChangePosition::Mixed) | Err(_) => {
+                notices.push(format!(
+                    "警告：上次切换状态无法确认，{PENDING_BLOCKED_MESSAGE}"
+                ));
+                log("WARN", "启动恢复：上次切换状态为 Mixed 或无法读取，保留 pending");
+            }
+        },
+        PendingOperation::Undo { .. } => match located {
+            Ok(ChangePosition::Before) => {
+                let matches_last = data
+                    .last_record()
+                    .map(|last| records_match(last, &record))
+                    .unwrap_or(false);
+                if matches_last {
+                    data.pop_record();
+                    data.pending = None;
+                    notices.push("已恢复上次已完成的撤销记录".to_string());
+                    save_after_recovery(data)?;
+                    log("INFO", "启动恢复：已恢复上次已完成的撤销记录");
+                } else {
+                    notices.push(format!(
+                        "警告：上次撤销的历史记录不一致，{PENDING_BLOCKED_MESSAGE}"
+                    ));
+                    log("WARN", "启动恢复：Undo Before 但 history 最后一条不符，保留 pending");
+                }
+            }
+            Ok(ChangePosition::After) => {
+                data.pending = None;
+                notices.push("上次撤销未写入 Claude 配置，已清理未完成记录".to_string());
+                save_after_recovery(data)?;
+                log("INFO", "启动恢复：上次撤销未写入 Claude 配置，已清理未完成记录");
+            }
+            Ok(ChangePosition::Mixed) | Err(_) => {
+                notices.push(format!(
+                    "警告：上次撤销状态无法确认，{PENDING_BLOCKED_MESSAGE}"
+                ));
+                log("WARN", "启动恢复：上次撤销状态为 Mixed 或无法读取，保留 pending");
+            }
+        },
+    }
+    Ok(())
+}
+
+/// 自动导入的准入判断：合法 BaseURL + 主模型非空 + AUTH_TOKEN / API_KEY 恰有一个非空。
+/// 双认证键有歧义时只在 notices 提醒，不导入。
+fn auto_import_draft(
+    inspection: &SettingsInspection,
+    notices: &mut Vec<String>,
+) -> Option<ProviderDraft> {
+    let detected = inspection.detected.as_ref()?;
+
+    let base_url = match detected.base_url.as_deref() {
+        Some(raw) => match normalize_base_url(raw) {
+            Ok(normalized) => normalized,
+            Err(_) => return None,
+        },
+        None => return None,
+    };
+    let primary = match detected.primary_model.as_deref().map(str::trim) {
+        Some(value) if !value.is_empty() => value,
+        _ => return None,
+    };
+
+    let token = detected
+        .auth_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let api_key = detected
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let (auth, secret) = match (token, api_key) {
+        (Some(_), Some(_)) => {
+            notices.push(
+                "检测到 ANTHROPIC_AUTH_TOKEN 与 ANTHROPIC_API_KEY 同时存在，认证方式不明确，未自动导入当前 Claude 配置；请手动新增供应商。"
+                    .to_string(),
+            );
+            return None;
+        }
+        (None, None) => return None,
+        (Some(token), None) => (AuthMode::Bearer, token),
+        (None, Some(key)) => (AuthMode::ApiKey, key),
+    };
+
+    let mut models = Vec::new();
+    models.push(primary.to_string());
+    for slot in &detected.slot_models {
+        let value = slot.value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        if !models.iter().any(|existing| existing == value) {
+            models.push(value.to_string());
+        }
+    }
+
+    Some(ProviderDraft {
+        name: AUTO_IMPORT_NAME.to_string(),
+        base_url: base_url.to_string(),
+        models_url: String::new(),
+        auth,
+        api_key: secret.to_string(),
+        models,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guard::{AgentSession, ClaudeProcess, GuardReport, SessionActivity};
+    use crate::model::{
+        FieldChange, API_KEY_KEY, AUTH_TOKEN_KEY, BASE_URL_KEY, MAX_HISTORY, OPTIONAL_MODEL_SLOTS,
+        PRIMARY_MODEL_KEY,
+    };
+    use crate::settings::{plan_apply, ApplyTarget};
+    use std::cell::Cell;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    /// 自建临时目录：仅使用系统临时目录，Drop 时清理，不碰真实用户路径。
+    struct TempEnv {
+        dir: PathBuf,
+        settings: PathBuf,
+        vault: PathBuf,
+    }
+
+    impl TempEnv {
+        fn new(tag: &str) -> Self {
+            let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "claude-switch-service-test-{}-{}-{}",
+                std::process::id(),
+                tag,
+                id
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self {
+                settings: dir.join("settings.json"),
+                vault: dir.join("state.dat"),
+                dir,
+            }
+        }
+
+        fn write_settings(&self, json: &str) {
+            fs::write(&self.settings, json).expect("write temp settings");
+        }
+
+        fn service(&self) -> AppService {
+            AppService::with_paths(self.settings.clone(), self.vault.clone())
+                .expect("service with temp paths")
+        }
+    }
+
+    impl Drop for TempEnv {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const TEST_KEY: &str = "test-token-not-real-0123456789abcdef";
+    const TEST_KEY_2: &str = "test-apikey-not-real-fedcba9876543210";
+    const NEW_MODEL: &str = "claude-test-new-model";
+    const OLD_MODEL: &str = "claude-test-old-model";
+
+    fn draft(name: &str, base_url: &str, auth: AuthMode, key: &str, models: &[&str]) -> ProviderDraft {
+        ProviderDraft {
+            name: name.to_string(),
+            base_url: base_url.to_string(),
+            models_url: String::new(),
+            auth,
+            api_key: key.to_string(),
+            models: models.iter().map(|model| model.to_string()).collect(),
+        }
+    }
+
+    fn valid_single_auth_json() -> String {
+        r#"{
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://api.example.com/",
+    "ANTHROPIC_AUTH_TOKEN": "test-token-not-real-0123456789abcdef",
+    "ANTHROPIC_MODEL": "claude-test-sonnet",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-test-opus",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-test-sonnet"
+  }
+}"#
+        .to_string()
+    }
+
+    fn initial_apply_json() -> String {
+        format!(
+            r#"{{
+  "env": {{
+    "ANTHROPIC_BASE_URL": "https://old.example.com",
+    "ANTHROPIC_API_KEY": "test-old-apikey-not-real-000000000000",
+    "ANTHROPIC_MODEL": "{OLD_MODEL}",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "old-opus",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "old-sonnet",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "old-haiku",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "old-subagent"
+  }}
+}}"#
+        )
+    }
+
+    fn bare_env_json() -> String {
+        r#"{"env": {}}"#.to_string()
+    }
+
+    fn add_test_provider(svc: &mut AppService) -> u64 {
+        svc.save_provider(
+            None,
+            draft(
+                "测试供应商",
+                "https://api.example.com",
+                AuthMode::Bearer,
+                TEST_KEY,
+                &[NEW_MODEL, "claude-test-second-model"],
+            ),
+        )
+        .expect("save test provider")
+    }
+
+    fn change_map(record: &SwitchRecord) -> std::collections::HashMap<String, &FieldChange> {
+        record
+            .changes
+            .iter()
+            .map(|change| (change.env_key.clone(), change))
+            .collect()
+    }
+
+    // ------------------------------------------------------------------
+    // 自动导入
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn empty_vault_auto_imports_valid_single_auth_config() {
+        let env = TempEnv::new("auto-import");
+        env.write_settings(&valid_single_auth_json());
+        let svc = env.service();
+
+        assert_eq!(svc.providers().len(), 1);
+        let provider = &svc.providers()[0];
+        assert_eq!(provider.name, "当前 Claude 配置");
+        assert_eq!(provider.base_url, "https://api.example.com");
+        assert_eq!(provider.auth, AuthMode::Bearer);
+        assert_eq!(provider.api_key, TEST_KEY);
+        assert_eq!(provider.models[0], "claude-test-sonnet");
+        assert!(provider.models.contains(&"claude-test-opus".to_string()));
+        assert_eq!(
+            provider.models.iter().filter(|m| *m == "claude-test-sonnet").count(),
+            1
+        );
+        assert!(!svc.pending());
+        assert!(!svc.startup_notices().is_empty());
+
+        let loaded = Vault::new(env.vault.clone()).load().expect("reload vault");
+        assert_eq!(loaded.providers.len(), 1);
+        assert_eq!(loaded.providers[0].name, "当前 Claude 配置");
+
+        // 已有供应商时再次启动不重复导入。
+        let svc2 = env.service();
+        assert_eq!(svc2.providers().len(), 1);
+    }
+
+    #[test]
+    fn injected_vault_routes_business_logs_next_to_injected_state_only() {
+        let env = TempEnv::new("log-routing");
+        env.write_settings(&valid_single_auth_json());
+        let mut svc = env.service();
+        add_test_provider(&mut svc);
+
+        let log = env.dir.join("claude-switch.log");
+        assert_eq!(svc.log_path.as_deref(), Some(log.as_path()));
+        let text = fs::read_to_string(&log).expect("injected service log exists");
+        assert!(text.contains("自动导入供应商"));
+        assert!(text.contains("已保存供应商"));
+        assert!(!text.contains(TEST_KEY), "Key 不得写入日志");
+        assert!(!text.contains(TEST_KEY_2), "Key 不得写入日志");
+    }
+
+    #[test]
+    fn auto_import_accepts_api_key_only_config() {
+        let env = TempEnv::new("auto-import-apikey");
+        env.write_settings(
+            r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:8080/","ANTHROPIC_API_KEY":"test-apikey-only-not-real-0123456789","ANTHROPIC_MODEL":"m1"}}"#,
+        );
+        let svc = env.service();
+        assert_eq!(svc.providers().len(), 1);
+        assert_eq!(svc.providers()[0].auth, AuthMode::ApiKey);
+        assert_eq!(svc.providers()[0].base_url, "http://127.0.0.1:8080");
+        assert_eq!(svc.providers()[0].models, vec!["m1".to_string()]);
+    }
+
+    #[test]
+    fn double_auth_keys_are_not_auto_imported_and_notice_explains() {
+        let env = TempEnv::new("double-auth");
+        env.write_settings(
+            r#"{
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://api.example.com",
+    "ANTHROPIC_AUTH_TOKEN": "test-token-not-real-0123456789abcdef",
+    "ANTHROPIC_API_KEY": "test-apikey-not-real-fedcba9876543210",
+    "ANTHROPIC_MODEL": "claude-test-sonnet"
+  }
+}"#,
+        );
+        let svc = env.service();
+        assert!(svc.providers().is_empty());
+        assert!(!env.vault.exists());
+        assert!(
+            svc.startup_notices()
+                .iter()
+                .any(|notice| notice.contains("同时存在") && notice.contains("未自动导入")),
+            "notices={:?}",
+            svc.startup_notices()
+        );
+    }
+
+    #[test]
+    fn missing_or_invalid_auto_import_inputs_do_not_import() {
+        let env = TempEnv::new("no-auto-import");
+        env.write_settings(r#"{"env":{"ANTHROPIC_MODEL":"m1"}}"#);
+        let svc = env.service();
+        assert!(svc.providers().is_empty());
+
+        let env2 = TempEnv::new("bad-url-auto-import");
+        env2.write_settings(
+            r#"{"env":{"ANTHROPIC_BASE_URL":"ftp://bad","ANTHROPIC_AUTH_TOKEN":"test-token-not-real-0123456789abcdef","ANTHROPIC_MODEL":"m1"}}"#,
+        );
+        assert!(env2.service().providers().is_empty());
+    }
+
+    // ------------------------------------------------------------------
+    // 供应商 CRUD
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn provider_crud_persists_and_reloads() {
+        let env = TempEnv::new("crud");
+        env.write_settings(&bare_env_json());
+        let mut svc = env.service();
+        assert!(svc.providers().is_empty());
+
+        let id = svc
+            .save_provider(
+                None,
+                draft(
+                    " 测试供应商 ",
+                    "https://api.example.com/",
+                    AuthMode::Bearer,
+                    TEST_KEY,
+                    &[NEW_MODEL, "m2"],
+                ),
+            )
+            .unwrap();
+        assert_eq!(id, 1);
+        assert_eq!(svc.provider(id).unwrap().name, "测试供应商");
+        assert_eq!(svc.provider(id).unwrap().base_url, "https://api.example.com");
+
+        let reloaded = Vault::new(env.vault.clone()).load().unwrap();
+        assert_eq!(reloaded.providers.len(), 1);
+        assert_eq!(reloaded.providers[0].name, "测试供应商");
+        assert_eq!(reloaded.providers[0].api_key, TEST_KEY);
+
+        svc.save_provider(
+            Some(id),
+            draft("改名", "https://api2.example.com", AuthMode::ApiKey, TEST_KEY_2, &["m3"]),
+        )
+        .unwrap();
+        assert_eq!(svc.provider(id).unwrap().name, "改名");
+        assert_eq!(svc.provider(id).unwrap().auth, AuthMode::ApiKey);
+        let reloaded = Vault::new(env.vault.clone()).load().unwrap();
+        assert_eq!(reloaded.providers[0].name, "改名");
+
+        svc.delete_provider(id).unwrap();
+        assert!(svc.provider(id).is_none());
+        assert!(Vault::new(env.vault.clone()).load().unwrap().providers.is_empty());
+        assert!(svc.delete_provider(id).is_err());
+        assert!(svc.save_provider(Some(999), draft("x", "https://x.example.com", AuthMode::Bearer, TEST_KEY, &["m"])).is_err());
+    }
+
+    #[test]
+    fn invalid_provider_save_leaves_memory_and_vault_unchanged() {
+        let env = TempEnv::new("crud-invalid");
+        env.write_settings(&bare_env_json());
+        let mut svc = env.service();
+        let id = add_test_provider(&mut svc);
+        let before_mem: Vec<Provider> = svc.providers().to_vec();
+        let before_bytes = fs::read(&env.vault).unwrap();
+
+        let bad = draft("", "https://api.example.com", AuthMode::Bearer, TEST_KEY, &[NEW_MODEL]);
+        assert!(svc.save_provider(None, bad).is_err());
+        assert_eq!(svc.providers(), before_mem.as_slice());
+        assert_eq!(fs::read(&env.vault).unwrap(), before_bytes);
+
+        let bad_edit = draft("name", "not-a-url", AuthMode::Bearer, TEST_KEY, &[NEW_MODEL]);
+        assert!(svc.save_provider(Some(id), bad_edit).is_err());
+        assert_eq!(svc.providers(), before_mem.as_slice());
+        assert_eq!(fs::read(&env.vault).unwrap(), before_bytes);
+    }
+
+    // ------------------------------------------------------------------
+    // apply / undo 主流程（注入 fake guard）
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn apply_success_updates_fields_history_and_then_undo_restores() {
+        let env = TempEnv::new("apply-undo");
+        env.write_settings(&initial_apply_json());
+        let mut svc = env.service();
+        // initial_apply_json 只有一个 API_KEY，会被自动导入；再新增一个测试供应商。
+        let id = add_test_provider(&mut svc);
+        let expected_changes = settings::plan_apply(
+            &env.settings,
+            &ApplyTarget {
+                base_url: "https://api.example.com".to_string(),
+                auth: AuthMode::Bearer,
+                api_key: TEST_KEY.to_string(),
+                model: NEW_MODEL.to_string(),
+            },
+        )
+        .unwrap()
+        .changes;
+        assert!(!expected_changes.is_empty());
+
+        let calls = Cell::new(0u32);
+        let mut guard = || -> Result<(), String> {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        let outcome = svc.apply_with_guard(id, NEW_MODEL, &mut guard).unwrap();
+        assert_eq!(calls.get(), 2, "apply 必须走两次 guard");
+        assert!(!outcome.already_active);
+        let record = outcome.record.clone().expect("record");
+        assert_eq!(record.provider_id, id);
+        assert_eq!(record.provider_name, "测试供应商");
+        assert_eq!(record.model, NEW_MODEL);
+        assert_eq!(record.created_at.len(), 19);
+        assert_eq!(&record.created_at[4..5], "-");
+        assert_eq!(&record.created_at[10..11], " ");
+        assert_eq!(&record.created_at[13..14], ":");
+        assert_eq!(record.changes.len(), expected_changes.len());
+        assert_eq!(
+            record.changes.iter().map(|c| c.env_key.clone()).collect::<Vec<_>>(),
+            expected_changes.iter().map(|c| c.env_key.clone()).collect::<Vec<_>>()
+        );
+
+        let map = change_map(&record);
+        assert_eq!(map[BASE_URL_KEY].after.as_deref(), Some("https://api.example.com"));
+        assert_eq!(map[AUTH_TOKEN_KEY].after.as_deref(), Some(TEST_KEY));
+        assert_eq!(map[AUTH_TOKEN_KEY].before, None);
+        assert_eq!(map[API_KEY_KEY].after, None);
+        assert_eq!(map[PRIMARY_MODEL_KEY].after.as_deref(), Some(NEW_MODEL));
+        for slot in OPTIONAL_MODEL_SLOTS {
+            assert_eq!(map[slot].after.as_deref(), Some(NEW_MODEL), "slot {slot}");
+        }
+
+        // 磁盘上的 Claude 配置真的改了。
+        let insp = svc.inspect_claude();
+        let detected = insp.detected.expect("detected after apply");
+        assert_eq!(detected.base_url.as_deref(), Some("https://api.example.com"));
+        assert_eq!(detected.auth_token.as_deref(), Some(TEST_KEY));
+        assert_eq!(detected.api_key, None);
+        assert_eq!(detected.primary_model.as_deref(), Some(NEW_MODEL));
+
+        assert!(svc.last_record().is_some());
+        assert_eq!(svc.last_record().unwrap().model, NEW_MODEL);
+        assert!(!svc.pending());
+
+        // 重开服务，历史仍从加密库恢复。
+        let reloaded_data = Vault::new(env.vault.clone()).load().unwrap();
+        assert_eq!(reloaded_data.history.len(), 1);
+        assert!(reloaded_data.pending.is_none());
+
+        // 随后 undo：恢复切换前的值并弹出历史。
+        let undo_calls = Cell::new(0u32);
+        let mut guard2 = || -> Result<(), String> {
+            undo_calls.set(undo_calls.get() + 1);
+            Ok(())
+        };
+        let undone = svc.undo_last_with_guard(&mut guard2).unwrap();
+        assert_eq!(undo_calls.get(), 2);
+        assert_eq!(undone.model, NEW_MODEL);
+        let after_undo = svc.inspect_claude().detected.expect("detected after undo");
+        assert_eq!(after_undo.base_url.as_deref(), Some("https://old.example.com"));
+        assert_eq!(after_undo.auth_token, None);
+        assert_eq!(after_undo.api_key.as_deref(), Some("test-old-apikey-not-real-000000000000"));
+        assert_eq!(after_undo.primary_model.as_deref(), Some(OLD_MODEL));
+        assert!(svc.last_record().is_none());
+        assert!(!svc.pending());
+        assert_eq!(Vault::new(env.vault.clone()).load().unwrap().history.len(), 0);
+
+        // 重复 undo：没有可撤销的切换。
+        let mut ok_guard = || -> Result<(), String> { Ok(()) };
+        let err = svc.undo_last_with_guard(&mut ok_guard).unwrap_err();
+        assert!(err.contains("没有可撤销的切换"), "err={err}");
+    }
+
+    #[test]
+    fn apply_with_models_url_writes_only_model_fields_and_never_model_list_endpoint() {
+        let env = TempEnv::new("apply-models-url-isolation");
+        env.write_settings(&format!(
+            r#"{{
+  "env": {{
+    "ANTHROPIC_BASE_URL": "https://old.example.com",
+    "ANTHROPIC_API_KEY": "test-old-apikey-not-real-000000000000",
+    "ANTHROPIC_MODEL": "{OLD_MODEL}",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "old-opus",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "old-sonnet",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "old-haiku",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "old-subagent"
+  }},
+  "theme": "dark",
+  "permissions": {{"allow": ["Read"]}}
+}}"#
+        ));
+        let mut svc = env.service();
+        let mut gateway_draft = draft(
+            "模型列表专用供应商",
+            "https://gateway.example.invalid/anthropic",
+            AuthMode::Bearer,
+            TEST_KEY,
+            &[NEW_MODEL],
+        );
+        gateway_draft.models_url = "https://gateway.example.invalid/openai/v1/models".to_string();
+        let id = svc.save_provider(None, gateway_draft).expect("save gateway provider");
+        let saved = svc.provider(id).expect("saved provider");
+        assert_eq!(
+            saved.models_url.as_deref(),
+            Some("https://gateway.example.invalid/openai/v1")
+        );
+
+        let mut guard = || -> Result<(), String> { Ok(()) };
+        let outcome = svc.apply_with_guard(id, NEW_MODEL, &mut guard).unwrap();
+        assert!(!outcome.already_active);
+        assert!(!svc.pending());
+
+        let raw = fs::read_to_string(&env.settings).expect("read applied settings");
+        assert!(!raw.contains("models_url"), "Claude 配置不得出现模型列表地址字段");
+        assert!(!raw.contains("/openai/v1"), "Claude 配置不得出现模型列表端点");
+        let actual: serde_json::Value = serde_json::from_str(&raw).expect("applied JSON");
+        let expected = serde_json::json!({
+            "env": {
+                "ANTHROPIC_BASE_URL": "https://gateway.example.invalid/anthropic",
+                "ANTHROPIC_AUTH_TOKEN": TEST_KEY,
+                "ANTHROPIC_MODEL": NEW_MODEL,
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": NEW_MODEL,
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": NEW_MODEL,
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": NEW_MODEL,
+                "CLAUDE_CODE_SUBAGENT_MODEL": NEW_MODEL
+            },
+            "theme": "dark",
+            "permissions": {"allow": ["Read"]}
+        });
+        assert_eq!(actual, expected, "只允许写入选定的模型相关字段，其他字段原样保留");
+    }
+
+    #[test]
+    fn apply_when_already_active_is_noop_and_writes_no_history() {
+        let env = TempEnv::new("already-active");
+        env.write_settings(
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://api.example.com","ANTHROPIC_AUTH_TOKEN":"test-token-not-real-0123456789abcdef","ANTHROPIC_MODEL":"claude-test-sonnet"}}"#,
+        );
+        let mut svc = env.service();
+        let provider = svc.providers()[0].clone();
+        let model = provider.models[0].clone();
+        let before = fs::read(&env.settings).unwrap();
+
+        let calls = Cell::new(0u32);
+        let mut guard = || -> Result<(), String> {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        let outcome = svc.apply_with_guard(provider.id, &model, &mut guard).unwrap();
+        assert!(outcome.already_active);
+        assert!(outcome.record.is_none());
+        assert_eq!(calls.get(), 1, "already_active 在第一次 guard + plan 后即返回");
+        assert!(svc.last_record().is_none());
+        assert!(!svc.pending());
+        assert_eq!(fs::read(&env.settings).unwrap(), before);
+    }
+
+    #[test]
+    fn undo_conflict_leaves_file_and_history_untouched() {
+        let env = TempEnv::new("undo-conflict");
+        env.write_settings(&initial_apply_json());
+        let mut svc = env.service();
+        let id = add_test_provider(&mut svc);
+        let mut ok = || -> Result<(), String> { Ok(()) };
+        svc.apply_with_guard(id, NEW_MODEL, &mut ok).unwrap();
+
+        // 其他程序改了配置，apply 的 after 不再完全匹配。
+        let changed = fs::read_to_string(&env.settings)
+            .unwrap()
+            .replace("claude-test-new-model", "changed-by-other");
+        fs::write(&env.settings, changed).unwrap();
+        let before = fs::read(&env.settings).unwrap();
+        let history_len = svc.last_record().map(|_| 1).unwrap_or(0);
+
+        let err = svc.undo_last_with_guard(&mut ok).unwrap_err();
+        assert!(err.contains("无法安全撤销") || err.contains("已被其他程序修改"), "err={err}");
+        assert_eq!(fs::read(&env.settings).unwrap(), before);
+        assert!(svc.last_record().is_some());
+        assert!(!svc.pending());
+        assert_eq!(history_len, 1);
+    }
+
+    fn report_with_process(pid: u32) -> GuardReport {
+        GuardReport {
+            processes: vec![ClaudeProcess {
+                pid,
+                name: "claude.exe".to_string(),
+                path: Some("C:\\temp\\claude.exe".to_string()),
+            }],
+            scan_complete: true,
+            sessions: Vec::new(),
+            activity: SessionActivity::Unknown,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn guard_report_accepts_only_confirmed_idle_sessions() {
+        let mut busy = report_with_process(4242);
+        busy.sessions = vec![AgentSession {
+            pid: 4242,
+            activity: SessionActivity::Busy,
+        }];
+        busy.activity = SessionActivity::Busy;
+        let err = guard_check_from_report(&busy).unwrap_err();
+        assert!(err.contains("正在回复或执行任务"), "err={err}");
+        assert!(err.contains("4242"), "err={err}");
+        assert!(err.contains("等当前回复结束后再切换或撤销"), "err={err}");
+
+        let mut idle = report_with_process(4343);
+        idle.sessions = vec![AgentSession {
+            pid: 4343,
+            activity: SessionActivity::Idle,
+        }];
+        idle.activity = SessionActivity::Idle;
+        assert!(
+            guard_check_from_report(&idle).is_ok(),
+            "空闲的已运行会话不应阻止切换"
+        );
+
+        let mut missing = report_with_process(4444);
+        missing.activity = SessionActivity::Unknown;
+        missing.warnings = vec!["claude agents --json 未返回 PID 4444 的会话状态".to_string()];
+        let err = guard_check_from_report(&missing).unwrap_err();
+        assert!(err.contains("无法确认 Claude 会话是否空闲，已取消写入"), "err={err}");
+        assert!(err.contains("未返回 PID 4444"), "err={err}");
+
+        let incomplete = GuardReport {
+            processes: Vec::new(),
+            scan_complete: false,
+            sessions: Vec::new(),
+            activity: SessionActivity::Unknown,
+            warnings: vec!["w".to_string()],
+        };
+        let err = guard_check_from_report(&incomplete).unwrap_err();
+        assert!(err.contains("无法确认 Claude 会话是否空闲，已取消写入"), "err={err}");
+
+        let ok = GuardReport {
+            processes: Vec::new(),
+            scan_complete: true,
+            sessions: Vec::new(),
+            activity: SessionActivity::Idle,
+            warnings: Vec::new(),
+        };
+        assert!(guard_check_from_report(&ok).is_ok());
+    }
+
+    #[test]
+    fn guard_refusal_blocks_apply_before_any_write() {
+        let env = TempEnv::new("guard-block");
+        env.write_settings(&bare_env_json());
+        let mut svc = env.service();
+        let id = add_test_provider(&mut svc);
+        let before = fs::read(&env.settings).unwrap();
+
+        let mut report = report_with_process(7777);
+        report.sessions = vec![AgentSession {
+            pid: 7777,
+            activity: SessionActivity::Busy,
+        }];
+        report.activity = SessionActivity::Busy;
+        let mut guard = || guard_check_from_report(&report);
+        let err = svc.apply_with_guard(id, NEW_MODEL, &mut guard).unwrap_err();
+        assert!(err.contains("正在回复或执行任务"), "err={err}");
+        assert_eq!(fs::read(&env.settings).unwrap(), before);
+        assert!(svc.last_record().is_none());
+        assert!(!svc.pending());
+    }
+
+    #[test]
+    fn idle_running_session_allows_apply_to_complete() {
+        let env = TempEnv::new("guard-idle");
+        env.write_settings(&bare_env_json());
+        let mut svc = env.service();
+        let id = add_test_provider(&mut svc);
+        let mut report = report_with_process(8888);
+        report.sessions = vec![AgentSession {
+            pid: 8888,
+            activity: SessionActivity::Idle,
+        }];
+        report.activity = SessionActivity::Idle;
+        let calls = Cell::new(0u32);
+        let mut guard = || -> Result<(), String> {
+            calls.set(calls.get() + 1);
+            guard_check_from_report(&report)
+        };
+        let outcome = svc.apply_with_guard(id, NEW_MODEL, &mut guard).unwrap();
+        assert_eq!(calls.get(), 2, "idle 会话仍须经过两次实时 guard");
+        assert!(!outcome.already_active);
+        assert!(svc.last_record().is_some());
+    }
+
+    #[test]
+    fn second_guard_failure_clears_pending_and_writes_no_claude_change() {
+        let env = TempEnv::new("second-guard");
+        env.write_settings(&bare_env_json());
+        let mut svc = env.service();
+        let id = add_test_provider(&mut svc);
+        let before = fs::read(&env.settings).unwrap();
+
+        let calls = Cell::new(0u32);
+        let mut guard = || -> Result<(), String> {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                Err("检测到正在运行的 Claude 会话（PID 1），请等待会话结束后再切换或撤销".to_string())
+            } else {
+                Ok(())
+            }
+        };
+        let err = svc.apply_with_guard(id, NEW_MODEL, &mut guard).unwrap_err();
+        assert_eq!(calls.get(), 2);
+        assert!(err.contains("检测到正在运行的 Claude 会话"));
+        assert_eq!(fs::read(&env.settings).unwrap(), before);
+        assert!(svc.last_record().is_none());
+        assert!(!svc.pending());
+        assert!(Vault::new(env.vault.clone()).load().unwrap().pending.is_none());
+    }
+
+    // ------------------------------------------------------------------
+    // 写前日志 / pending 恢复
+    // ------------------------------------------------------------------
+
+    fn make_apply_change_set(env: &TempEnv) -> (ApplyTarget, Vec<FieldChange>, Vec<u8>, Vec<u8>) {
+        env.write_settings(&initial_apply_json());
+        let target = ApplyTarget {
+            base_url: "https://api.example.com".to_string(),
+            auth: AuthMode::Bearer,
+            api_key: TEST_KEY.to_string(),
+            model: NEW_MODEL.to_string(),
+        };
+        let plan = plan_apply(&env.settings, &target).expect("plan apply");
+        assert!(!plan.changes.is_empty());
+        (target, plan.changes, plan.original, plan.replacement)
+    }
+
+    fn record_from_changes(changes: &[FieldChange]) -> SwitchRecord {
+        SwitchRecord {
+            created_at: "2026-01-02 03:04:05".to_string(),
+            provider_id: 1,
+            provider_name: "测试供应商".to_string(),
+            model: NEW_MODEL.to_string(),
+            changes: changes.to_vec(),
+        }
+    }
+
+    fn pending_base_data(record: &SwitchRecord, with_history: bool) -> AppData {
+        let mut data = AppData::default();
+        data.add_provider(draft(
+            "测试供应商",
+            "https://api.example.com",
+            AuthMode::Bearer,
+            TEST_KEY,
+            &[NEW_MODEL],
+        ))
+        .unwrap();
+        if with_history {
+            data.push_record(record.clone());
+        }
+        data
+    }
+
+    #[test]
+    fn pending_apply_after_recovers_and_pushes_history() {
+        let env = TempEnv::new("pending-apply-after");
+        let (_target, changes, _orig, replacement) = make_apply_change_set(&env);
+        fs::write(&env.settings, &replacement).unwrap();
+
+        let record = record_from_changes(&changes);
+        let mut data = pending_base_data(&record, false);
+        data.pending = Some(PendingOperation::Apply { record: record.clone() });
+        Vault::new(env.vault.clone()).save(&data).unwrap();
+
+        let svc = env.service();
+        assert!(!svc.pending());
+        assert_eq!(svc.last_record().unwrap().model, NEW_MODEL);
+        assert!(svc.startup_notices().iter().any(|n| n.contains("已恢复上次已完成的切换记录")));
+        let loaded = Vault::new(env.vault.clone()).load().unwrap();
+        assert!(loaded.pending.is_none());
+        assert_eq!(loaded.history.len(), 1);
+    }
+
+    #[test]
+    fn pending_apply_before_clears_without_history() {
+        let env = TempEnv::new("pending-apply-before");
+        let (_target, changes, _orig, _replacement) = make_apply_change_set(&env);
+        // settings 保持 before 状态。
+        let record = record_from_changes(&changes);
+        let mut data = pending_base_data(&record, false);
+        data.pending = Some(PendingOperation::Apply { record: record.clone() });
+        Vault::new(env.vault.clone()).save(&data).unwrap();
+
+        let svc = env.service();
+        assert!(!svc.pending());
+        assert!(svc.last_record().is_none());
+        assert!(svc.startup_notices().iter().any(|n| {
+            n.contains("上次切换未写入 Claude 配置") && n.contains("已清理未完成记录")
+        }));
+        let loaded = Vault::new(env.vault.clone()).load().unwrap();
+        assert!(loaded.pending.is_none());
+        assert!(loaded.history.is_empty());
+    }
+
+    #[test]
+    fn pending_apply_mixed_keeps_pending_and_blocks_writes() {
+        let env = TempEnv::new("pending-apply-mixed");
+        let (_target, changes, original, replacement) = make_apply_change_set(&env);
+        // 只把 BASE_URL 改成 after，其余保持 before → Mixed。
+        let mut value: serde_json::Value = serde_json::from_slice(&replacement).unwrap();
+        let before_value: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        if let Some(after_env) = value.get_mut("env").and_then(|v| v.as_object_mut()) {
+            for c in &changes {
+                if c.env_key == BASE_URL_KEY {
+                    after_env.insert(c.env_key.clone(), serde_json::json!(c.after.clone().unwrap()));
+                } else {
+                    match &c.before {
+                        Some(v) => { after_env.insert(c.env_key.clone(), serde_json::json!(v)); }
+                        None => { after_env.remove(&c.env_key); }
+                    }
+                }
+            }
+        }
+        let _ = before_value;
+        fs::write(&env.settings, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(matches!(
+            settings::locate_record(&env.settings, &changes),
+            Ok(ChangePosition::Mixed)
+        ));
+
+        let record = record_from_changes(&changes);
+        let mut data = pending_base_data(&record, false);
+        data.pending = Some(PendingOperation::Apply { record: record.clone() });
+        Vault::new(env.vault.clone()).save(&data).unwrap();
+
+        let mut svc = env.service();
+        assert!(svc.pending());
+        assert!(svc.last_record().is_none());
+        assert!(svc.startup_notices().iter().any(|n| n.contains(PENDING_BLOCKED_MESSAGE)));
+
+        let mut ok = || -> Result<(), String> { Ok(()) };
+        let err = svc.apply_with_guard(1, NEW_MODEL, &mut ok).unwrap_err();
+        assert!(err.contains(PENDING_BLOCKED_MESSAGE), "err={err}");
+        let err = svc.undo_last_with_guard(&mut ok).unwrap_err();
+        assert!(err.contains(PENDING_BLOCKED_MESSAGE), "err={err}");
+        // 未改动 vault 里的 pending。
+        let loaded = Vault::new(env.vault.clone()).load().unwrap();
+        assert!(loaded.pending.is_some());
+        assert!(loaded.history.is_empty());
+    }
+
+    #[test]
+    fn pending_undo_before_pops_history_and_clears() {
+        let env = TempEnv::new("pending-undo-before");
+        let (_target, changes, original, _replacement) = make_apply_change_set(&env);
+        fs::write(&env.settings, &original).unwrap();
+        let record = record_from_changes(&changes);
+        let mut data = pending_base_data(&record, true);
+        data.pending = Some(PendingOperation::Undo { record: record.clone() });
+        Vault::new(env.vault.clone()).save(&data).unwrap();
+
+        let svc = env.service();
+        assert!(!svc.pending());
+        assert!(svc.last_record().is_none());
+        assert!(svc.startup_notices().iter().any(|n| n.contains("已恢复上次已完成的撤销记录")));
+        let loaded = Vault::new(env.vault.clone()).load().unwrap();
+        assert!(loaded.pending.is_none());
+        assert!(loaded.history.is_empty());
+    }
+
+    #[test]
+    fn pending_undo_after_clears_pending_and_keeps_history() {
+        let env = TempEnv::new("pending-undo-after");
+        let (_target, changes, _original, replacement) = make_apply_change_set(&env);
+        fs::write(&env.settings, &replacement).unwrap();
+        let record = record_from_changes(&changes);
+        let mut data = pending_base_data(&record, true);
+        data.pending = Some(PendingOperation::Undo { record: record.clone() });
+        Vault::new(env.vault.clone()).save(&data).unwrap();
+
+        let svc = env.service();
+        assert!(!svc.pending());
+        assert_eq!(svc.last_record().unwrap().model, NEW_MODEL);
+        assert!(svc.startup_notices().iter().any(|n| {
+            n.contains("上次撤销未写入 Claude 配置") && n.contains("已清理未完成记录")
+        }));
+        let loaded = Vault::new(env.vault.clone()).load().unwrap();
+        assert!(loaded.pending.is_none());
+        assert_eq!(loaded.history.len(), 1);
+    }
+
+    #[test]
+    fn pending_undo_mixed_keeps_pending_and_blocks_writes() {
+        let env = TempEnv::new("pending-undo-mixed");
+        let (_target, changes, original, replacement) = make_apply_change_set(&env);
+        let mut value: serde_json::Value = serde_json::from_slice(&replacement).unwrap();
+        let mut old_value: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        // 改一个字段为 before 状态，其余 after → Mixed。
+        if let (Some(env_after), Some(env_before)) = (
+            value.get_mut("env").and_then(|v| v.as_object_mut()),
+            old_value.get_mut("env").and_then(|v| v.as_object_mut()),
+        ) {
+            let key = changes[0].env_key.clone();
+            match env_before.get(&key) {
+                Some(v) => { env_after.insert(key, v.clone()); }
+                None => { env_after.remove(&key); }
+            }
+        }
+        fs::write(&env.settings, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(matches!(
+            settings::locate_record(&env.settings, &changes),
+            Ok(ChangePosition::Mixed)
+        ));
+
+        let record = record_from_changes(&changes);
+        let mut data = pending_base_data(&record, true);
+        data.pending = Some(PendingOperation::Undo { record: record.clone() });
+        Vault::new(env.vault.clone()).save(&data).unwrap();
+
+        let svc = env.service();
+        assert!(svc.pending());
+        assert!(svc.last_record().is_some());
+        assert!(svc.startup_notices().iter().any(|n| n.contains(PENDING_BLOCKED_MESSAGE)));
+    }
+
+    #[test]
+    fn pending_undo_before_with_mismatched_history_is_treated_as_conflict() {
+        let env = TempEnv::new("pending-undo-mismatch");
+        let (_target, changes, original, _replacement) = make_apply_change_set(&env);
+        fs::write(&env.settings, &original).unwrap();
+        let record = record_from_changes(&changes);
+        let mut other = record.clone();
+        other.created_at = "2025-01-01 00:00:00".to_string();
+        let mut data = pending_base_data(&other, true);
+        data.pending = Some(PendingOperation::Undo { record: record.clone() });
+        Vault::new(env.vault.clone()).save(&data).unwrap();
+
+        let svc = env.service();
+        assert!(svc.pending());
+        assert_eq!(svc.last_record().unwrap().created_at, other.created_at);
+        assert!(svc.startup_notices().iter().any(|n| n.contains(PENDING_BLOCKED_MESSAGE)));
+        let loaded = Vault::new(env.vault.clone()).load().unwrap();
+        assert!(loaded.pending.is_some());
+        assert_eq!(loaded.history.len(), 1);
+    }
+
+    #[test]
+    fn pending_apply_with_unreadable_settings_stays_pending() {
+        let env = TempEnv::new("pending-apply-err");
+        let (_target, changes, _orig, _replacement) = make_apply_change_set(&env);
+        fs::write(&env.settings, "{ this is not json").unwrap();
+        let record = record_from_changes(&changes);
+        let mut data = pending_base_data(&record, false);
+        data.pending = Some(PendingOperation::Apply { record: record.clone() });
+        Vault::new(env.vault.clone()).save(&data).unwrap();
+
+        let svc = env.service();
+        assert!(svc.pending());
+        assert!(svc.last_record().is_none());
+        assert!(svc.startup_notices().iter().any(|n| n.contains(PENDING_BLOCKED_MESSAGE)));
+    }
+
+    // ------------------------------------------------------------------
+    // vault 失败路径
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn vault_save_failure_during_pending_log_aborts_before_claude_write() {
+        let env = TempEnv::new("vault-fail-pending");
+        env.write_settings(&bare_env_json());
+        let mut svc = env.service();
+        let id = add_test_provider(&mut svc);
+        let before = fs::read(&env.settings).unwrap();
+
+        // 用目录占位原 vault 文件路径，让 vault.save 失败。
+        fs::remove_file(&env.vault).unwrap();
+        fs::create_dir(&env.vault).unwrap();
+        let mut ok = || -> Result<(), String> { Ok(()) };
+        let err = svc.apply_with_guard(id, NEW_MODEL, &mut ok).unwrap_err();
+        assert!(err.contains("写前日志") || err.contains("本地数据"), "err={err}");
+        assert_eq!(fs::read(&env.settings).unwrap(), before, "Claude 配置绝不能改");
+        assert!(svc.last_record().is_none());
+        assert!(!svc.pending());
+        assert!(svc.providers().len() >= 1);
+    }
+
+    #[test]
+    fn final_history_save_failure_keeps_pending_and_reports_distinction() {
+        let env = TempEnv::new("vault-fail-final");
+        env.write_settings(&bare_env_json());
+        let mut svc = env.service();
+        let id = add_test_provider(&mut svc);
+
+        // 在第二次 guard 调用时把 vault 文件换成目录（此时 pending 已成功落盘）。
+        let vault_path = env.vault.clone();
+        let calls = Cell::new(0u32);
+        let mut guard = || -> Result<(), String> {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                fs::remove_file(&vault_path).unwrap();
+                fs::create_dir(&vault_path).unwrap();
+            }
+            Ok(())
+        };
+        let err = svc.apply_with_guard(id, NEW_MODEL, &mut guard).unwrap_err();
+        assert_eq!(calls.get(), 2);
+        assert!(err.contains("Claude 配置已更新，但本地历史保存失败，请重启应用核对状态"), "err={err}");
+        assert!(svc.pending(), "最终保存失败后内存必须保持 pending 阻止继续写入");
+        assert!(svc.last_record().is_none());
+        // Claude 配置确实已经更新。
+        let det = svc.inspect_claude().detected.expect("detected");
+        assert_eq!(det.primary_model.as_deref(), Some(NEW_MODEL));
+    }
+
+    // ------------------------------------------------------------------
+    // 历史记录上限
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn history_limit_is_enforced() {
+        let mut data = AppData::default();
+        for i in 0..(MAX_HISTORY + 5) {
+            data.push_record(SwitchRecord {
+                created_at: format!("2026-01-01 00:00:{:02}", i % 60),
+                provider_id: i as u64 + 1,
+                provider_name: "p".to_string(),
+                model: format!("m{i}"),
+                changes: vec![FieldChange {
+                    env_key: "ANTHROPIC_MODEL".to_string(),
+                    before: Some("old".to_string()),
+                    after: Some(format!("m{i}")),
+                }],
+            });
+        }
+        assert_eq!(data.history.len(), MAX_HISTORY);
+        assert_eq!(data.history.last().unwrap().model, format!("m{}", MAX_HISTORY + 4));
+        assert_eq!(data.history.first().unwrap().model, "m5");
+    }
+
+    #[test]
+    fn repeated_apply_keeps_history_within_limit_and_last_is_latest() {
+        let env = TempEnv::new("history-limit-service");
+        env.write_settings(&bare_env_json());
+        let mut svc = env.service();
+        let models: Vec<String> = (0..(MAX_HISTORY + 3)).map(|i| format!("mock-model-{i}")).collect();
+        let refs: Vec<&str> = models.iter().map(String::as_str).collect();
+        let id = svc
+            .save_provider(None, draft("上限测试", "https://api.example.com", AuthMode::Bearer, TEST_KEY, &refs))
+            .unwrap();
+        let mut ok = || -> Result<(), String> { Ok(()) };
+        for model in &models {
+            let outcome = svc.apply_with_guard(id, model, &mut ok).unwrap();
+            assert!(!outcome.already_active);
+        }
+        assert_eq!(svc.last_record().unwrap().model, models[models.len() - 1]);
+        let loaded = Vault::new(env.vault.clone()).load().unwrap();
+        assert_eq!(loaded.history.len(), MAX_HISTORY);
+    }
+
+    // ------------------------------------------------------------------
+    // 真实的 guard 阻止路径：临时启动一个名为 claude.exe 的无害进程
+    // ------------------------------------------------------------------
+
+    #[cfg(windows)]
+    #[test]
+    fn real_guard_blocks_apply_while_a_claude_named_process_runs() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let Some(comspec) = std::env::var_os("COMSPEC") else {
+            return;
+        };
+        let env = TempEnv::new("real-guard");
+        let fake = env.dir.join("claude.exe");
+        if fs::copy(&comspec, &fake).is_err() {
+            return;
+        }
+        let mut child = match Command::new(&fake)
+            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(_) => return,
+        };
+        let pid = child.id();
+
+        let mut seen = false;
+        for _ in 0..50 {
+            let report = guard::find_running_claude();
+            if report.processes.iter().any(|p| p.pid == pid) {
+                seen = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(seen, "guard 必须能识别临时 claude.exe（pid={pid}）");
+
+        env.write_settings(&bare_env_json());
+        let mut svc = env.service();
+        let id = add_test_provider(&mut svc);
+        let before = fs::read(&env.settings).unwrap();
+        let err = svc.apply(id, NEW_MODEL).unwrap_err();
+        // 测试机可能同时有真实 Claude 会话：真实会话忙时返回 Busy，否则临时
+        // claude.exe 没有官方会话状态而返回 Unknown；两者都必须拒绝写入。
+        assert!(
+            err.contains("无法确认 Claude 会话是否空闲")
+                || err.contains("检测到 Claude 会话正在回复或执行任务"),
+            "err={err}"
+        );
+        assert_eq!(fs::read(&env.settings).unwrap(), before);
+        assert!(svc.last_record().is_none());
+        assert!(!svc.pending());
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}

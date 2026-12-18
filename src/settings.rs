@@ -1,0 +1,2055 @@
+//! settings 工作流：Claude Code `settings.json` 的严格只读检测，
+//! 以及只改 env 白名单字段的字节级修改计划。
+
+use std::collections::HashSet;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::model::{
+    mask_key, normalize_base_url, validate_claude_base_url, AuthMode, FieldChange, SwitchRecord,
+    API_KEY_KEY, AUTH_TOKEN_KEY, BASE_URL_KEY, OPTIONAL_MODEL_SLOTS, PRIMARY_MODEL_KEY,
+};
+
+const MAX_SETTINGS_BYTES: usize = 16 * 1024 * 1024;
+const MAX_JSON_DEPTH: usize = 128;
+const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+
+/// 检查条目的级别。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckLevel {
+    Ok,
+    Info,
+    Warning,
+    Error,
+}
+
+/// 一条面向用户的检查结果。
+#[derive(Clone, Debug)]
+pub struct ConfigCheck {
+    pub level: CheckLevel,
+    pub title: String,
+    pub detail: String,
+}
+
+/// env 中一个“模型类”键值对。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelField {
+    pub key: String,
+    pub value: String,
+}
+
+/// 从设置文件中读到的检测结果。
+#[derive(Clone)]
+pub struct DetectedConfig {
+    pub file_path: PathBuf,
+    pub exists: bool,
+    pub base_url: Option<String>,
+    pub auth_token: Option<String>,
+    pub api_key: Option<String>,
+    pub primary_model: Option<String>,
+    pub top_level_model: Option<String>,
+    pub slot_models: Vec<ModelField>,
+    pub other_env_model_keys: Vec<ModelField>,
+}
+
+impl fmt::Debug for DetectedConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let masked = |v: &Option<String>| v.as_deref().map(mask_key);
+        f.debug_struct("DetectedConfig")
+            .field("file_path", &self.file_path)
+            .field("exists", &self.exists)
+            .field("base_url", &self.base_url)
+            .field("auth_token", &masked(&self.auth_token))
+            .field("api_key", &masked(&self.api_key))
+            .field("primary_model", &self.primary_model)
+            .field("top_level_model", &self.top_level_model)
+            .field("slot_models", &self.slot_models)
+            .field("other_env_model_keys", &self.other_env_model_keys)
+            .finish()
+    }
+}
+
+/// `inspect_settings` 的整体结果。
+#[derive(Clone)]
+pub struct SettingsInspection {
+    pub path: PathBuf,
+    pub exists: bool,
+    pub detected: Option<DetectedConfig>,
+    pub error: Option<String>,
+    pub checks: Vec<ConfigCheck>,
+}
+
+/// 用户选择的认证方式与目标模型。
+#[derive(Clone)]
+pub struct ApplyTarget {
+    pub base_url: String,
+    pub auth: AuthMode,
+    pub api_key: String,
+    pub model: String,
+}
+
+/// 一份可审计的修改计划：原始字节、替换字节与逐字段变化。
+pub struct WritePlan {
+    pub path: PathBuf,
+    pub original: Vec<u8>,
+    pub replacement: Vec<u8>,
+    pub changes: Vec<FieldChange>,
+}
+
+impl fmt::Debug for WritePlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WritePlan")
+            .field("path", &self.path)
+            .field("original_len", &self.original.len())
+            .field("replacement_len", &self.replacement.len())
+            .field("change_count", &self.changes.len())
+            .finish()
+    }
+}
+
+impl WritePlan {
+    pub fn is_noop(&self) -> bool {
+        self.changes.is_empty()
+    }
+}
+
+/// `locate_record` 的判定位置。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangePosition {
+    Before,
+    After,
+    Mixed,
+}
+
+// ---------------------------------------------------------------------------
+// 默认路径
+// ---------------------------------------------------------------------------
+
+pub fn default_settings_path() -> Result<PathBuf, String> {
+    match std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        Some(profile) => Ok(PathBuf::from(profile).join(".claude").join("settings.json")),
+        None => Err("无法确定用户主目录：环境变量 USERPROFILE 未设置".to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 严格 JSON 扫描器（保留每个节点的原始字节区间）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct JNode {
+    start: usize,
+    end: usize,
+    kind: JKind,
+}
+
+#[derive(Debug)]
+#[allow(dead_code)]
+enum JKind {
+    Object(Vec<JMember>),
+    Array(Vec<JNode>),
+    Str(String),
+    Number,
+    Bool,
+    Null,
+}
+
+#[derive(Debug)]
+struct JMember {
+    key: String,
+    key_start: usize,
+    value: JNode,
+}
+
+impl JNode {
+    fn as_str(&self) -> Option<&str> {
+        match &self.kind {
+            JKind::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_object(&self) -> Option<&[JMember]> {
+        match &self.kind {
+            JKind::Object(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+struct ParsedDoc {
+    root: JNode,
+}
+
+fn find_member<'a>(members: &'a [JMember], key: &str) -> Option<&'a JMember> {
+    members.iter().find(|m| m.key == key)
+}
+
+fn env_object_node(doc: &ParsedDoc) -> Option<&JNode> {
+    doc.root
+        .as_object()
+        .and_then(|m| find_member(m, "env"))
+        .map(|m| &m.value)
+}
+
+fn is_whitelist_key(key: &str) -> bool {
+    key == BASE_URL_KEY
+        || key == AUTH_TOKEN_KEY
+        || key == API_KEY_KEY
+        || key == PRIMARY_MODEL_KEY
+        || OPTIONAL_MODEL_SLOTS.iter().any(|slot| *slot == key)
+}
+
+struct Parser<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(b: &'a [u8], start: usize) -> Self {
+        Self { b, i: start }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.i).copied()
+    }
+
+    fn error(&self, what: &str) -> String {
+        format!("JSON 语法错误（第 {} 字节）：{}", self.i, what)
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r')) {
+            self.i += 1;
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JNode, String> {
+        self.skip_ws();
+        match self.peek() {
+            None => Err(self.error("JSON 意外结束")),
+            Some(b'{') => self.parse_object(depth),
+            Some(b'[') => self.parse_array(depth),
+            Some(b'"') => {
+                let (s, start, end) = self.parse_string()?;
+                Ok(JNode { start, end, kind: JKind::Str(s) })
+            }
+            Some(b't') => {
+                let start = self.i;
+                if self.b[self.i..].starts_with(b"true") {
+                    self.i += 4;
+                    Ok(JNode { start, end: self.i, kind: JKind::Bool })
+                } else {
+                    Err(self.error("无效的字面量"))
+                }
+            }
+            Some(b'f') => {
+                let start = self.i;
+                if self.b[self.i..].starts_with(b"false") {
+                    self.i += 5;
+                    Ok(JNode { start, end: self.i, kind: JKind::Bool })
+                } else {
+                    Err(self.error("无效的字面量"))
+                }
+            }
+            Some(b'n') => {
+                let start = self.i;
+                if self.b[self.i..].starts_with(b"null") {
+                    self.i += 4;
+                    Ok(JNode { start, end: self.i, kind: JKind::Null })
+                } else {
+                    Err(self.error("无效的字面量"))
+                }
+            }
+            Some(b'-') | Some(b'0'..=b'9') => {
+                let start = self.i;
+                self.parse_number()?;
+                Ok(JNode { start, end: self.i, kind: JKind::Number })
+            }
+            Some(_) => Err(self.error("意外的字符")),
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<JNode, String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(self.error("JSON 嵌套过深"));
+        }
+        let start = self.i;
+        self.i += 1;
+        let mut members: Vec<JMember> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.i += 1;
+            return Ok(JNode { start, end: self.i, kind: JKind::Object(members) });
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(self.error("对象的键必须是字符串"));
+            }
+            let key_start = self.i;
+            let (key, _ks, _ke) = self.parse_string()?;
+            if !seen.insert(key.clone()) {
+                return Err(format!("JSON 存在重复键：{}", key));
+            }
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(self.error("对象的键后缺少冒号"));
+            }
+            self.i += 1;
+            let value = self.parse_value(depth + 1)?;
+            members.push(JMember { key, key_start, value });
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.i += 1,
+                Some(b'}') => {
+                    self.i += 1;
+                    break;
+                }
+                _ => return Err(self.error("对象成员之间缺少逗号或右花括号")),
+            }
+        }
+        Ok(JNode { start, end: self.i, kind: JKind::Object(members) })
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<JNode, String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(self.error("JSON 嵌套过深"));
+        }
+        let start = self.i;
+        self.i += 1;
+        let mut values: Vec<JNode> = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.i += 1;
+            return Ok(JNode { start, end: self.i, kind: JKind::Array(values) });
+        }
+        loop {
+            let v = self.parse_value(depth + 1)?;
+            values.push(v);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.i += 1,
+                Some(b']') => {
+                    self.i += 1;
+                    break;
+                }
+                _ => return Err(self.error("数组元素之间缺少逗号或右方括号")),
+            }
+        }
+        Ok(JNode { start, end: self.i, kind: JKind::Array(values) })
+    }
+
+    fn parse_string(&mut self) -> Result<(String, usize, usize), String> {
+        let start = self.i;
+        if self.peek() != Some(b'"') {
+            return Err(self.error("字符串必须以双引号开始"));
+        }
+        self.i += 1;
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let c = match self.peek() {
+                Some(c) => c,
+                None => return Err(self.error("字符串没有闭合")),
+            };
+            match c {
+                b'"' => {
+                    self.i += 1;
+                    break;
+                }
+                b'\\' => {
+                    self.i += 1;
+                    let e = match self.peek() {
+                        Some(e) => e,
+                        None => return Err(self.error("字符串转义不完整")),
+                    };
+                    self.i += 1;
+                    match e {
+                        b'"' => out.push(b'"'),
+                        b'\\' => out.push(b'\\'),
+                        b'/' => out.push(b'/'),
+                        b'b' => out.push(0x08),
+                        b'f' => out.push(0x0C),
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
+                        b'u' => {
+                            let unit = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&unit) {
+                                if self.peek() != Some(b'\\') {
+                                    return Err(self.error("代理对不完整"));
+                                }
+                                self.i += 1;
+                                if self.peek() != Some(b'u') {
+                                    return Err(self.error("代理对不完整"));
+                                }
+                                self.i += 1;
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err(self.error("代理对不完整"));
+                                }
+                                let cp = 0x10000u32
+                                    + (((unit as u32) - 0xD800) << 10)
+                                    + ((low as u32) - 0xDC00);
+                                let ch = char::from_u32(cp)
+                                    .ok_or_else(|| self.error("无效的 Unicode 转义"))?;
+                                let mut buf = [0u8; 4];
+                                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                            } else if (0xDC00..=0xDFFF).contains(&unit) {
+                                return Err(self.error("孤立的低代理项"));
+                            } else {
+                                let ch = char::from_u32(unit as u32)
+                                    .ok_or_else(|| self.error("无效的 Unicode 转义"))?;
+                                let mut buf = [0u8; 4];
+                                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                            }
+                        }
+                        _ => return Err(self.error("无效的字符串转义")),
+                    }
+                }
+                0x00..=0x1F => return Err(self.error("字符串中含有未转义的控制字符")),
+                _ => {
+                    out.push(c);
+                    self.i += 1;
+                }
+            }
+        }
+        let s = String::from_utf8(out).map_err(|_| self.error("字符串不是有效的 UTF-8"))?;
+        Ok((s, start, self.i))
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        if self.i + 4 > self.b.len() {
+            return Err(self.error("\\u 转义不完整"));
+        }
+        let mut v: u16 = 0;
+        for _ in 0..4 {
+            let c = self.b[self.i];
+            let d = match c {
+                b'0'..=b'9' => c - b'0',
+                b'a'..=b'f' => c - b'a' + 10,
+                b'A'..=b'F' => c - b'A' + 10,
+                _ => return Err(self.error("\\u 转义含非法十六进制数字")),
+            };
+            v = (v << 4) | d as u16;
+            self.i += 1;
+        }
+        Ok(v)
+    }
+
+    fn parse_number(&mut self) -> Result<(), String> {
+        if self.peek() == Some(b'-') {
+            self.i += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.i += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(self.error("数字含有前导零"));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.i += 1;
+                }
+            }
+            _ => return Err(self.error("无效的数字")),
+        }
+        if self.peek() == Some(b'.') {
+            self.i += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(self.error("小数点后必须有数字"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.i += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e') | Some(b'E')) {
+            self.i += 1;
+            if matches!(self.peek(), Some(b'+') | Some(b'-')) {
+                self.i += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(self.error("指数部分必须有数字"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.i += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_json_document(bytes: &[u8]) -> Result<ParsedDoc, String> {
+    if bytes.len() > MAX_SETTINGS_BYTES {
+        return Err("配置文件过大".to_string());
+    }
+    let start = if bytes.starts_with(&BOM) { BOM.len() } else { 0 };
+    if let Err(err) = std::str::from_utf8(&bytes[start..]) {
+        return Err(format!("配置文件不是有效的 UTF-8：{}", err));
+    }
+    let mut p = Parser::new(bytes, start);
+    let root = p.parse_value(0)?;
+    p.skip_ws();
+    if p.i != bytes.len() {
+        return Err(format!("JSON 语法错误（第 {} 字节）：JSON 之后有多余内容", p.i));
+    }
+    Ok(ParsedDoc { root })
+}
+
+fn parse_settings_document(bytes: &[u8]) -> Result<ParsedDoc, String> {
+    let doc = parse_json_document(bytes)?;
+    if doc.root.as_object().is_none() {
+        return Err("配置文件结构错误：根节点必须是 JSON 对象".to_string());
+    }
+    Ok(doc)
+}
+
+/// 结构校验：env 必须是对象；白名单键与顶层 model 若存在必须是字符串。
+fn validate_structure(doc: &ParsedDoc) -> Result<(), String> {
+    let Some(root) = doc.root.as_object() else {
+        return Err("配置文件结构错误：根节点必须是 JSON 对象".to_string());
+    };
+    if let Some(env) = find_member(root, "env") {
+        let Some(members) = env.value.as_object() else {
+            return Err("配置文件结构错误：env 必须是 JSON 对象".to_string());
+        };
+        for m in members {
+            if is_whitelist_key(&m.key) && m.value.as_str().is_none() {
+                return Err(format!("配置文件结构错误：env.{} 必须是字符串", m.key));
+            }
+        }
+    }
+    if let Some(m) = find_member(root, "model") {
+        if m.value.as_str().is_none() {
+            return Err("配置文件结构错误：顶层 model 必须是字符串".to_string());
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// inspect
+// ---------------------------------------------------------------------------
+
+pub fn inspect_settings(path: &Path) -> SettingsInspection {
+    let mut out = SettingsInspection {
+        path: path.to_path_buf(),
+        exists: false,
+        detected: None,
+        error: None,
+        checks: Vec::new(),
+    };
+
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) => {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                out.checks.push(ConfigCheck {
+                    level: CheckLevel::Error,
+                    title: "未找到 Claude 配置文件".to_string(),
+                    detail: format!(
+                        "未找到 {}。请先启动 Claude Code 或创建该配置文件。",
+                        path.display()
+                    ),
+                });
+            } else {
+                let msg = format!("无法读取 Claude 配置文件信息：{}", err);
+                out.error = Some(msg.clone());
+                out.checks.push(ConfigCheck {
+                    level: CheckLevel::Error,
+                    title: "无法读取 Claude 配置文件".to_string(),
+                    detail: msg,
+                });
+            }
+            return out;
+        }
+    };
+    out.exists = true;
+
+    if meta.is_dir() {
+        let msg = format!("Claude 配置文件路径是目录：{}", path.display());
+        out.error = Some(msg.clone());
+        out.checks.push(ConfigCheck {
+            level: CheckLevel::Error,
+            title: "无法读取 Claude 配置文件".to_string(),
+            detail: msg,
+        });
+        return out;
+    }
+
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(err) => {
+            let msg = format!("读取 Claude 配置文件失败：{}", err);
+            out.error = Some(msg.clone());
+            out.checks.push(ConfigCheck {
+                level: CheckLevel::Error,
+                title: "无法读取 Claude 配置文件".to_string(),
+                detail: msg,
+            });
+            return out;
+        }
+    };
+
+    let doc = match parse_settings_document(&bytes) {
+        Ok(d) => d,
+        Err(msg) => {
+            out.error = Some(msg.clone());
+            out.checks.push(ConfigCheck {
+                level: CheckLevel::Error,
+                title: "配置文件无法解析".to_string(),
+                detail: msg,
+            });
+            return out;
+        }
+    };
+    if let Err(msg) = validate_structure(&doc) {
+        out.error = Some(msg.clone());
+        out.checks.push(ConfigCheck {
+            level: CheckLevel::Error,
+            title: "配置文件结构错误".to_string(),
+            detail: msg,
+        });
+        return out;
+    }
+
+    let detected = build_detected(path, &doc);
+    out.checks = build_checks(&detected);
+    out.detected = Some(detected);
+    out
+}
+
+fn build_detected(path: &Path, doc: &ParsedDoc) -> DetectedConfig {
+    let root = doc.root.as_object().unwrap_or(&[]);
+    let env_members = find_member(root, "env")
+        .and_then(|m| m.value.as_object())
+        .unwrap_or(&[]);
+    let get = |key: &str| -> Option<String> {
+        find_member(env_members, key)
+            .and_then(|m| m.value.as_str())
+            .map(str::to_string)
+    };
+
+    let mut slot_models = Vec::new();
+    for slot in OPTIONAL_MODEL_SLOTS.iter() {
+        if let Some(value) = get(slot) {
+            slot_models.push(ModelField { key: (*slot).to_string(), value });
+        }
+    }
+
+    let mut other_env_model_keys = Vec::new();
+    for m in env_members {
+        if is_whitelist_key(&m.key) {
+            continue;
+        }
+        if m.key.to_uppercase().contains("MODEL") {
+            if let Some(v) = m.value.as_str() {
+                other_env_model_keys.push(ModelField {
+                    key: m.key.clone(),
+                    value: v.to_string(),
+                });
+            }
+        }
+    }
+
+    DetectedConfig {
+        file_path: path.to_path_buf(),
+        exists: true,
+        base_url: get(BASE_URL_KEY),
+        auth_token: get(AUTH_TOKEN_KEY),
+        api_key: get(API_KEY_KEY),
+        primary_model: get(PRIMARY_MODEL_KEY),
+        top_level_model: root
+            .iter()
+            .find(|m| m.key == "model")
+            .and_then(|m| m.value.as_str())
+            .map(str::to_string),
+        slot_models,
+        other_env_model_keys,
+    }
+}
+
+fn build_checks(d: &DetectedConfig) -> Vec<ConfigCheck> {
+    let mut checks = Vec::new();
+    checks.push(ConfigCheck {
+        level: CheckLevel::Ok,
+        title: "配置文件已成功解析".to_string(),
+        detail: format!("已读取并解析 {}", d.file_path.display()),
+    });
+
+    match d.base_url.as_deref() {
+        None => checks.push(ConfigCheck {
+            level: CheckLevel::Error,
+            title: "未设置 ANTHROPIC_BASE_URL".to_string(),
+            detail: "env 中缺少 ANTHROPIC_BASE_URL，无法确定模型服务地址。".to_string(),
+        }),
+        Some(v) => match normalize_base_url(v) {
+            Ok(n) => checks.push(ConfigCheck {
+                level: CheckLevel::Ok,
+                title: "ANTHROPIC_BASE_URL 有效".to_string(),
+                detail: format!("当前值：{}", n),
+            }),
+            Err(e) => checks.push(ConfigCheck {
+                level: CheckLevel::Error,
+                title: "ANTHROPIC_BASE_URL 无效".to_string(),
+                detail: e,
+            }),
+        },
+    }
+
+    match (&d.auth_token, &d.api_key) {
+        (Some(t), Some(k)) => checks.push(ConfigCheck {
+            level: CheckLevel::Warning,
+            title: "同时设置了两个认证键".to_string(),
+            detail: format!(
+                "ANTHROPIC_AUTH_TOKEN（掩码：{}）与 ANTHROPIC_API_KEY（掩码：{}）同时存在，请确认只保留一个。",
+                mask_key(t),
+                mask_key(k)
+            ),
+        }),
+        (Some(t), None) => checks.push(ConfigCheck {
+            level: CheckLevel::Ok,
+            title: "已设置 ANTHROPIC_AUTH_TOKEN".to_string(),
+            detail: format!("掩码：{}", mask_key(t)),
+        }),
+        (None, Some(k)) => checks.push(ConfigCheck {
+            level: CheckLevel::Ok,
+            title: "已设置 ANTHROPIC_API_KEY".to_string(),
+            detail: format!("掩码：{}", mask_key(k)),
+        }),
+        (None, None) => checks.push(ConfigCheck {
+            level: CheckLevel::Error,
+            title: "未设置认证键".to_string(),
+            detail: "env 中缺少 ANTHROPIC_AUTH_TOKEN 与 ANTHROPIC_API_KEY。".to_string(),
+        }),
+    }
+
+    match &d.primary_model {
+        None => checks.push(ConfigCheck {
+            level: CheckLevel::Warning,
+            title: "未设置 ANTHROPIC_MODEL".to_string(),
+            detail: "env 中缺少 ANTHROPIC_MODEL，将沿用 Claude Code 的默认模型。".to_string(),
+        }),
+        Some(v) => checks.push(ConfigCheck {
+            level: CheckLevel::Ok,
+            title: "当前主模型".to_string(),
+            detail: format!("ANTHROPIC_MODEL = {}", v),
+        }),
+    }
+
+    if let Some(v) = &d.top_level_model {
+        checks.push(ConfigCheck {
+            level: CheckLevel::Warning,
+            title: "顶层 model 字段存在".to_string(),
+            detail: format!(
+                "顶层 model = {}。本工具不会修改该字段；它可能影响 Claude Code 的实际模型。",
+                v
+            ),
+        });
+    }
+
+    for sf in &d.slot_models {
+        let differs = matches!(d.primary_model.as_deref(), Some(p) if p != sf.value);
+        if differs {
+            checks.push(ConfigCheck {
+                level: CheckLevel::Info,
+                title: format!("可选槽位 {}", sf.key),
+                detail: format!("当前值：{}；与主模型不同，将沿用现有映射。", sf.value),
+            });
+        } else {
+            checks.push(ConfigCheck {
+                level: CheckLevel::Ok,
+                title: format!("可选槽位 {}", sf.key),
+                detail: format!("当前值：{}", sf.value),
+            });
+        }
+    }
+
+    if !d.other_env_model_keys.is_empty() {
+        let list: Vec<String> = d
+            .other_env_model_keys
+            .iter()
+            .map(|f| format!("{} = {}", f.key, f.value))
+            .collect();
+        checks.push(ConfigCheck {
+            level: CheckLevel::Info,
+            title: "发现其他含 MODEL 的 env 键（只读提示）".to_string(),
+            detail: format!("{}；本工具不会修改这些键。", list.join("；")),
+        });
+    }
+
+    checks
+}
+
+// ---------------------------------------------------------------------------
+// 字节编辑原语
+// ---------------------------------------------------------------------------
+
+struct Edit {
+    start: usize,
+    end: usize,
+    bytes: Vec<u8>,
+}
+
+fn apply_edits(original: &[u8], mut edits: Vec<Edit>) -> Result<Vec<u8>, String> {
+    edits.sort_by_key(|e| (e.start, e.end));
+    let mut out = Vec::with_capacity(original.len() + 64);
+    let mut cursor = 0usize;
+    for e in edits {
+        if e.start < cursor || e.end < e.start || e.end > original.len() {
+            return Err("内部错误：配置修改区间无效".to_string());
+        }
+        out.extend_from_slice(&original[cursor..e.start]);
+        out.extend_from_slice(&e.bytes);
+        cursor = e.end;
+    }
+    out.extend_from_slice(&original[cursor..]);
+    Ok(out)
+}
+
+fn json_quote(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn member_pair(key: &str, value: &str) -> String {
+    format!("{}:{}", json_quote(key), json_quote(value))
+}
+
+/// 在对象末尾（或空对象内部）插入若干 `"key":value` 成员。
+fn insert_members_edit(obj: &JNode, pairs: &[String]) -> Result<Edit, String> {
+    let Some(members) = obj.as_object() else {
+        return Err("内部错误：插入目标不是 JSON 对象".to_string());
+    };
+    let joined = pairs.join(",");
+    match members.last() {
+        None => {
+            let pos = obj.start + 1;
+            Ok(Edit { start: pos, end: pos, bytes: joined.into_bytes() })
+        }
+        Some(last) => {
+            let pos = last.value.end;
+            Ok(Edit { start: pos, end: pos, bytes: format!(",{}", joined).into_bytes() })
+        }
+    }
+}
+
+/// 计算删除 `members[index]` 的字节区间，保留相邻逗号与空白。
+fn delete_member_edit(members: &[JMember], index: usize) -> Result<Edit, String> {
+    if index >= members.len() {
+        return Err("内部错误：删除位置无效".to_string());
+    }
+    if members.len() == 1 {
+        let m = &members[0];
+        return Ok(Edit { start: m.key_start, end: m.value.end, bytes: Vec::new() });
+    }
+    if index == 0 {
+        let m = &members[0];
+        let next = &members[1];
+        Ok(Edit { start: m.key_start, end: next.key_start, bytes: Vec::new() })
+    } else {
+        let prev = &members[index - 1];
+        let m = &members[index];
+        Ok(Edit { start: prev.value.end, end: m.value.end, bytes: Vec::new() })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// plan_apply
+// ---------------------------------------------------------------------------
+
+pub fn plan_apply(path: &Path, target: &ApplyTarget) -> Result<WritePlan, String> {
+    let base_url = normalize_base_url(&target.base_url)?;
+    validate_claude_base_url(&base_url)?;
+
+    let api_key = target.api_key.trim();
+    if api_key.is_empty() {
+        return Err("API Key / Token 不能为空".to_string());
+    }
+    if api_key.chars().any(|c| c.is_control()) {
+        return Err("API Key / Token 不能包含控制字符".to_string());
+    }
+    if api_key.len() > 8192 {
+        return Err("API Key / Token 过长".to_string());
+    }
+
+    let model = target.model.trim();
+    if model.is_empty() {
+        return Err("模型 ID 不能为空".to_string());
+    }
+    if model.chars().any(|c| c.is_control()) {
+        return Err("模型 ID 不能包含控制字符".to_string());
+    }
+    if model.chars().count() > 200 {
+        return Err("模型 ID 最长 200 个字符".to_string());
+    }
+
+    let original = fs::read(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "未找到 Claude 配置文件（{}），请先启动 Claude Code 或创建配置文件",
+                path.display()
+            )
+        } else {
+            format!("读取 Claude 配置文件失败：{}", err)
+        }
+    })?;
+
+    let doc = parse_settings_document(&original)?;
+    validate_structure(&doc)?;
+
+    let root_members = doc
+        .root
+        .as_object()
+        .ok_or_else(|| "配置文件结构错误：根节点必须是 JSON 对象".to_string())?;
+
+    if find_member(root_members, "env").is_none() {
+        // env 缺失：在根对象内最小插入一个全新的 env 对象。
+        let pairs = vec![
+            member_pair(BASE_URL_KEY, &base_url),
+            member_pair(target.auth.env_key(), api_key),
+            member_pair(PRIMARY_MODEL_KEY, model),
+        ];
+        let env_member_text = format!("{}:{{{}}}", json_quote("env"), pairs.join(","));
+        let edit = insert_members_edit(&doc.root, &[env_member_text])?;
+        let replacement = apply_edits(&original, vec![edit])?;
+        let changes = vec![
+            FieldChange {
+                env_key: BASE_URL_KEY.to_string(),
+                before: None,
+                after: Some(base_url.clone()),
+            },
+            FieldChange {
+                env_key: target.auth.env_key().to_string(),
+                before: None,
+                after: Some(api_key.to_string()),
+            },
+            FieldChange {
+                env_key: PRIMARY_MODEL_KEY.to_string(),
+                before: None,
+                after: Some(model.to_string()),
+            },
+        ];
+        return Ok(WritePlan { path: path.to_path_buf(), original, replacement, changes });
+    }
+
+    let env_node = env_object_node(&doc)
+        .ok_or_else(|| "配置文件结构错误：env 必须是 JSON 对象".to_string())?;
+    let env_members = env_node
+        .as_object()
+        .ok_or_else(|| "配置文件结构错误：env 必须是 JSON 对象".to_string())?;
+
+    let get_initial = |key: &str| -> Option<String> {
+        find_member(env_members, key)
+            .and_then(|m| m.value.as_str())
+            .map(str::to_string)
+    };
+
+    let before_base = get_initial(BASE_URL_KEY);
+    let before_auth = get_initial(target.auth.env_key());
+    let before_other = get_initial(target.auth.other_env_key());
+    let before_model = get_initial(PRIMARY_MODEL_KEY);
+    let slot_before: Vec<(&str, String)> = OPTIONAL_MODEL_SLOTS
+        .iter()
+        .filter_map(|slot| get_initial(slot).map(|v| (*slot, v)))
+        .collect();
+
+    let mut set_values: Vec<(&str, String)> = vec![
+        (BASE_URL_KEY, base_url.clone()),
+        (target.auth.env_key(), api_key.to_string()),
+        (PRIMARY_MODEL_KEY, model.to_string()),
+    ];
+    for slot in OPTIONAL_MODEL_SLOTS.iter() {
+        if find_member(env_members, slot).is_some() {
+            set_values.push((*slot, model.to_string()));
+        }
+    }
+
+    let mut changes: Vec<FieldChange> = Vec::new();
+    if before_base.as_deref() != Some(base_url.as_str()) {
+        changes.push(FieldChange {
+            env_key: BASE_URL_KEY.to_string(),
+            before: before_base.clone(),
+            after: Some(base_url.clone()),
+        });
+    }
+    if before_auth.as_deref() != Some(api_key) {
+        changes.push(FieldChange {
+            env_key: target.auth.env_key().to_string(),
+            before: before_auth.clone(),
+            after: Some(api_key.to_string()),
+        });
+    }
+    if before_other.is_some() {
+        changes.push(FieldChange {
+            env_key: target.auth.other_env_key().to_string(),
+            before: before_other.clone(),
+            after: None,
+        });
+    }
+    if before_model.as_deref() != Some(model) {
+        changes.push(FieldChange {
+            env_key: PRIMARY_MODEL_KEY.to_string(),
+            before: before_model.clone(),
+            after: Some(model.to_string()),
+        });
+    }
+    for (slot, before) in &slot_before {
+        if before.as_str() != model {
+            changes.push(FieldChange {
+                env_key: (*slot).to_string(),
+                before: Some(before.clone()),
+                after: Some(model.to_string()),
+            });
+        }
+    }
+
+    if changes.is_empty() {
+        return Ok(WritePlan {
+            path: path.to_path_buf(),
+            original: original.clone(),
+            replacement: original,
+            changes,
+        });
+    }
+
+    let mut state = original.clone();
+
+    // 阶段 1：替换已有键的字符串值（只动值 token 本身）。
+    {
+        let doc1 = parse_settings_document(&state)?;
+        let members1 = env_object_node(&doc1)
+            .and_then(|n| n.as_object())
+            .ok_or_else(|| "配置文件结构错误：env 必须是 JSON 对象".to_string())?;
+        let mut edits = Vec::new();
+        for (key, value) in &set_values {
+            if let Some(m) = find_member(members1, key) {
+                if m.value.as_str() != Some(value.as_str()) {
+                    edits.push(Edit {
+                        start: m.value.start,
+                        end: m.value.end,
+                        bytes: json_quote(value).into_bytes(),
+                    });
+                }
+            }
+        }
+        state = apply_edits(&state, edits)?;
+    }
+
+    // 阶段 2：删除另一认证键。
+    {
+        let doc2 = parse_settings_document(&state)?;
+        let env2 = env_object_node(&doc2)
+            .ok_or_else(|| "配置文件结构错误：env 必须是 JSON 对象".to_string())?;
+        let members2 = env2
+            .as_object()
+            .ok_or_else(|| "配置文件结构错误：env 必须是 JSON 对象".to_string())?;
+        if let Some(idx) = members2
+            .iter()
+            .position(|m| m.key == target.auth.other_env_key())
+        {
+            let edit = delete_member_edit(members2, idx)?;
+            state = apply_edits(&state, vec![edit])?;
+        }
+    }
+
+    // 阶段 3：向 env 对象插入缺失的必需字段（重新解析，位置始终来自最新字节）。
+    {
+        let doc3 = parse_settings_document(&state)?;
+        let env3 = env_object_node(&doc3)
+            .ok_or_else(|| "配置文件结构错误：env 必须是 JSON 对象".to_string())?;
+        let members3 = env3
+            .as_object()
+            .ok_or_else(|| "配置文件结构错误：env 必须是 JSON 对象".to_string())?;
+        let mut pairs = Vec::new();
+        for (key, value) in &set_values {
+            if find_member(members3, key).is_none() {
+                pairs.push(member_pair(key, value));
+            }
+        }
+        if !pairs.is_empty() {
+            let edit = insert_members_edit(env3, &pairs)?;
+            state = apply_edits(&state, vec![edit])?;
+        }
+    }
+
+    // 最终自校验：结果必须仍是可解析、结构合法的设置。
+    let check = parse_settings_document(&state)
+        .map_err(|e| format!("内部错误：修改后的配置无法解析（{}）", e))?;
+    validate_structure(&check)?;
+
+    Ok(WritePlan { path: path.to_path_buf(), original, replacement: state, changes })
+}
+
+// ---------------------------------------------------------------------------
+// plan_rollback / locate_record
+// ---------------------------------------------------------------------------
+
+fn conflict_error(env_key: &str) -> String {
+    format!("配置已被其他程序修改，无法安全撤销：{}", env_key)
+}
+
+fn read_for_rollback(path: &Path) -> Result<Vec<u8>, String> {
+    fs::read(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!("未找到 Claude 配置文件（{}），无法撤销", path.display())
+        } else {
+            format!("读取 Claude 配置文件失败：{}", err)
+        }
+    })
+}
+
+pub fn plan_rollback(path: &Path, record: &SwitchRecord) -> Result<WritePlan, String> {
+    if record.changes.is_empty() {
+        return Err("切换记录为空，无法撤销".to_string());
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    for change in &record.changes {
+        if change.before == change.after {
+            return Err(format!("切换记录无效：{} 的前后值相同", change.env_key));
+        }
+        if !is_whitelist_key(&change.env_key) {
+            return Err(format!("切换记录包含不支持的配置项：{}", change.env_key));
+        }
+        if !seen.insert(change.env_key.as_str()) {
+            return Err(format!("切换记录包含重复的配置项：{}", change.env_key));
+        }
+    }
+
+    let original = read_for_rollback(path)?;
+    let doc = parse_settings_document(&original)?;
+
+    let env_node = env_object_node(&doc);
+    if let Some(node) = env_node {
+        if node.as_object().is_none() {
+            return Err(conflict_error(&record.changes[0].env_key));
+        }
+    }
+    let env_members: Option<&[JMember]> = env_node.and_then(|n| n.as_object());
+
+    // 先全量验证：每一项当前值必须精确等于 after，否则整体拒绝。
+    for change in &record.changes {
+        let cur: Option<String> = match env_members {
+            None => None,
+            Some(members) => match find_member(members, &change.env_key) {
+                None => None,
+                Some(m) => match m.value.as_str() {
+                    Some(v) => Some(v.to_string()),
+                    None => return Err(conflict_error(&change.env_key)),
+                },
+            },
+        };
+        if cur.as_deref() != change.after.as_deref() {
+            return Err(conflict_error(&change.env_key));
+        }
+    }
+
+    let mut state = original.clone();
+
+    for change in &record.changes {
+        match &change.before {
+            Some(target) => {
+                let cur_doc = parse_settings_document(&state)?;
+                let cur_env = env_object_node(&cur_doc)
+                    .ok_or_else(|| conflict_error(&change.env_key))?;
+                let members = cur_env
+                    .as_object()
+                    .ok_or_else(|| conflict_error(&change.env_key))?;
+                if let Some(m) = find_member(members, &change.env_key) {
+                    if m.value.as_str() != Some(target.as_str()) {
+                        state = apply_edits(
+                            &state,
+                            vec![Edit {
+                                start: m.value.start,
+                                end: m.value.end,
+                                bytes: json_quote(target).into_bytes(),
+                            }],
+                        )?;
+                    }
+                } else {
+                    // 这项之前被删除（after=None），现在写回 before。
+                    let pair = member_pair(&change.env_key, target);
+                    let edit = insert_members_edit(cur_env, &[pair])?;
+                    state = apply_edits(&state, vec![edit])?;
+                }
+            }
+            None => {
+                // before=None：这项是当时新增的，撤销即删除。
+                let cur_doc = parse_settings_document(&state)?;
+                if let Some(cur_env) = env_object_node(&cur_doc) {
+                    let members = cur_env
+                        .as_object()
+                        .ok_or_else(|| conflict_error(&change.env_key))?;
+                    if let Some(idx) = members.iter().position(|m| m.key == change.env_key) {
+                        let edit = delete_member_edit(members, idx)?;
+                        state = apply_edits(&state, vec![edit])?;
+                    }
+                }
+            }
+        }
+    }
+
+    let check = parse_settings_document(&state)
+        .map_err(|e| format!("内部错误：撤销后的配置无法解析（{}）", e))?;
+    validate_structure(&check)?;
+
+    Ok(WritePlan {
+        path: path.to_path_buf(),
+        original,
+        replacement: state,
+        changes: record.changes.clone(),
+    })
+}
+
+pub fn locate_record(path: &Path, changes: &[FieldChange]) -> Result<ChangePosition, String> {
+    let bytes = fs::read(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!("未找到 Claude 配置文件（{}）", path.display())
+        } else {
+            format!("读取 Claude 配置文件失败：{}", err)
+        }
+    })?;
+    let doc = parse_settings_document(&bytes)?;
+
+    let env_node = env_object_node(&doc);
+    let env_members: Option<&[JMember]> = match env_node {
+        None => None,
+        Some(node) => Some(
+            node.as_object()
+                .ok_or_else(|| "配置文件结构错误：env 必须是 JSON 对象".to_string())?,
+        ),
+    };
+    if changes.is_empty() {
+        return Ok(ChangePosition::Mixed);
+    }
+
+    let mut all_after = true;
+    let mut all_before = true;
+    for change in changes {
+        let cur: Option<String> = match env_members {
+            None => None,
+            Some(members) => match find_member(members, &change.env_key) {
+                None => None,
+                Some(m) => Some(
+                    m.value
+                        .as_str()
+                        .ok_or_else(|| {
+                            format!("配置文件结构错误：env.{} 不是字符串", change.env_key)
+                        })?
+                        .to_string(),
+                ),
+            },
+        };
+        if cur.as_deref() != change.after.as_deref() {
+            all_after = false;
+        }
+        if cur.as_deref() != change.before.as_deref() {
+            all_before = false;
+        }
+    }
+
+    if all_after {
+        Ok(ChangePosition::After)
+    } else if all_before {
+        Ok(ChangePosition::Before)
+    } else {
+        Ok(ChangePosition::Mixed)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// apply_plan
+// ---------------------------------------------------------------------------
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_candidate(path: &Path) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let fname = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "settings.json".to_string());
+    path.with_file_name(format!(
+        ".{}.cs-{}-{:x}-{:x}.tmp",
+        fname,
+        std::process::id(),
+        nanos,
+        seq
+    ))
+}
+
+fn reject_reparse_target(path: &Path) -> Result<(), String> {
+    let md = fs::symlink_metadata(path)
+        .map_err(|err| format!("无法检查 Claude 配置文件：{}", err))?;
+    if md.file_type().is_symlink() {
+        return Err("拒绝写入符号链接或重解析点目标".to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if md.file_attributes() & 0x400 != 0 {
+            return Err("拒绝写入符号链接或重解析点目标".to_string());
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_plan(plan: &WritePlan) -> Result<(), String> {
+    let current = fs::read(&plan.path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!("未找到 Claude 配置文件（{}），无法应用修改", plan.path.display())
+        } else {
+            format!("读取 Claude 配置文件失败：{}", err)
+        }
+    })?;
+    if current != plan.original {
+        return Err("配置文件在计划生成后发生变化，已取消写入".to_string());
+    }
+    if plan.is_noop() {
+        return Ok(());
+    }
+    reject_reparse_target(&plan.path)?;
+
+    let mut temp: Option<PathBuf> = None;
+    for _ in 0..8 {
+        let candidate = temp_candidate(&plan.path);
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(mut f) => {
+                let write_res = f
+                    .write_all(&plan.replacement)
+                    .and_then(|_| f.sync_all());
+                drop(f);
+                if let Err(err) = write_res {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(format!("写入临时文件失败：{}", err));
+                }
+                temp = Some(candidate);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("无法创建临时文件：{}", err)),
+        }
+    }
+    let Some(tmp) = temp else {
+        return Err("无法创建临时文件：重试次数用尽".to_string());
+    };
+
+    // 替换前再校验一次原始字节，避免计划生成后被其他程序改动。
+    let now = match fs::read(&plan.path) {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("重新读取 Claude 配置文件失败：{}", err));
+        }
+    };
+    if now != plan.original {
+        let _ = fs::remove_file(&tmp);
+        return Err("配置文件在计划生成后发生变化，已取消写入".to_string());
+    }
+
+    if let Err(err) = fs::rename(&tmp, &plan.path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("原子替换配置文件失败：{}", err));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    struct TestDir {
+        path: PathBuf,
+    }
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "claude-switch-settings-test-{}-{}-{}",
+                std::process::id(),
+                n,
+                tag
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn file(&self) -> PathBuf {
+            self.path.join("settings.json")
+        }
+
+        fn write(&self, bytes: &[u8]) -> PathBuf {
+            let p = self.file();
+            fs::write(&p, bytes).unwrap();
+            p
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn entries(dir: &TestDir) -> Vec<String> {
+        fs::read_dir(&dir.path)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn bearer_target() -> ApplyTarget {
+        ApplyTarget {
+            base_url: "https://new.example.com/api/".to_string(),
+            auth: AuthMode::Bearer,
+            api_key: "new-token-xyz-789".to_string(),
+            model: "claude-new-model".to_string(),
+        }
+    }
+
+    fn tuples(changes: &[FieldChange]) -> Vec<(String, Option<String>, Option<String>)> {
+        changes
+            .iter()
+            .map(|c| (c.env_key.clone(), c.before.clone(), c.after.clone()))
+            .collect()
+    }
+
+    fn has_phrase(checks: &[ConfigCheck], phrase: &str) -> bool {
+        checks
+            .iter()
+            .any(|c| c.title.contains(phrase) || c.detail.contains(phrase))
+    }
+
+    fn all_check_text(checks: &[ConfigCheck]) -> String {
+        checks
+            .iter()
+            .map(|c| format!("{} {}", c.title, c.detail))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    // ---- inspect -------------------------------------------------------
+
+    #[test]
+    fn inspect_missing_file_is_not_an_error_but_has_error_check() {
+        let dir = TestDir::new("missing");
+        let path = dir.file();
+        let r = inspect_settings(&path);
+        assert!(!r.exists);
+        assert!(r.detected.is_none());
+        assert!(r.error.is_none());
+        assert!(r.checks.iter().any(|c| c.level == CheckLevel::Error));
+        assert!(r.path == path);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn inspect_typical_config_and_checks() {
+        let dir = TestDir::new("typical");
+        let body = r#"{
+  "env": {
+    "ANTHROPIC_AUTH_TOKEN": "sk-test-auth-token-0001",
+    "ANTHROPIC_BASE_URL": "https://api.example.com/anthropic",
+    "ANTHROPIC_MODEL": "claude-sonnet-4-5",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-4-5",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "claude-haiku-4-5",
+    "ANTHROPIC_SMALL_FAST_MODEL": "claude-haiku-4-5",
+    "SOME_NUMBER": 42
+  },
+  "model": "claude-top-level",
+  "permissions": {"allow": ["Bash(ls:*)"]},
+  "hooks": {"PreToolUse": []},
+  "enabledPlugins": {"foo@bar": true}
+}"#;
+        let path = dir.write(body.as_bytes());
+        let r = inspect_settings(&path);
+        assert!(r.exists);
+        assert!(r.error.is_none());
+        let d = r.detected.as_ref().unwrap();
+        assert_eq!(d.file_path, path);
+        assert_eq!(d.base_url.as_deref(), Some("https://api.example.com/anthropic"));
+        assert_eq!(d.auth_token.as_deref(), Some("sk-test-auth-token-0001"));
+        assert!(d.api_key.is_none());
+        assert_eq!(d.primary_model.as_deref(), Some("claude-sonnet-4-5"));
+        assert_eq!(d.top_level_model.as_deref(), Some("claude-top-level"));
+        assert_eq!(
+            d.slot_models,
+            vec![
+                ModelField { key: "ANTHROPIC_DEFAULT_SONNET_MODEL".into(), value: "claude-sonnet-4-5".into() },
+                ModelField { key: "CLAUDE_CODE_SUBAGENT_MODEL".into(), value: "claude-haiku-4-5".into() },
+            ]
+        );
+        assert_eq!(
+            d.other_env_model_keys,
+            vec![ModelField { key: "ANTHROPIC_SMALL_FAST_MODEL".into(), value: "claude-haiku-4-5".into() }]
+        );
+
+        assert!(r.checks.iter().any(|c| c.level == CheckLevel::Ok && c.title.contains("解析")));
+        assert!(has_phrase(&r.checks, "ANTHROPIC_BASE_URL 有效"));
+        assert!(has_phrase(&r.checks, "ANTHROPIC_AUTH_TOKEN"));
+        assert!(has_phrase(&r.checks, "顶层 model"));
+        assert!(has_phrase(&r.checks, "ANTHROPIC_SMALL_FAST_MODEL"));
+        assert!(has_phrase(&r.checks, "沿用现有映射"));
+        let text = all_check_text(&r.checks);
+        assert!(!text.contains("sk-test-auth-token-0001"), "checks 不得含明文 Key");
+        assert!(text.contains(&mask_key("sk-test-auth-token-0001")));
+    }
+
+    #[test]
+    fn inspect_debug_redacts_secrets() {
+        let dir = TestDir::new("debug-redact");
+        let body = r#"{"env":{"ANTHROPIC_BASE_URL":"https://api.example.com","ANTHROPIC_AUTH_TOKEN":"sk-debug-auth-token-0001","ANTHROPIC_API_KEY":"sk-debug-api-key-0002","ANTHROPIC_MODEL":"m"}}"#;
+        let path = dir.write(body.as_bytes());
+        let r = inspect_settings(&path);
+        let d = r.detected.unwrap();
+        let dbg = format!("{:?}", d);
+        assert!(dbg.contains("DetectedConfig"));
+        assert!(!dbg.contains("sk-debug-auth-token-0001"));
+        assert!(!dbg.contains("sk-debug-api-key-0002"));
+        assert!(dbg.contains("****"));
+
+        // 两个认证键同时存在 -> Warning；无明文。
+        assert!(r.checks.iter().any(|c| c.level == CheckLevel::Warning && c.title.contains("两个认证键")));
+        let text = all_check_text(&r.checks);
+        assert!(!text.contains("sk-debug-auth-token-0001"));
+        assert!(!text.contains("sk-debug-api-key-0002"));
+    }
+
+    #[test]
+    fn inspect_missing_fields_still_detected_some_with_error_checks() {
+        let dir = TestDir::new("partial");
+        let path = dir.write(br#"{"env": {}}"#);
+        let r = inspect_settings(&path);
+        assert!(r.exists);
+        assert!(r.error.is_none());
+        let d = r.detected.as_ref().unwrap();
+        assert!(d.base_url.is_none());
+        assert!(d.auth_token.is_none());
+        assert!(d.primary_model.is_none());
+        assert!(r.checks.iter().any(|c| c.level == CheckLevel::Error && c.title.contains("BASE_URL")));
+        assert!(r.checks.iter().any(|c| c.level == CheckLevel::Error && c.title.contains("认证键")));
+        assert!(r.checks.iter().any(|c| c.level == CheckLevel::Warning && c.title.contains("ANTHROPIC_MODEL")));
+
+        // env 都没有（但根合法）同样 detected=Some。
+        let path2 = dir.path.join("no-env.json");
+        fs::write(&path2, br#"{"permissions":{}}"#).unwrap();
+        let r2 = inspect_settings(&path2);
+        assert!(r2.error.is_none());
+        assert!(r2.detected.is_some());
+    }
+
+    #[test]
+    fn inspect_bom_is_accepted() {
+        let dir = TestDir::new("bom");
+        let mut b = Vec::from(BOM);
+        b.extend_from_slice(br#"{"env":{"ANTHROPIC_BASE_URL":"https://api.example.com","ANTHROPIC_AUTH_TOKEN":"sk-bom-token-0123456789","ANTHROPIC_MODEL":"m"}}"#);
+        let path = dir.write(&b);
+        let r = inspect_settings(&path);
+        assert!(r.error.is_none());
+        assert!(r.detected.is_some());
+        assert_eq!(fs::read(&path).unwrap(), b, "inspect 不得改文件");
+    }
+
+    #[test]
+    fn inspect_rejects_invalid_documents() {
+        let dir = TestDir::new("invalid-docs");
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("not json", b"not json".to_vec()),
+            ("empty", b"".to_vec()),
+            ("trailing comma", br#"{"env": {"ANTHROPIC_BASE_URL": "a",}}"#.to_vec()),
+            ("comment", br#"{"env": {}} // trailing"#.to_vec()),
+            ("root array", br#"[1,2]"#.to_vec()),
+            ("env not object", br#"{"env": [], "x": 1}"#.to_vec()),
+            ("whitelist non-string", br#"{"env": {"ANTHROPIC_MODEL": 7}}"#.to_vec()),
+            ("top model non-string", br#"{"env": {}, "model": 5}"#.to_vec()),
+            ("dup env key", br#"{"env": {"ANTHROPIC_MODEL": "a", "ANTHROPIC_MODEL": "b"}}"#.to_vec()),
+            ("dup root key", br#"{"env": {}, "env": {}}"#.to_vec()),
+            ("invalid utf8", vec![b'{', 0xFF, b'}']),
+            ("bad escape", br#"{"env": {"ANTHROPIC_MODEL": "a\q"}}"#.to_vec()),
+            ("unclosed", br#"{"env": {}"#.to_vec()),
+        ];
+        for (name, body) in cases {
+            let p = dir.path.join(format!("{}.json", name.replace(' ', "-")));
+            fs::write(&p, &body).unwrap();
+            let r = inspect_settings(&p);
+            assert!(r.exists, "{name}: exists");
+            assert!(r.detected.is_none(), "{name}: detected none ({}:{:?})", name, r.error);
+            assert!(r.error.is_some(), "{name}: error present");
+            assert!(r.checks.iter().any(|c| c.level == CheckLevel::Error), "{name}: has error check");
+        }
+    }
+
+    #[test]
+    fn default_settings_path_points_to_userprofile() {
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let p = default_settings_path().unwrap();
+            assert_eq!(p, PathBuf::from(profile).join(".claude").join("settings.json"));
+        }
+        if let Ok(p) = default_settings_path() {
+            assert_eq!(p.file_name().unwrap(), "settings.json");
+            assert_eq!(p.parent().unwrap().file_name().unwrap(), ".claude");
+        }
+    }
+
+    // ---- plan_apply ----------------------------------------------------
+
+    fn complex_original() -> String {
+        let body = r#"{
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://old.example.com/v1/",
+    "ANTHROPIC_AUTH_TOKEN": "sk-old-token-0001",
+    "ANTHROPIC_MODEL": "claude-old-model",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-old-sonnet",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "claude-old-subagent",
+    "KEEP_ME": "keep value 中文",
+    "WEIRD_NESTED": {"array": [1, 2.50, true, null, "中文"], "obj": {"deep": false}},
+    "NUM": 1.2300e+05
+  },
+  "model": "top-level-model",
+  "permissions": {"allow": ["Bash(ls:*)"], "deny": []},
+  "hooks": {"PreToolUse": []},
+  "enabledPlugins": {"plugin@market": true}
+}"#;
+        let mut s = String::from("\u{feff}");
+        s.push_str(&body.replace('\n', "\r\n"));
+        s
+    }
+
+    #[test]
+    fn plan_apply_complex_preserves_other_bytes_and_applies_whitelist() {
+        let dir = TestDir::new("complex");
+        let original = complex_original();
+        let path = dir.write(original.as_bytes());
+        let target = bearer_target();
+        let plan = plan_apply(&path, &target).unwrap();
+        assert!(!plan.is_noop());
+        assert_eq!(plan.original, original.as_bytes());
+        assert_eq!(plan.path, path);
+
+        let exp = original
+            .replace("\"https://old.example.com/v1/\"", "\"https://new.example.com/api\"")
+            .replace("\"sk-old-token-0001\"", "\"new-token-xyz-789\"")
+            .replace("\"claude-old-model\"", "\"claude-new-model\"")
+            .replace("\"claude-old-sonnet\"", "\"claude-new-model\"")
+            .replace("\"claude-old-subagent\"", "\"claude-new-model\"");
+        assert_eq!(plan.replacement, exp.as_bytes());
+
+        assert_eq!(
+            tuples(&plan.changes),
+            vec![
+                ("ANTHROPIC_BASE_URL".into(), Some("https://old.example.com/v1/".into()), Some("https://new.example.com/api".into())),
+                ("ANTHROPIC_AUTH_TOKEN".into(), Some("sk-old-token-0001".into()), Some("new-token-xyz-789".into())),
+                ("ANTHROPIC_MODEL".into(), Some("claude-old-model".into()), Some("claude-new-model".into())),
+                ("ANTHROPIC_DEFAULT_SONNET_MODEL".into(), Some("claude-old-sonnet".into()), Some("claude-new-model".into())),
+                ("CLAUDE_CODE_SUBAGENT_MODEL".into(), Some("claude-old-subagent".into()), Some("claude-new-model".into())),
+            ]
+        );
+
+        apply_plan(&plan).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), exp.as_bytes());
+        assert_eq!(entries(&dir), vec!["settings.json".to_string()]);
+
+        let r = inspect_settings(&path);
+        let d = r.detected.unwrap();
+        assert_eq!(d.base_url.as_deref(), Some("https://new.example.com/api"));
+        assert_eq!(d.auth_token.as_deref(), Some("new-token-xyz-789"));
+        assert_eq!(d.primary_model.as_deref(), Some("claude-new-model"));
+        assert_eq!(d.top_level_model.as_deref(), Some("top-level-model"));
+        assert_eq!(d.slot_models.len(), 2);
+        assert!(d.slot_models.iter().all(|m| m.value == "claude-new-model"));
+        assert_eq!(d.other_env_model_keys.len(), 0);
+    }
+
+    #[test]
+    fn plan_apply_switches_auth_and_deletes_other_key() {
+        for (name, body) in [
+            ("first", r#"{"env": {"ANTHROPIC_AUTH_TOKEN": "old-bearer-token", "ANTHROPIC_API_KEY": "old-api-key", "ANTHROPIC_BASE_URL": "https://same.example.com", "ANTHROPIC_MODEL": "same-model"}, "zzz": 1}"#),
+            ("last", r#"{"env": {"ANTHROPIC_API_KEY": "old-api-key", "ANTHROPIC_BASE_URL": "https://same.example.com", "ANTHROPIC_MODEL": "same-model", "ANTHROPIC_AUTH_TOKEN": "old-bearer-token"}, "zzz": 1}"#),
+        ] {
+            let dir = TestDir::new(&format!("switch-{}", name));
+            let path = dir.write(body.as_bytes());
+            let target = ApplyTarget {
+                base_url: "https://same.example.com".into(),
+                auth: AuthMode::ApiKey,
+                api_key: "new-api-key".into(),
+                model: "same-model".into(),
+            };
+            let plan = plan_apply(&path, &target).unwrap();
+            let keys: Vec<&str> = plan.changes.iter().map(|c| c.env_key.as_str()).collect();
+            assert_eq!(keys, vec!["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"], "{name}");
+            assert_eq!(plan.changes[0].before.as_deref(), Some("old-api-key"));
+            assert_eq!(plan.changes[0].after.as_deref(), Some("new-api-key"));
+            assert_eq!(plan.changes[1].before.as_deref(), Some("old-bearer-token"));
+            assert!(plan.changes[1].after.is_none());
+
+            apply_plan(&plan).unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(v["env"]["ANTHROPIC_API_KEY"], "new-api-key");
+            assert!(v["env"].get("ANTHROPIC_AUTH_TOKEN").is_none());
+            assert_eq!(v["zzz"], 1);
+            let r = inspect_settings(&path);
+            let d = r.detected.unwrap();
+            assert_eq!(d.api_key.as_deref(), Some("new-api-key"));
+            assert!(d.auth_token.is_none());
+        }
+    }
+
+    #[test]
+    fn plan_apply_inserts_env_when_missing_and_fields_when_env_empty() {
+        for body in ["{}", r#"{"permissions": {"allow": []}}"#, r#"{"env": {}}"#] {
+            let dir = TestDir::new("insert");
+            let path = dir.write(body.as_bytes());
+            let plan = plan_apply(&path, &bearer_target()).unwrap();
+            assert_eq!(plan.changes.len(), 3);
+            assert_eq!(plan.changes[0].env_key, "ANTHROPIC_BASE_URL");
+            assert_eq!(plan.changes[1].env_key, "ANTHROPIC_AUTH_TOKEN");
+            assert_eq!(plan.changes[2].env_key, "ANTHROPIC_MODEL");
+            assert!(plan.changes.iter().all(|c| c.before.is_none()));
+
+            let v: serde_json::Value = serde_json::from_slice(&plan.replacement).unwrap();
+            assert_eq!(v["env"]["ANTHROPIC_BASE_URL"], "https://new.example.com/api");
+            assert_eq!(v["env"]["ANTHROPIC_AUTH_TOKEN"], "new-token-xyz-789");
+            assert_eq!(v["env"]["ANTHROPIC_MODEL"], "claude-new-model");
+            assert_eq!(v["env"].as_object().unwrap().len(), 3);
+
+            apply_plan(&plan).unwrap();
+            let r = inspect_settings(&path);
+            assert!(r.error.is_none(), "invalid after insert: {:?}", r.error);
+            assert!(r.detected.is_some());
+            assert!(entries(&dir).len() == 1);
+        }
+    }
+
+    #[test]
+    fn plan_apply_only_touches_existing_optional_slots() {
+        let dir = TestDir::new("slots");
+        let body = r#"{"env":{"ANTHROPIC_BASE_URL":"https://x.example.com","ANTHROPIC_AUTH_TOKEN":"t-old-1234567890","ANTHROPIC_MODEL":"m-old","ANTHROPIC_DEFAULT_OPUS_MODEL":"o-old","ANTHROPIC_DEFAULT_HAIKU_MODEL":"h-old"}}"#;
+        let path = dir.write(body.as_bytes());
+        let plan = plan_apply(&path, &bearer_target()).unwrap();
+        let after_str = String::from_utf8(plan.replacement.clone()).unwrap();
+        assert!(!after_str.contains("ANTHROPIC_DEFAULT_SONNET_MODEL"));
+        assert!(!after_str.contains("CLAUDE_CODE_SUBAGENT_MODEL"));
+        let keys: Vec<&str> = plan.changes.iter().map(|c| c.env_key.as_str()).collect();
+        assert!(keys.contains(&"ANTHROPIC_DEFAULT_OPUS_MODEL"));
+        assert!(keys.contains(&"ANTHROPIC_DEFAULT_HAIKU_MODEL"));
+        assert!(!keys.contains(&"ANTHROPIC_DEFAULT_SONNET_MODEL"));
+        apply_plan(&plan).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(v["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "claude-new-model");
+        assert_eq!(v["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "claude-new-model");
+        assert!(v["env"].get("ANTHROPIC_DEFAULT_SONNET_MODEL").is_none());
+    }
+
+    #[test]
+    fn plan_apply_noop_does_not_write() {
+        let dir = TestDir::new("noop");
+        let original = r#"{"env":{"ANTHROPIC_BASE_URL":"https://new.example.com/api","ANTHROPIC_AUTH_TOKEN":"new-token-xyz-789","ANTHROPIC_MODEL":"claude-new-model"}}"#;
+        let path = dir.write(original.as_bytes());
+        let plan = plan_apply(&path, &bearer_target()).unwrap();
+        assert!(plan.is_noop());
+        assert!(plan.changes.is_empty());
+        assert_eq!(plan.original, plan.replacement);
+        apply_plan(&plan).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+        assert_eq!(entries(&dir), vec!["settings.json".to_string()]);
+    }
+
+    #[test]
+    fn plan_apply_rejects_bad_targets_and_missing_file() {
+        let dir = TestDir::new("bad-target");
+        let path = dir.write(br#"{"env":{}}"#);
+
+        let mut t = bearer_target();
+        t.base_url = "http://example.com".into();
+        assert!(plan_apply(&path, &t).is_err());
+
+        let mut t = bearer_target();
+        t.base_url = "https://api.minimax.cn/v1/".into();
+        let e = plan_apply(&path, &t).unwrap_err();
+        assert!(e.contains("不能以 /v1 结尾"));
+        assert!(e.contains("https://api.minimax.cn/anthropic"));
+        assert_eq!(fs::read(&path).unwrap(), br#"{"env":{}}"#);
+
+        let mut t = bearer_target();
+        t.api_key = "   ".into();
+        assert!(plan_apply(&path, &t).is_err());
+
+        let mut t = bearer_target();
+        t.api_key = "secret-with\ncontrol".into();
+        let e = plan_apply(&path, &t).unwrap_err();
+        assert!(!e.contains("secret-with"));
+
+        let mut t = bearer_target();
+        t.model = "\u{0007}".into();
+        assert!(plan_apply(&path, &t).is_err());
+
+        let mut t = bearer_target();
+        t.model = "  ".into();
+        assert!(plan_apply(&path, &t).is_err());
+
+        let missing = dir.path.join("missing.json");
+        let e = plan_apply(&missing, &bearer_target()).unwrap_err();
+        assert!(e.contains("未找到"));
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn plan_apply_rejects_invalid_documents() {
+        let dir = TestDir::new("plan-invalid");
+        let cases: Vec<(&str, &[u8])> = vec![
+            ("comment", br#"{"env": {}} // c"#),
+            ("dup", br#"{"env": {"ANTHROPIC_MODEL": "a", "ANTHROPIC_MODEL": "b"}}"#),
+            ("env-not-object", br#"{"env": []}"#),
+            ("nonstring-target", br#"{"env": {"ANTHROPIC_MODEL": 1}}"#),
+            ("root-array", br#"[]"#),
+            ("trailing-comma", br#"{"env": {},}"#),
+        ];
+        for (name, body) in cases {
+            let p = dir.path.join(format!("{}.json", name));
+            fs::write(&p, body).unwrap();
+            let e = plan_apply(&p, &bearer_target()).unwrap_err();
+            assert!(!e.is_empty(), "{name}");
+            assert_eq!(fs::read(&p).unwrap(), body, "{name}: must not modify on error");
+        }
+    }
+
+    #[test]
+    fn apply_plan_cancels_when_file_changed_after_plan() {
+        let dir = TestDir::new("changed");
+        let original = complex_original();
+        let path = dir.write(original.as_bytes());
+        let plan = plan_apply(&path, &bearer_target()).unwrap();
+        let mut changed = original.as_bytes().to_vec();
+        changed.push(b' ');
+        fs::write(&path, &changed).unwrap();
+        let err = apply_plan(&plan).unwrap_err();
+        assert_eq!(err, "配置文件在计划生成后发生变化，已取消写入");
+        assert_eq!(fs::read(&path).unwrap(), changed);
+        assert_eq!(entries(&dir), vec!["settings.json".to_string()]);
+    }
+
+    #[test]
+    fn apply_plan_twice_cancels_second_time() {
+        let dir = TestDir::new("twice");
+        let path = dir.write(complex_original().as_bytes());
+        let plan = plan_apply(&path, &bearer_target()).unwrap();
+        apply_plan(&plan).unwrap();
+        let after = fs::read(&path).unwrap();
+        let err = apply_plan(&plan).unwrap_err();
+        assert_eq!(err, "配置文件在计划生成后发生变化，已取消写入");
+        assert_eq!(fs::read(&path).unwrap(), after);
+        assert_eq!(entries(&dir), vec!["settings.json".to_string()]);
+    }
+
+    #[test]
+    fn plan_apply_escapes_quotes_backslashes_and_unicode() {
+        let dir = TestDir::new("escape");
+        let original = r#"{"env":{"ANTHROPIC_BASE_URL":"https://api.example.com/anthropic","ANTHROPIC_AUTH_TOKEN":"old-token-abcdefghij","ANTHROPIC_MODEL":"old-model"}}"#;
+        let path = dir.write(original.as_bytes());
+        let special_key = "sk-中文-\"引号\"-反斜杠\\-尾|Tab";
+        let special_model = "模型\"M\"\\1";
+        let target = ApplyTarget {
+            base_url: "https://api.example.com/anthropic".into(),
+            auth: AuthMode::Bearer,
+            api_key: special_key.into(),
+            model: special_model.into(),
+        };
+        let plan = plan_apply(&path, &target).unwrap();
+        let s = std::str::from_utf8(&plan.replacement).unwrap();
+        assert!(s.contains("\\\"引号\\\""));
+        assert!(s.contains("\\\\"));
+        let v: serde_json::Value = serde_json::from_slice(&plan.replacement).unwrap();
+        assert_eq!(v["env"]["ANTHROPIC_AUTH_TOKEN"], special_key);
+        assert_eq!(v["env"]["ANTHROPIC_MODEL"], special_model);
+
+        apply_plan(&plan).unwrap();
+        let r = inspect_settings(&path);
+        assert!(r.error.is_none());
+        let d = r.detected.unwrap();
+        assert_eq!(d.auth_token.as_deref(), Some(special_key));
+        assert_eq!(d.primary_model.as_deref(), Some(special_model));
+    }
+
+    // ---- plan_rollback / locate_record ---------------------------------
+
+    fn make_record(changes: Vec<FieldChange>) -> SwitchRecord {
+        SwitchRecord {
+            created_at: "2026-12-18 15:30:00".to_string(),
+            provider_id: 1,
+            provider_name: "测试供应商".to_string(),
+            model: "claude-new-model".to_string(),
+            changes,
+        }
+    }
+
+    #[test]
+    fn locate_record_then_rollback_restores_exact_bytes() {
+        let dir = TestDir::new("rollback");
+        let original = complex_original();
+        let path = dir.write(original.as_bytes());
+        let plan = plan_apply(&path, &bearer_target()).unwrap();
+        let rec = make_record(plan.changes.clone());
+
+        assert_eq!(locate_record(&path, &rec.changes).unwrap(), ChangePosition::Before);
+        apply_plan(&plan).unwrap();
+        assert_eq!(locate_record(&path, &rec.changes).unwrap(), ChangePosition::After);
+
+        let rb = plan_rollback(&path, &rec).unwrap();
+        assert_eq!(tuples(&rb.changes), tuples(&rec.changes));
+        assert!(!rb.is_noop());
+        assert_eq!(rb.original, fs::read(&path).unwrap());
+        apply_plan(&rb).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+        assert_eq!(locate_record(&path, &rec.changes).unwrap(), ChangePosition::Before);
+        assert_eq!(entries(&dir), vec!["settings.json".to_string()]);
+
+        // 再 rollback 一次：当前已是 before，必须冲突（不能 no-op）。
+        let err = plan_rollback(&path, &rec).unwrap_err();
+        assert!(err.starts_with("配置已被其他程序修改，无法安全撤销："));
+    }
+
+    #[test]
+    fn rollback_conflict_when_one_value_modified_does_not_write() {
+        let dir = TestDir::new("rollback-conflict");
+        let path = dir.write(complex_original().as_bytes());
+        let plan = plan_apply(&path, &bearer_target()).unwrap();
+        let rec = make_record(plan.changes.clone());
+        apply_plan(&plan).unwrap();
+
+        let after = String::from_utf8(fs::read(&path).unwrap()).unwrap();
+        let tampered = after.replace("\"claude-new-model\"", "\"tampered-model\"");
+        fs::write(&path, tampered.as_bytes()).unwrap();
+        let err = plan_rollback(&path, &rec).unwrap_err();
+        assert_eq!(err, "配置已被其他程序修改，无法安全撤销：ANTHROPIC_MODEL");
+        assert_eq!(fs::read(&path).unwrap(), tampered.as_bytes());
+        assert_eq!(locate_record(&path, &rec.changes).unwrap(), ChangePosition::Mixed);
+
+        // 键存在但非字符串 -> 冲突。
+        let bad = after.replace("\"ANTHROPIC_MODEL\":\"claude-new-model\"", "\"ANTHROPIC_MODEL\":7");
+        let bad = if bad == after {
+            after.replace("\"ANTHROPIC_MODEL\": \"claude-new-model\"", "\"ANTHROPIC_MODEL\": 7")
+        } else { bad };
+        fs::write(&path, bad.as_bytes()).unwrap();
+        let err = plan_rollback(&path, &rec).unwrap_err();
+        assert!(err.starts_with("配置已被其他程序修改，无法安全撤销："));
+        assert_eq!(fs::read(&path).unwrap(), bad.as_bytes());
+    }
+
+    #[test]
+    fn rollback_restores_deleted_keys_and_removes_added_keys() {
+        // env 缺失：apply 新增 env -> rollback 把它恢复成原来的空根。
+        let dir = TestDir::new("rollback-insert");
+        let path = dir.write(br#"{"permissions": {}}"#);
+        let plan = plan_apply(&path, &bearer_target()).unwrap();
+        let rec = make_record(plan.changes.clone());
+        apply_plan(&plan).unwrap();
+        assert_eq!(locate_record(&path, &rec.changes).unwrap(), ChangePosition::After);
+        let rb = plan_rollback(&path, &rec).unwrap();
+        apply_plan(&rb).unwrap();
+        // record 只有字段级变化：字段都被删除后，当初新建的 env 空对象仍在（无 record 之外的键被改）。
+        assert_eq!(fs::read(&path).unwrap(), br#"{"permissions": {},"env":{}}"#);
+        let v: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(v["env"].as_object().unwrap().is_empty());
+        assert!(v["permissions"].is_object());
+
+        // 空 env -> apply 插 3 个键 -> rollback 删回 3 个键。
+        let path2 = dir.path.join("empty-env.json");
+        fs::write(&path2, br#"{"env": {}}"#).unwrap();
+        let plan2 = plan_apply(&path2, &bearer_target()).unwrap();
+        let rec2 = make_record(plan2.changes.clone());
+        apply_plan(&plan2).unwrap();
+        let rb2 = plan_rollback(&path2, &rec2).unwrap();
+        apply_plan(&rb2).unwrap();
+        assert_eq!(fs::read(&path2).unwrap(), br#"{"env": {}}"#);
+
+        // 换 auth 删除的旧键在 rollback 时要写回原值。
+        let path3 = dir.path.join("auth.json");
+        fs::write(&path3, r#"{"env":{"ANTHROPIC_BASE_URL":"https://same.example.com","ANTHROPIC_AUTH_TOKEN":"old-bearer-token","ANTHROPIC_MODEL":"same-model"}}"#).unwrap();
+        let target = ApplyTarget { base_url: "https://same.example.com".into(), auth: AuthMode::ApiKey, api_key: "new-api-key".into(), model: "same-model".into() };
+        let plan3 = plan_apply(&path3, &target).unwrap();
+        let rec3 = make_record(plan3.changes.clone());
+        apply_plan(&plan3).unwrap();
+        let rb3 = plan_rollback(&path3, &rec3).unwrap();
+        apply_plan(&rb3).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&fs::read(&path3).unwrap()).unwrap();
+        assert_eq!(v["env"]["ANTHROPIC_AUTH_TOKEN"], "old-bearer-token");
+        assert!(v["env"].get("ANTHROPIC_API_KEY").is_none());
+    }
+
+    #[test]
+    fn plan_rollback_rejects_empty_record_and_missing_file() {
+        let dir = TestDir::new("rollback-invalid");
+        let path = dir.write(b"{}");
+        let rec = make_record(vec![]);
+        assert!(plan_rollback(&path, &rec).is_err());
+        let missing = dir.path.join("missing.json");
+        let rec2 = make_record(vec![FieldChange { env_key: "ANTHROPIC_MODEL".into(), before: Some("a".into()), after: Some("b".into()) }]);
+        assert!(plan_rollback(&missing, &rec2).is_err());
+    }
+
+    #[test]
+    fn locate_record_mixed_and_error() {
+        let dir = TestDir::new("locate");
+        let path = dir.write(complex_original().as_bytes());
+        let plan = plan_apply(&path, &bearer_target()).unwrap();
+        let changes = plan.changes.clone();
+        assert_eq!(locate_record(&path, &changes).unwrap(), ChangePosition::Before);
+        apply_plan(&plan).unwrap();
+        assert_eq!(locate_record(&path, &changes).unwrap(), ChangePosition::After);
+
+        let after = String::from_utf8(fs::read(&path).unwrap()).unwrap();
+        let mixed = after.replacen("claude-new-model", "some-other", 1);
+        fs::write(&path, mixed.as_bytes()).unwrap();
+        assert_eq!(locate_record(&path, &changes).unwrap(), ChangePosition::Mixed);
+
+        fs::write(&path, b"not json").unwrap();
+        assert!(locate_record(&path, &changes).is_err());
+    }
+
+    #[test]
+    fn apply_plan_no_leftover_temp_on_failure_and_normal_apply() {
+        let dir = TestDir::new("no-leftover");
+        let path = dir.write(complex_original().as_bytes());
+        let plan = plan_apply(&path, &bearer_target()).unwrap();
+        // 成功路径
+        apply_plan(&plan).unwrap();
+        assert_eq!(entries(&dir), vec!["settings.json".to_string()]);
+        // 失败路径（计划过期）：不留临时文件
+        let err = apply_plan(&plan).unwrap_err();
+        assert!(!err.is_empty());
+        assert_eq!(entries(&dir), vec!["settings.json".to_string()]);
+    }
+
+    #[test]
+    fn apply_plan_accepts_bom_and_preserves_it() {
+        let dir = TestDir::new("apply-bom");
+        let mut b = Vec::from(BOM);
+        b.extend_from_slice(br#"{"env":{"ANTHROPIC_BASE_URL":"https://old.example.com","ANTHROPIC_AUTH_TOKEN":"old-token-abcdefghij","ANTHROPIC_MODEL":"old-model"}}"#);
+        let path = dir.write(&b);
+        let plan = plan_apply(&path, &bearer_target()).unwrap();
+        assert!(plan.replacement.starts_with(&BOM));
+        apply_plan(&plan).unwrap();
+        let got = fs::read(&path).unwrap();
+        assert!(got.starts_with(&BOM));
+        let r = inspect_settings(&path);
+        assert!(r.error.is_none());
+        assert_eq!(r.detected.unwrap().base_url.as_deref(), Some("https://new.example.com/api"));
+    }
+}

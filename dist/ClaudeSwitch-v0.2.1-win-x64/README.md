@@ -1,0 +1,126 @@
+# Claude 模型切换器
+
+一个面向 Windows 的原生小工具，用来查看 Claude Code 当前的模型配置、拉取并整理供应商的模型列表、检测 Key 是否可用，并把选定的「供应商 / 模型」一键应用到 Claude Code。
+
+- 原生 Win32 图形界面，单个约 0.48 MB 的 exe，无安装器、无 WebView、无常驻后台服务
+- 应用空闲时工作集约 12 MB（私有内存约 2 MB），无常驻后台服务或高频轮询
+- 只在 Claude 的 `settings.json` 里改动白名单字段，不生成长期备份文件，不改任何其他文件
+
+> 第一版适用于 **Windows 10/11 x64**，目标配置文件固定为 `%USERPROFILE%\.claude\settings.json`。
+
+## 快速开始
+
+1. 运行 `dist\ClaudeSwitch.exe`（或解压发布包后运行其中的 exe）。
+2. 首屏「当前 Claude 配置」会显示配置文件路径、解析状态、Base URL、认证方式（Key 只显示掩码）、当前主模型、可选模型槽位和可用性检查结果。
+3. 如果当前配置完整且认证方式唯一，工具会把当前配置自动导入为供应商「当前 Claude 配置」。**自动导入只写本工具自己的加密供应商库，不会改 Claude 配置，也不会联网。**
+4. 在「供应商与模型」中新增或编辑供应商。**新增时**填写 Base URL、认证方式和 Key 后，可点击 **拉取模型列表**，工具会读取供应商的 `GET /v1/models` 并填入左侧「模型 ID」多行文本框；也可以继续手动增删。**编辑已有供应商时** Key 留空会复用已保存的 Key；先点 **拉取模型列表** 确认列表，再点 **保存供应商** 才会写入本工具自己的供应商库，不会改动 Claude 配置。
+5. 选择模型后：
+   - 点击 **测试所选 Key**：后台向选定端点发送一次只有一个 `hi` 的请求，检查 Key / 模型 / 端点是否可用；
+   - 点击 **应用所选模型到 Claude**：把该供应商和模型写入 Claude 配置；
+   - 点击 **撤销上次切换**：恢复到切换前这些字段的值。
+6. 切换或撤销成功后，请**新开 Claude Code 会话**；已经在运行的旧会话不会热更新模型。
+
+## 改动边界
+
+工具只读 `%USERPROFILE%\.claude\settings.json`，只可能修改其中 `env` 对象下的这些键：
+
+| 字段 | 作用 |
+| --- | --- |
+| `env.ANTHROPIC_BASE_URL` | 供应商 API 基址（自动去掉末尾 `/`） |
+| `env.ANTHROPIC_AUTH_TOKEN` | Bearer 认证时写入的 Key |
+| `env.ANTHROPIC_API_KEY` | `x-api-key` 认证时写入的 Key |
+| `env.ANTHROPIC_MODEL` | Claude Code 当前主模型 |
+| `env.ANTHROPIC_DEFAULT_OPUS_MODEL` | 已存在时更新为所选模型；不存在不新增 |
+| `env.ANTHROPIC_DEFAULT_SONNET_MODEL` | 同上 |
+| `env.ANTHROPIC_DEFAULT_HAIKU_MODEL` | 同上 |
+| `env.CLAUDE_CODE_SUBAGENT_MODEL` | 同上 |
+
+具体行为：
+
+- 只更新 `env` 中**已经存在**的可选槽位；不存在的槽位不会创建。
+- 切换认证方式时写入所选认证键，并删除另一个旧认证键，避免两套凭据共存。
+- 其余环境变量、根对象中的其他字段、键顺序、缩进、数字写法、换行符（CRLF/LF）、BOM 都保留。写入采用同目录临时文件 + 原子替换；不改其他 Claude 文件（如 `~/.claude.json`），也不改系统环境变量。
+- 顶层 `model` 字段只检测提示，**不会修改**；名字含 `MODEL` 的其他环境变量也只提示、不修改。
+- 第一版要求配置文件已经存在且是严格 UTF-8 JSON 对象；文件缺失、带注释或尾逗号、重复键、关键字段类型不对时会拒绝修改并显示原因，不会替你重写或“修复”配置。
+- Base URL 仅接受 `https://`，或本机回环地址的 `http://`（`localhost` / `127.0.0.1` / `[::1]`）。这里要填 Claude Code 的 **Anthropic 兼容地址**，不能以 `/v1` 结尾，因为 Claude Code 会再追加 `/v1/messages`；例如 MiniMax 应填 `https://api.minimax.cn/anthropic`，而不是 OpenAI 兼容地址 `https://api.minimax.cn/v1`。保存、检测、拉取和应用前都会校验并给出修正提示；已有 Claude 配置的只读展示不受影响。
+
+## 功能说明
+
+### 配置检测
+
+每次打开、刷新、应用或撤销后会重新读取配置文件，报告文件是否可读、JSON 是否有效、Base URL 是否合法、认证键是否存在/是否重复、主模型与各槽位的当前值。Key 在任何界面文本、日志和错误信息中都只以固定长度的掩码显示。
+
+这里的“配置可用性”只检查本地配置的结构和完整性，不需要联网。
+
+### 模型列表拉取
+
+只有点击 **拉取模型列表** 才会请求 `GET {Base URL}/v1/models`：
+
+- 使用编辑框当前的 Base URL、认证方式与 Key。新增供应商时 Key 必填；编辑已有供应商时，Key 留空会复用已保存的 Key，填写新 Key 则临时使用新 Key（点保存前不会写库）。
+- 兼容 Anthropic 的 `{"data":[{"id":"..."}], "has_more": ..., "last_id": ...}` 与 OpenAI 风格的 `{"object":"list","data":[{"id":"..."}]}`。自动翻页最多 20 页，单页最多 1000 条，最终去重后最多保留 5000 个模型；模型 ID 去除首尾空白，忽略为空、含控制字符或超过 200 字符的项。
+- 请求带 `anthropic-version: 2023-06-01`，认证头与 Key 检测一致；不跟随重定向，不把 Key 发往 Base URL 之外的主机；单次响应最多读取 1 MiB；总超时 15 秒，可点击 **取消拉取**。
+- 若返回 HTTP 402，会明确提示“账户余额或套餐额度不足”，而不是笼统的请求错误；请充值或检查套餐，仍可继续手动填写模型 ID。
+- 认证方式和 Base URL 要按供应商的 Claude Code / Anthropic SDK 文档配对。以 MiniMax 为例：Base URL 填 `https://api.minimax.cn/anthropic`；其 Anthropic SDK 文档写入 `ANTHROPIC_API_KEY`，所以这里选 **API Key（x-api-key）**。如果供应商文档要求 `ANTHROPIC_AUTH_TOKEN`（`Authorization: Bearer`），才选 Bearer。若仍提示 401/403，请检查 Key、账户权限或套餐状态。
+- **成功**时把当前模型文本框整体替换为本次结果；**失败、空列表或取消**时保留左侧原有文本，不覆盖手工填写的内容。错误只显示脱敏后的固定中文提示，不展示服务端原文，也不显示 Key。
+- 拉取期间输入框和保存按钮暂时锁定，窗口不阻塞。结果只进入当前编辑框，点击 **保存供应商** 后才写入加密供应商库；保存供应商本身仍然不会修改 Claude 配置。
+
+### Key 可用性检测
+
+只有你主动点击 **测试所选 Key** 才会发起网络请求：
+
+- `POST {Base URL}/v1/messages`
+- `anthropic-version: 2023-06-01`，`Content-Type: application/json`
+- Bearer 模式只带 `Authorization: Bearer <key>`；API Key 模式只带 `x-api-key: <key>`
+- 请求体固定为所选模型、`max_tokens: 32`、`stream: false`、一条内容为 `hi` 的用户消息
+- 走系统代理设置并校验 TLS；默认总超时 15 秒，可点击 **取消检测**；检测在后台线程进行，不阻塞窗口
+- 根据 HTTP 状态、响应结构给出“Key 可用 / 认证失败 / 账户余额或套餐额度不足 / 被限流 / 模型或端点不可用 / 超时 / 网络错误 / 协议错误”等脱敏结论，不展示原始响应正文或请求头
+
+成功只表示该模型端点此刻对这次最小请求有正常响应；限流、付费额度、地域限制、某些模型对 `max_tokens` 的特殊要求等可能影响实际聊天，工具不会自动重试或自动检测。
+
+### 应用、撤销与运行中会话保护
+
+- 供应商库可保存多个供应商，每个供应商可带多个模型；只有点击“应用”才会改 Claude 配置。
+- 可以随时编辑已有供应商并再次拉取模型列表；拉取的新列表保存在供应商库中，只有之后点击“应用”才会影响 Claude。
+- 应用前和真正写文件前各检查一次运行中的 Claude Code CLI（排除 Claude Desktop）。检测到运行中 CLI 或无法可靠确认状态时会拒绝写入；工具不会结束进程，也不提供强制写入。
+- 每次成功应用会记录实际变化的字段及旧值（最多保留 20 条）。不创建长期 `.bak` 文件；写前日志保存在加密库中，异常中断后重启会按 Claude 配置文件的实际状态恢复/提示，无法判定时保留待处理状态并拒绝继续写入，避免雪崩式误改。
+- 撤销前要求每个被改字段的当前值仍等于上次写入值；如果 Claude 配置已被别的程序修改就会停止撤销，不会部分恢复或覆盖别人的修改。
+- 清理历史、删除供应商不会修改 Claude 配置。
+
+## 本工具自己的数据
+
+工具只额外在 `%LOCALAPPDATA%\ClaudeSwitch\` 写入自己的数据：
+
+- `state.dat`：供应商、模型列表、Key、切换记录和写前日志，整体用 Windows DPAPI（CurrentUser 作用域）加密；磁盘上没有明文 Key 或明文 JSON。换 Windows 用户或换机器后无法解密。
+- `claude-switch.log`：脱敏操作日志；超过 1 MiB 自动轮转为 `claude-switch.log.old`，只保留一份旧日志。日志不记录 Key、请求头或响应正文。
+
+DPAPI 可以降低误拷库/扫盘造成的泄露风险，但**不能防御以同一 Windows 用户身份运行的恶意程序**，也不能替代系统账户安全。删除整个 `%LOCALAPPDATA%\ClaudeSwitch\` 等于丢弃供应商库和撤销历史，不会改动 Claude 配置。
+
+## 从源码构建与测试
+
+环境要求：Windows x64、Rust 工具链（edition 2024，已在 Rust 1.99.1 MSVC 验证）。运行时不需要安装 .NET/Node/Python。
+
+```powershell
+cargo build --release --locked
+cargo test --locked
+```
+
+产物为 `target\release\ClaudeSwitch.exe`。测试只使用临时目录和本地回环 mock 服务，不读写真实 Claude 配置、不访问真实模型服务。
+
+项目结构：
+
+- `src/settings.rs`：严格读取、保留原始字节的字段级修改与回滚计划
+- `src/vault.rs`：DPAPI 加密本地库
+- `src/netcheck.rs`：WinHTTP Key 检测与供应商模型列表拉取
+- `src/guard.rs`：运行中 Claude Code 识别
+- `src/service.rs`：供应商管理、应用/撤销、崩溃恢复与审计日志
+- `src/ui.rs`：Win32 原生界面
+- `tests/lead_acceptance.rs`：跨模块验收测试
+- `docs/v1-internal-contract.md`：第一版内部接口与行为契约
+
+## 已知限制
+
+- 仅第一版范围：不支持多套 Claude 配置/多 Profile 共存，不支持自定义 `CLAUDE_CONFIG_DIR`，不管理系统策略级 settings，也不适配会绕过这些变量的第三方路由工具。
+- 模型列表拉取只认 `GET {Base URL}/v1/models` 以及 `data[].id` 结构；分页按 Anthropic 的 `has_more` + `last_id`（请求参数 `after_id`）处理，不支持非标准分页、GraphQL 或需要额外权限的目录接口。若供应商返回 404、403、畸形数据或空列表，仍可手动填写模型 ID。
+- 只识别 `claude.exe` 和命令行中包含 `@anthropic-ai/claude-code` 的 `node.exe` / `bun.exe`；其他启动方式可能检测不到，因此运行前请自行结束相关 Claude 会话。
+- 应用成功只改配置，不会重启或刷新现有 Claude Code 会话。
+- 若第三方中转站不完全兼容 Anthropic Messages 协议（例如需要非标准认证头或响应结构），Key 检测可能失败；界面会显示脱敏原因，但不会显示服务端原文。

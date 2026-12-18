@@ -1,0 +1,53 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod clipboard;
+mod instance;
+mod ui;
+
+fn main() {
+    // 锁必须覆盖整个 UI 生命周期，且在其他初始化之前获取。
+    let _instance = match instance::InstanceGuard::acquire() {
+        Ok(guard) => guard,
+        Err(instance::InstanceError::AlreadyRunning) => {
+            if !instance::activate_existing_window() {
+                show_message(
+                    "Claude 模型切换器已在运行，请切换到已打开的窗口。",
+                    "Claude 模型切换器",
+                    windows_sys::Win32::UI::WindowsAndMessaging::MB_OK
+                        | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION,
+                );
+            }
+            return;
+        }
+        Err(err) => {
+            show_message(
+                &format!("Claude 模型切换器无法启动：\n无法创建程序运行锁（{err}）"),
+                "Claude 模型切换器",
+                windows_sys::Win32::UI::WindowsAndMessaging::MB_OK
+                    | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
+            );
+            return;
+        }
+    };
+    if let Err(err) = ui::run_ui() {
+        show_message(
+            &format!("Claude 模型切换器无法启动：\n{err}"),
+            "Claude 模型切换器",
+            windows_sys::Win32::UI::WindowsAndMessaging::MB_OK
+                | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
+        );
+    }
+}
+
+fn show_message(text: &str, caption: &str, flags: u32) {
+    let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let caption: Vec<u16> = caption.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            flags,
+        );
+    }
+}
