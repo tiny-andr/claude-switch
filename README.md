@@ -2,17 +2,17 @@
 
 一个面向 Windows 的原生小工具，用来查看 Claude Code 当前的模型配置、拉取并整理供应商的模型列表、检测 Key 是否可用，并把选定的「供应商 / 模型」一键应用到 Claude Code。
 
-- 原生 Win32 图形界面（「咖啡工坊」暖色主题，自绘 GDI+/ClearType 双缓冲渲染 + 原生 EDIT 输入控件），单个约 0.81 MiB 的 exe，无安装器、无 WebView、无常驻后台服务
+- 原生 Win32 图形界面（「咖啡工坊」暖色主题，自绘 GDI+/ClearType 双缓冲渲染 + 原生 EDIT 输入控件），GUI 主程序约 0.81 MiB；另带无窗口的控制台伙伴 `ClaudeSwitchCli.exe`（约 0.55 MiB），供 agent/脚本读取已保存的供应商并一键应用或撤销。两者共用同一核心与数据，无安装器、无 WebView、无常驻后台服务
 - 窗口支持拖动标题条、从四边/四角缩放与最大化；用户缩放的逻辑下限为 **1000×720**（按有效 DPI 缩放换算成物理像素），默认逻辑尺寸 1252×920，Hero、输入框、列表、工作台和底部操作区随窗口大小自适应
 - 应用空闲时工作集约 12 MB（私有内存约 2 MB），无常驻后台服务或高频轮询
 - 只在 Claude 的 `settings.json` 里改动白名单字段，不生成长期备份文件，不改任何其他文件
-- 同一 Windows 登录会话只允许运行一个实例；第二次启动会唤起已有窗口并立即退出，避免多个窗口同时操作同一份配置和供应商库
+- 同一 Windows 登录会话内 GUI 与 `ClaudeSwitchCli.exe` 共用一个单写者互斥体：GUI 已运行时再次启动 GUI 会唤起已有窗口；GUI 占用时 CLI 立即返回结构化 `APP_BUSY`，不会让两个进程用各自的内存快照互相覆盖供应商库
 
-> 当前版本适用于 **Windows 10/11 x64**，目标配置文件固定为 `%USERPROFILE%\.claude\settings.json`。
+> 当前版本 **v1.1.0** 适用于 **Windows 10/11 x64**，目标配置文件固定为 `%USERPROFILE%\.claude\settings.json`。
 
 ## 快速开始
 
-1. 运行当前源码构建产物 `target\release\ClaudeSwitch.exe`（在项目根目录执行 `cargo build --release --locked` 生成），其中包含第七轮的应用进度/成功反馈、当前配置标记与 Hero 内刷新按钮，以及第八轮的编辑表单固定版式（不随滚轮上下移动）；也可以解压当前 **v1.0.1** 便携包 `dist\ClaudeSwitch-v1.0.1-win-x64.zip`（包内为 `ClaudeSwitch.exe` 与本说明）后直接运行其中的 `ClaudeSwitch.exe`，无需安装。`dist\` 是本机的发布归档目录，已由全局 Git 忽略规则排除、不纳入版本控制：`v1.0.1` 包含第七轮的应用反馈与当前配置标记、第八轮的固定式编辑表单；更早的 `v1.0.0` 是 round6 历史归档，`v0.1.0–v0.3.4` 是更早发布，均未覆盖。
+1. 运行源码构建产物 `target\release\ClaudeSwitch.exe`（在项目根目录执行 `cargo build --release --locked` 同时生成 GUI 与 `target\release\ClaudeSwitchCli.exe`）；也可以解压当前 **v1.1.0** 便携包 `dist\ClaudeSwitch-v1.1.0-win-x64.zip`（包内为两个 exe 与本说明）后直接运行，无需安装。`dist\` 是本机的发布归档目录，已由全局 Git 忽略规则排除、不纳入版本控制：`v1.1.0` 在 v1.0.1 的第七/八轮界面改动之上增加控制台 CLI；`v1.0.1` 是不含 CLI 的历史归档，`v1.0.0` 是 round6 历史归档，更早的 `v0.1.0–v0.3.4` 也未覆盖。
 2. 首屏「当前 Claude 配置」只显示本工具可能修改的字段及其当前值：Base URL、认证 Key（只显示掩码）、主模型，以及已存在的可选槽位；每个可选槽位单独一行，并标注“已设置才同步替换”。文件路径、完整检查列表等不再平铺。配置读取失败、缺失或不可用时仍会给出简短原因。
 3. 「供应商与模型」列表只显示你主动新增或保存的供应商。空库首次启动时工具仍可能在内部保留一份当前配置快照，但它只存于本工具自己的加密供应商库，不会出现在供应商列表中，不会改 Claude 配置，也不会联网。
 4. 在「供应商与模型」中新增或编辑供应商：**单击**供应商只做选择，**双击**供应商（或选中后点 **编辑**）进入编辑页。**新增时**填写 Base URL、认证方式和 Key 后，可点击 **拉取模型列表**，工具会读取供应商的模型列表接口并填入左侧「模型 ID」多行文本框；也可以继续手动增删。如果 Claude 的 Anthropic 地址与模型列表不在同一路径（例如 MiniMax 的 Claude 地址是 `/anthropic`，模型列表在 `/v1/models`），请在可选的 **模型列表地址（OpenAI 兼容）** 中单独填写；留空则沿用主 Base URL。**编辑已有供应商时**，API Key 密码框先显示该供应商 Key 的固定长度掩码，旁边的提示只有一句「留空保留现有 Key」；点击或按 Tab 进入密码框时掩码立即清空并恢复真正的密码输入，此时并未修改已保存的 Key。若只是点进去不输入就保存（或直接点 **保存供应商**），供应商库中的旧 Key 保持不变；只有保存时密码框里有新输入才会替换旧 Key。可点击 API Key 标签右侧的 **复制 Key** 把供应商库中**已保存**的 Key 放入系统剪贴板（界面仍只显示掩码，输入框里尚未保存的新 Key 不会被复制）。先点 **拉取模型列表** 确认列表，再点 **保存供应商** 才会写入本工具自己的供应商库，不会改动 Claude 配置。
@@ -22,6 +22,16 @@
    - 点击 **撤销上次切换**：恢复到切换前这些字段的值。
 6. 切换或撤销成功后，请**新开 Claude Code 会话**；已经在运行的旧会话不会热更新模型。
 7. 可拖拽窗口边缘或右下角放大窗口，也可以使用最大化按钮；输入框、两个列表、详情区与底部按钮会随窗口同步扩展，文字和控件不会重叠。
+
+**给 agent / 脚本**：先关闭 GUI 和正在活动的 Claude 会话（或等待空闲），在保存过供应商后使用控制台入口；默认输出短表格/几行结果，`--json` 输出单个紧凑结构化对象，任何输出都不含 Key：
+
+```powershell
+ClaudeSwitchCli.exe providers --json
+ClaudeSwitchCli.exe apply --provider 2 --model claude-opus-5-5 --json
+ClaudeSwitchCli.exe undo --json
+```
+
+命令、错误码和稳定 JSON 字段见 [`docs/cli.md`](docs/cli.md)；`ClaudeSwitchCli.exe --help` 只有十几行速查。
 
 ## 界面结构
 
@@ -127,7 +137,7 @@ cargo build --release --locked
 cargo test --locked
 ```
 
-产物为 `target\release\ClaudeSwitch.exe`。测试只使用临时目录和本地回环 mock 服务，不读写真实 Claude 配置、不访问真实模型服务。
+产物为 `target\release\ClaudeSwitch.exe` 与控制台伙伴 `target\release\ClaudeSwitchCli.exe`。测试只使用临时目录、合成 settings/vault 与本地回环 mock 服务，不读写真实 Claude 配置或供应商库、不访问真实模型服务（CLI 的生产 guard 路径只会在没有活动 Claude 时写测试沙箱，否则断言返回 `CLAUDE_BUSY` 且沙箱未变）。
 
 界面与交互验收（同样在隔离沙箱与本机回环 mock 中运行，不触碰真实 Claude 配置）：
 
@@ -154,7 +164,9 @@ python scripts\ui_closure_verify.py --out target\ui-closure
 
 第七轮（应用失败弹窗改为短而直接的说明并缩小字号/取消截断；应用主按钮内嵌左→右进度条、暖色微光、绿色「应用成功」；供应商列表用两行布局和浅绿状态胶囊标记真实当前配置；删掉标题条右上角会话状态徽标、刷新按钮移到 Hero eyebrow 的只读胶囊右侧）见 `docs/ui-round7-apply-feedback.md`。该轮结束时 `target\release\ClaudeSwitch.exe` 为 848384 字节，SHA-256 `4ef83b2aa0e93da1080c00e1b4f169287c0e249d4812757927677209e2fa2377`；`cargo test --locked`：库 123 + 界面 114（另 1 个既有剪贴板 ignored）+ 跨模块 3 全通过。合成状态离屏实拍在 `target\ui-round7\`，隔离沙箱成品实拍验证了真实后台应用与失败弹窗。
 
-第八轮（新增/编辑供应商表单禁止整页滚轮；修正 Hero 高度重复计入造成的幽灵滚动范围；720–880 连续收紧垂直密度，1000×720 整卡与底栏仍完整可操作；超长动态文字区域内截断；不自动滚页）见 `docs/ui-round8-fixed-editor.md`，其中也记录了本轮对模型可用性探活文档与现有 Key 检测实现的评估（未改 `netcheck`）。随后定版 **v1.0.1**：Cargo 包版本与内嵌清单版本升到 1.0.1 后重新构建，功能/布局代码不再变化。当前 `target\release\ClaudeSwitch.exe` 与 `dist\ClaudeSwitch-v1.0.1-win-x64.zip` 内的 exe 均为 849408 字节，SHA-256 `726CF1B48AA10264AD6CB5F0CA24A5422D7D348C2DACFB3C9C0CDE9009F2C6CB`；定版 `cargo test --locked`：库 123 + 界面 115（另 1 个既有剪贴板 ignored）+ 跨模块 3 全部通过。隔离沙箱默认/最小尺寸成品实拍与滚轮前后证据在 `target\ui-round8\`（实拍使用定版前同功能的 1.0.0 构建，SHA-256 `765A4846…923D1`）。
+第八轮（新增/编辑供应商表单禁止整页滚轮；修正 Hero 高度重复计入造成的幽灵滚动范围；720–880 连续收紧垂直密度，1000×720 整卡与底栏仍完整可操作；超长动态文字区域内截断；不自动滚页）见 `docs/ui-round8-fixed-editor.md`，其中也记录了本轮对模型可用性探活文档与现有 Key 检测实现的评估（未改 `netcheck`）。随后定版 **v1.0.1**：Cargo 包版本与内嵌清单版本升到 1.0.1 后重新构建，功能/布局代码不再变化。该版 `target\release\ClaudeSwitch.exe` 与 `dist\ClaudeSwitch-v1.0.1-win-x64.zip` 内的 exe 均为 849408 字节，SHA-256 `726CF1B48AA10264AD6CB5F0CA24A5422D7D348C2DACFB3C9C0CDE9009F2C6CB`；定版 `cargo test --locked`：库 123 + 界面 115（另 1 个既有剪贴板 ignored）+ 跨模块 3 全部通过。隔离沙箱默认/最小尺寸成品实拍与滚轮前后证据在 `target\ui-round8\`（实拍使用定版前同功能的 1.0.0 构建，SHA-256 `765A4846…923D1`）。
+
+**v1.1.0（ClaudeSwitchCli）**：新增独立控制台 `ClaudeSwitchCli.exe`，复用 `AppService` 的 DPAPI 库、两次会话保护、原子写入、撤销与「当前配置」判定；开放 `providers` / `apply` / `undo`，支持人读短输出与 `--json` 单对象、稳定退出码/错误码、默认不回显未知参数。GUI 与 CLI 共用原单实例互斥体，GUI 开着时 CLI 结构化拒绝且不并发写库；不提供绕过 guard 或命令行传 Key 的入口。实现与契约见 `docs/cli.md`。`cargo test --locked`：库 131 + GUI 113（另 1 个既有剪贴板 ignored）+ CLI 子进程验收 1 + 既有集成 3 全通过；本机真实 CLI 在生产 guard 下因活动 Claude 会话返回 `CLAUDE_BUSY`（退出 3，合成配置未变），空闲 guard 的成功 apply/undo 由库级隔离测试覆盖。当前 `target\release\ClaudeSwitch.exe`：848896 字节，SHA-256 `E8F217C36E1935FB0833EBCE3A9FF8FB64A1C73B506DC595F799FE6027C4B03A`；`ClaudeSwitchCli.exe`：577024 字节，SHA-256 `344A1ABB163E3717E6A81A23C5E29729DF1942221D3B1CB10DD3FF143C78822D`。便携包为 `dist\ClaudeSwitch-v1.1.0-win-x64.zip`。
 
 项目结构：
 
@@ -163,8 +175,9 @@ python scripts\ui_closure_verify.py --out target\ui-closure
 - `src/netcheck.rs`：WinHTTP Key 检测与供应商模型列表拉取
 - `src/guard.rs`：运行中 Claude Code 进程识别与官方空闲会话状态判定
 - `src/clipboard.rs`：用户点击「复制 Key」时的 Windows 剪贴板写入
-- `src/instance.rs`：同一登录会话内只允许一个运行实例的命名互斥体，以及唤回已有窗口
-- `src/service.rs`：供应商管理、应用/撤销、崩溃恢复与审计日志；`apply_observed` 提供阶段回调，`ApplyErrorKind` 区分会话保护拒绝与其他失败
+- `src/instance.rs`：库级共享的会话单写者互斥体，以及 GUI 唤回已有窗口
+- `src/service.rs`：供应商管理、应用/撤销、崩溃恢复与审计日志；`apply_observed` 提供阶段回调，`ApplyErrorKind` 区分会话保护拒绝与其他失败；`visible_providers` / `current_provider_id` 为 GUI 与 CLI 共用
+- `src/cli.rs`、`src/bin/ClaudeSwitchCli.rs`：无窗口控制台的参数解析、单写者后端、guard 错误映射、结构化 JSON/短文本输出；控制台子系统由独立 bin 默认提供
 - `src/ui.rs`：Win32 原生界面控制器（窗口过程、可缩放布局与几何计算、命中测试、焦点/键盘/滚动、原生 EDIT 对齐与占位符覆盖层、已有 Key 的掩码显示与聚焦清空、后台检测/拉取/应用线程与结果回收、进度动画和成功态定时器、真实配置→当前供应商匹配、Toast）
 - `src/ui/theme.rs`：设计 token（咖啡工坊色板、圆角、字号）与颜色混合工具
 - `src/ui/glass.rs`：无边框圆角玻璃外壳（锚定窗口的霜面纹理、分层亮沿/柔影、外轮廓圆角区域、移动只平移表面、交互式缩放延迟重建）
@@ -175,7 +188,8 @@ python scripts\ui_closure_verify.py --out target\ui-closure
 - `docs/ui-design-spec.md`：按设计稿量化出的设计规范（色值、逐区盒坐标、字体、全部状态与文案）
 - `scripts/`：设计原型基准截图（`capture-prototype-shots.py`）、成品窗口截图（`ui-shot.ps1`、`test-ui-shot.ps1`）与真实鼠标/键盘/滚轮驱动的交互验收脚本（`ui_interaction_acceptance.py`、`ui_round3_verify.py`、`ui_closure_verify.py`）
 - `resources/app.ico`、`resources/app.rc`：由 `docs/cli-256.png` 生成并内嵌的窗口/可执行文件图标与清单
-- `tests/lead_acceptance.rs`：跨模块验收测试
+- `tests/lead_acceptance.rs`：跨模块验收测试；`tests/cli_acceptance.rs`：真实 `ClaudeSwitchCli.exe` 进程的沙箱契约验收
+- `docs/cli.md`：CLI 快速流程、JSON 形状、退出/错误码、并发与会话保护限制
 - `docs/v1-internal-contract.md`：第一版内部接口与行为契约
 
 ## 已知限制
@@ -183,5 +197,6 @@ python scripts\ui_closure_verify.py --out target\ui-closure
 - 当前版本范围：不支持多套 Claude 配置/多 Profile 共存，不支持自定义 `CLAUDE_CONFIG_DIR`，不管理系统策略级 settings，也不适配会绕过这些变量的第三方路由工具。单实例锁只在同一 Windows 登录会话内生效，不同 Windows 用户/会话仍各自独立运行。
 - 模型列表拉取默认只认 `GET {Base URL}/v1/models` 以及 `data[].id` 结构，分页按 Anthropic 的 `has_more` + `last_id`（请求参数 `after_id`）处理；若填写了可选的 OpenAI 兼容模型列表地址，则只对该地址做一次带 Bearer 的 `GET {基址}/models`，也不翻页。两种方式都不支持 GraphQL、其他认证头（如 `x-api-key` 的独立 OpenAI 兼容列表）或需要额外权限的目录接口。若供应商返回 404、403、畸形数据或空列表，仍可手动填写模型 ID。
 - 只识别 `claude.exe` 和命令行中包含 `@anthropic-ai/claude-code` 的 `node.exe` / `bun.exe`；其他启动方式可能检测不到，因此运行前请自行结束相关 Claude 会话。检测到进程后依赖 PATH 中可用的 `claude` 执行 `claude agents --json`（单次查询限时 2.5 秒、输出上限 2 MiB）；官方状态不是 `idle`、查询失败或缺少对应 PID 都会阻止写入并给出原因。
+- CLI 当前不新增/编辑供应商、不接收 Key、不拉取模型、不检测 Key；先在 GUI 保存。GUI 运行期间 CLI 不提供只读旁路，统一返回 `APP_BUSY`，第一版不做本地 IPC；其他 Windows 用户或会话的进程不能共享本用户的 DPAPI 库。
 - 应用成功只改配置，不会重启或刷新现有 Claude Code 会话。
 - 若第三方中转站不完全兼容 Anthropic Messages 协议（例如需要非标准认证头或响应结构），Key 检测可能失败；界面会显示脱敏原因，但不会显示服务端原文。

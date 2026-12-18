@@ -1,4 +1,6 @@
+pub mod cli;
 pub mod guard;
+pub mod instance;
 pub mod log;
 pub mod model;
 pub mod netcheck;

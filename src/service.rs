@@ -13,7 +13,7 @@ use crate::guard;
 use crate::model::{
     normalize_base_url, AppData, AuthMode, PendingOperation, Provider, ProviderDraft, SwitchRecord,
 };
-use crate::settings::{self, ApplyTarget, ChangePosition, SettingsInspection};
+use crate::settings::{self, ApplyTarget, ChangePosition, DetectedConfig, SettingsInspection};
 use crate::vault::{self, Vault};
 
 /// 有未完成（或状态冲突）的 pending 时，后续写入统一返回的提示。
@@ -21,6 +21,72 @@ pub(crate) const PENDING_BLOCKED_MESSAGE: &str = "存在未完成的切换记录
 
 /// 旧版自动导入到供应商库的内部记录名称；界面不把它当作可管理的供应商展示。
 pub const AUTO_IMPORT_NAME: &str = "当前 Claude 配置";
+
+/// 可管理的供应商：排除旧版启动自动导入的内部快照。GUI 与 CLI 共用同一可见性规则。
+pub fn visible_providers(providers: &[Provider]) -> Vec<&Provider> {
+    providers.iter().filter(|provider| provider.name != AUTO_IMPORT_NAME).collect()
+}
+
+/// 一个供应商库条目是否与 Claude 当前实际读取的配置一致（Base URL 标准化后相等、
+/// 唯一认证键与 Key 完全匹配）。只看磁盘配置，不把上次选择或应用记录当作事实。
+pub fn provider_matches_detected(provider: &Provider, detected: &DetectedConfig) -> bool {
+    let Some(actual_base) = detected.base_url.as_deref() else {
+        return false;
+    };
+    let (Ok(actual_base), Ok(provider_base)) = (
+        normalize_base_url(actual_base),
+        normalize_base_url(&provider.base_url),
+    ) else {
+        return false;
+    };
+    if actual_base != provider_base {
+        return false;
+    }
+    let expected_key = provider.api_key.trim();
+    if expected_key.is_empty() {
+        return false;
+    }
+    let (active, other) = match provider.auth {
+        AuthMode::Bearer => (detected.auth_token.as_deref(), detected.api_key.as_ref()),
+        AuthMode::ApiKey => (detected.api_key.as_deref(), detected.auth_token.as_ref()),
+    };
+    active == Some(expected_key) && other.is_none()
+}
+
+/// 从可见供应商中选出唯一的「当前配置」：先匹配连接与凭据，优先模型列表包含当前主模型的条目，
+/// 并列时用最近成功应用记录决胜，否则取首项。GUI 标记与 CLI 的 `current` 共用这一判定。
+pub fn current_provider_id(
+    insp: &SettingsInspection,
+    visible: &[&Provider],
+    last_applied_provider_id: Option<u64>,
+) -> Option<u64> {
+    let detected = insp.detected.as_ref()?;
+    let candidates: Vec<&Provider> = visible
+        .iter()
+        .copied()
+        .filter(|p| provider_matches_detected(p, detected))
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let primary = detected
+        .primary_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    let model_matches: Vec<&Provider> = candidates
+        .iter()
+        .copied()
+        .filter(|p| primary.is_some_and(|m| p.models.iter().any(|candidate| candidate == m)))
+        .collect();
+    let pool = if model_matches.is_empty() { &candidates } else { &model_matches };
+    if let Some(last_id) = last_applied_provider_id {
+        if let Some(p) = pool.iter().find(|p| p.id == last_id) {
+            return Some(p.id);
+        }
+    }
+    pool.first().map(|p| p.id)
+}
 
 /// `apply` 的结果。
 #[derive(Clone, Debug)]
@@ -300,7 +366,7 @@ impl AppService {
 
     /// 与 `apply` 相同，但接受可注入的 guard 判断（仅测试；生产走 `apply_observed`）。
     #[cfg(test)]
-    fn apply_with_guard<F>(
+    pub(crate) fn apply_with_guard<F>(
         &mut self,
         provider_id: u64,
         model: &str,
@@ -456,7 +522,7 @@ impl AppService {
     }
 
     /// 与 `undo_last` 相同，但接受可注入的 guard 判断（仅用于测试）。
-    fn undo_last_with_guard<F>(&mut self, guard_check: &mut F) -> Result<SwitchRecord, String>
+    pub(crate) fn undo_last_with_guard<F>(&mut self, guard_check: &mut F) -> Result<SwitchRecord, String>
     where
         F: FnMut() -> Result<(), String>,
     {

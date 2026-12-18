@@ -33,18 +33,19 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::clipboard;
-use crate::instance::MAIN_WINDOW_CLASS;
+use claude_switch::instance::MAIN_WINDOW_CLASS;
 use claude_switch::guard;
 use claude_switch::model::{
-    mask_key, normalize_base_url, normalize_models_list_url, AuthMode, Provider, ProviderDraft,
+    mask_key, normalize_models_list_url, AuthMode, Provider, ProviderDraft,
 };
 use claude_switch::netcheck::{
     self, KeyCheckResult, KeyCheckStatus, ModelListResult, ModelListStatus,
 };
 use claude_switch::service::{
-    ApplyError, ApplyErrorKind, ApplyOutcome, ApplyStage, AppService, AUTO_IMPORT_NAME,
+    current_provider_id, visible_providers, ApplyError, ApplyErrorKind, ApplyOutcome, ApplyStage,
+    AppService,
 };
-use claude_switch::settings::{CheckLevel, DetectedConfig, ModelField, SettingsInspection};
+use claude_switch::settings::{CheckLevel, ModelField, SettingsInspection};
 use zeroize::Zeroizing;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -3143,80 +3144,7 @@ fn build_config_summary(insp: &SettingsInspection, pending: bool) -> String {
     s.trim_end_matches('\n').replace('\n', "\r\n")
 }
 
-/// 供应商列表只展示用户创建/导入的条目；旧版启动自动导入的内部记录仍保留在库中
-/// 供恢复和撤销使用，但不再混进可管理的供应商列表。
-fn visible_providers(providers: &[Provider]) -> Vec<&Provider> {
-    providers.iter().filter(|provider| provider.name != AUTO_IMPORT_NAME).collect()
-}
-
-/// 一个供应商库条目是否与 Claude 当前实际读取的配置一致。
-///
-/// 应用会写入标准化的 Base URL、对应认证键与完整 Key，并删除另一认证键、同步主模型。
-/// 这里比较磁盘上真实读到的值，而不是「上次点了哪一条」：手动改过配置、撤销、外部切换后，
-/// 标记都会随 `inspect_claude()` 自动校正。库条目只改了名称不影响匹配；改了地址/Key/认证方式
-/// 而尚未重新应用时不再冒充当前配置。两个认证键同时出现属于歧义配置，不标记任何供应商。
-fn provider_matches_detected(provider: &Provider, detected: &DetectedConfig) -> bool {
-    let Some(actual_base) = detected.base_url.as_deref() else {
-        return false;
-    };
-    let (Ok(actual_base), Ok(provider_base)) = (
-        normalize_base_url(actual_base),
-        normalize_base_url(&provider.base_url),
-    ) else {
-        return false;
-    };
-    if actual_base != provider_base {
-        return false;
-    }
-    let expected_key = provider.api_key.trim();
-    if expected_key.is_empty() {
-        return false;
-    }
-    let (active, other) = match provider.auth {
-        AuthMode::Bearer => (detected.auth_token.as_deref(), detected.api_key.as_ref()),
-        AuthMode::ApiKey => (detected.api_key.as_deref(), detected.auth_token.as_ref()),
-    };
-    active == Some(expected_key) && other.is_none()
-}
-
-/// 按当前真实 Claude 配置找出供应商列表里的「当前配置」。
-///
-/// 1. 先筛出 Base URL、认证方式、Key 与唯一认证键全部吻合的可见供应商；
-/// 2. 优先其中模型列表包含当前主模型的条目（同地址同 Key 的别名按模型区分）；
-/// 3. 若仍并列（例如完全重复的连接档案），用最近一次成功应用记录的 provider_id 决胜，
-///    否则取列表最靠前的一条。只返回一个 ID，避免多行同时自称当前配置。
-fn current_provider_id(
-    insp: &SettingsInspection,
-    visible: &[&Provider],
-    last_applied_provider_id: Option<u64>,
-) -> Option<u64> {
-    let detected = insp.detected.as_ref()?;
-    let candidates: Vec<&Provider> = visible
-        .iter()
-        .copied()
-        .filter(|p| provider_matches_detected(p, detected))
-        .collect();
-    if candidates.is_empty() {
-        return None;
-    }
-    let primary = detected
-        .primary_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty());
-    let model_matches: Vec<&Provider> = candidates
-        .iter()
-        .copied()
-        .filter(|p| primary.is_some_and(|m| p.models.iter().any(|candidate| candidate == m)))
-        .collect();
-    let pool = if model_matches.is_empty() { &candidates } else { &model_matches };
-    if let Some(last_id) = last_applied_provider_id {
-        if let Some(p) = pool.iter().find(|p| p.id == last_id) {
-            return Some(p.id);
-        }
-    }
-    pool.first().map(|p| p.id)
-}
+// 「当前配置」判定在 `service::current_provider_id`，GUI 与 CLI 共用同一份规则。
 
 fn build_provider_details(p: &Provider) -> String {
     let models_list = match p.models_url.as_deref() {
@@ -4073,6 +4001,7 @@ fn _unused_keepalive() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use claude_switch::service::AUTO_IMPORT_NAME;
     use claude_switch::settings::{ConfigCheck, DetectedConfig};
     use std::path::PathBuf;
 

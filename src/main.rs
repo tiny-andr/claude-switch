@@ -1,8 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod clipboard;
-mod instance;
 mod ui;
+
+use claude_switch::instance;
 
 fn main() {
     // 锁必须覆盖整个 UI 生命周期，且在其他初始化之前获取。
@@ -11,7 +12,7 @@ fn main() {
         Err(instance::InstanceError::AlreadyRunning) => {
             if !instance::activate_existing_window() {
                 show_message(
-                    "Claude 模型切换器已在运行，请切换到已打开的窗口。",
+                    "另一个 ClaudeSwitch 窗口或 ClaudeSwitchCli 命令正在运行，请等待其完成后重试。",
                     "Claude 模型切换器",
                     windows_sys::Win32::UI::WindowsAndMessaging::MB_OK
                         | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION,
