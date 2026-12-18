@@ -567,18 +567,19 @@ pub fn disable_system_frame(hwnd: HWND) {
 /// 早期版本把主窗口区域向内缩 `rim` 像素，由 halo 补画那圈亮沿。那样鼠标落在可见
 /// 玻璃边缘（亮沿）时实际点在窗口区域之外，鼠标消息直接穿透到桌面，缩放热区形同虚设。
 /// 现在区域覆盖整个圆角玻璃外形，亮沿仍由上层 [`Glass`] 叠加。
-unsafe fn apply_round_region(hwnd: HWND, width: i32, height: i32, m: &Metrics) {
+unsafe fn apply_round_region(hwnd: HWND, width: i32, height: i32, m: &Metrics, redraw: bool) {
+    let redraw = redraw as i32;
     if width <= 2 || height <= 2 {
-        SetWindowRgn(hwnd, null_mut(), 1);
+        SetWindowRgn(hwnd, null_mut(), redraw);
         return;
     }
     let r = m.radius.min(width).min(height).max(1);
     let rgn = CreateRoundRectRgn(0, 0, width, height, 2 * r, 2 * r);
     if rgn.is_null() {
-        SetWindowRgn(hwnd, null_mut(), 1);
+        SetWindowRgn(hwnd, null_mut(), redraw);
         return;
     }
-    if SetWindowRgn(hwnd, rgn, 1) == 0 {
+    if SetWindowRgn(hwnd, rgn, redraw) == 0 {
         DeleteObject(rgn as HGDIOBJ);
     }
 }
@@ -758,14 +759,6 @@ impl Glass {
             self.presented = None;
             return;
         }
-        // 圆角区域（只在尺寸/参数变化时 SetWindowRgn，避免重复触发重绘）。
-        let rkey = (w, h, self.metrics.radius, self.metrics.rim);
-        if !self.region_applied || self.region_key != rkey {
-            // 先记账再设置：SetWindowRgn 可能同步触发 WM_WINDOWPOSCHANGED → 重入 sync。
-            self.region_key = rkey;
-            self.region_applied = true;
-            apply_round_region(main, w, h, &self.metrics);
-        }
         let m = self.metrics;
         let fw = w + 2 * m.margin;
         let fh = h + 2 * m.margin;
@@ -773,16 +766,34 @@ impl Glass {
         let top = rc.top - m.margin;
         let size_changed = self.frost.is_none() || self.last_client != (w, h);
         if self.interactive && size_changed {
-            // 交互式拖拽缩放中：每个 WM_SIZE 只更新圆角区域并让主窗口按新尺寸重绘 UI，
-            // 不在每个鼠标事件上重算约 9MB 的霜面/亮沿纹理（那会让 60Hz 的缩放输入排队）。
-            // 暂时收起分层外壳；缓存的主窗口霜面仍可覆盖缩小后的区域，放大时主窗口用奶油底。
-            // 松手后的 WM_EXITSIZEMOVE 会调用本函数一次，重建到最终尺寸并恢复阴影/亮沿。
+            // 交互式拖拽缩放中：不在每个鼠标事件上重算约 9MB 的霜面/亮沿纹理（那会让
+            // 60Hz 的缩放输入排队），也**不逐帧 SetWindowRgn**。实测每一步改窗口区域都会让
+            // DWM 重建主窗口表面：父窗口的 GDI 画布尚未提交时，原生 EDIT 子窗口已各自
+            // 可见，于是短暂只剩一块奶油色输入框、其余区域透出后方窗口（用户看到的闪烁）。
+            // 这里直接撤掉区域，整个拖拽期间保持原生方形可缩放窗口、每帧完整同步绘制；
+            // 松手后的 WM_EXITSIZEMOVE 一次性恢复圆角区域、霜面与外壳投影。
+            if self.region_applied {
+                // 先记账再调用 Win32（可能同步重入 sync），redraw=false 不主动擦除。
+                self.region_applied = false;
+                self.region_key = (0, 0, 0, 0);
+                SetWindowRgn(main, null_mut(), 0);
+            }
             if self.visible {
                 ShowWindow(self.halo, SW_HIDE);
                 self.visible = false;
             }
             self.presented = None;
             return;
+        }
+        // 非交互式（启动、最大化/还原、松手恢复、程序化改尺寸）：设置与外形一致的圆角区域。
+        // redraw=false：不使用系统擦除重绘，本次 sync 返回后由控制器 invalidate + 同步 WM_PAINT
+        // 提交完整新帧，避免系统先擦成空白。
+        let rkey = (w, h, self.metrics.radius, self.metrics.rim);
+        if !self.region_applied || self.region_key != rkey {
+            // 先记账再设置：SetWindowRgn 可能同步触发 WM_WINDOWPOSCHANGED → 重入 sync。
+            self.region_key = rkey;
+            self.region_applied = true;
+            apply_round_region(main, w, h, &self.metrics, false);
         }
         if size_changed {
             if self.anchor.is_none() {

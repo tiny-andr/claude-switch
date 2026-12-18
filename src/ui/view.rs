@@ -451,6 +451,16 @@ impl CaptionButtons {
     }
 }
 
+/// 用户拖动窗口边缘缩放时的最小逻辑尺寸（由 `WM_GETMINMAXINFO.ptMinTrackSize` 落实）。
+///
+/// 这是「主界面首屏不出现整页滚动」的下限，不是拍脑袋的防崩值：
+/// - 宽 1000：内容宽 968，刚好越过 Hero 的上下堆叠断点（内容宽 < 960 时堆叠会额外增高）；
+///   四槽位保持一行，模型与连接信息并排，三列工作台也不会挤到详情大量换行。
+/// - 高 720：在最小宽度下，工作台自身的最小高度（列表最小视口 / 详情自然高度）加上标题条、
+///   Hero 与底栏后，底栏仍完整留在首屏内。程序化创建 / 测试仍可用更小尺寸，靠整页滚动兜底。
+pub const MIN_TRACK_W: f32 = 1000.0;
+pub const MIN_TRACK_H: f32 = 720.0;
+
 /// 桌面级布局：无固定内容宽度、无居中容器，全部内容随窗口宽高流体铺满。
 pub const PAGE_PAD_X: f32 = 16.0;
 pub const PAGE_TOP: f32 = 10.0;
@@ -1008,6 +1018,8 @@ pub const SECTION_HEAD_W: f32 = 184.0;
 pub const SECTION_GAP: f32 = 28.0;
 pub const FIELD_GAP: f32 = 13.0;
 pub const INPUT_H: f32 = 44.0;
+/// 认证凭据区标签行里的「复制 Key」小胶囊高度（比 44px 的输入框矮，只占标签行）。
+pub const COPY_BTN_H: f32 = 24.0;
 pub const TEXTAREA_H: f32 = 176.0;
 pub const EDITOR_LEAD: &str =
     "更新连接信息与模型目录。保存只写入本工具的供应商库，不会改动 Claude 配置。";
@@ -1153,11 +1165,16 @@ impl EditorGeometry {
         let s2_fields_top_rel = s2_top_rel + 15.0;
         let auth_w = 264.0f32.min((fields_w - 16.0) * 0.5).max(120.0);
         let key_w = (fields_w - 16.0 - auth_w).max(0.0);
+        // 认证方式与 API Key 是同一行的两个字段：两枚标签共用一条基线，两只 44px 输入框
+        // 顶边也严格相等。旧布局把「复制 Key」做成 44px 高并与标签同排，导致 API Key 标签
+        // 下沉 11.5px、输入框整体比认证方式低 22.5px；现在复制按钮缩成标签行内的 24px 小胶囊，
+        // 不再占据输入框所在行。
         let auth_label_rel = s2_fields_top_rel;
         let auth_rel = auth_label_rel + 24.5;
-        let key_label_row_rel = s2_fields_top_rel;
-        let key_label_rel = key_label_row_rel + 11.5; // 44 高行内 19.5 文本垂直居中
-        let key_rel = key_label_row_rel + 44.0 + 3.0;
+        let key_label_rel = s2_fields_top_rel;
+        let key_rel = key_label_rel + 24.5;
+        let key_label_row_rel =
+            key_label_rel - (COPY_BTN_H - 19.5) / 2.0; // 24px 按钮与 19.5px 标签行垂直居中对齐
         let key_hint_rel = key_rel + 44.0 + 4.0;
         let key_hint_h = est_lines(&vm.key_hint, key_w, 12.0) as f32 * 18.6;
         let s2_fields_h = key_hint_rel + key_hint_h - s2_fields_top_rel;
@@ -1262,7 +1279,7 @@ impl EditorGeometry {
 
         g.auth_label = Rect::new(fields_x, base + auth_label_rel, auth_w, 19.5);
         g.auth = Rect::new(fields_x, base + auth_rel, auth_w, 44.0);
-        g.key_label_row = Rect::new(fields_x + auth_w + 16.0, base + key_label_row_rel, key_w, 44.0);
+        g.key_label_row = Rect::new(fields_x + auth_w + 16.0, base + key_label_row_rel, key_w, COPY_BTN_H);
         g.key_label = Rect::new(g.key_label_row.x, base + key_label_rel, (key_w - 100.0).max(60.0), 19.5);
         let copy_w = if vm.editing {
             btn_width(if vm.copied { "已复制" } else { "复制 Key" }, Some(14.0), 11.0, 12.0, 6.0)
@@ -1270,7 +1287,7 @@ impl EditorGeometry {
             0.0
         };
         g.copy_btn = if vm.editing {
-            Rect::new(g.key_label_row.right() - copy_w, base + key_label_row_rel, copy_w, 44.0)
+            Rect::new(g.key_label_row.right() - copy_w, base + key_label_row_rel, copy_w, COPY_BTN_H)
         } else {
             Rect::new(g.key_label_row.right(), base + key_label_row_rel, 0.0, 0.0)
         };
@@ -1544,6 +1561,58 @@ mod tests {
     }
 
     #[test]
+    fn minimum_track_size_keeps_main_actions_visible() {
+        // 复现“缩小后看不到底部按钮”的内容形态：长主模型名与 Base URL、四个可选槽位、
+        // 足够长的连接档案（Base URL / Messages / 认证 / 模型目录说明均可能换行）。
+        let mut vm = sample_main_vm();
+        vm.hero.model = "deepseek-v4.1-flash".into();
+        vm.hero.base_url = "https://opencode.ai/inference/go/anthropic".into();
+        vm.hero.auth_text = "ANTHROPIC_AUTH_TOKEN = oc_sk_7a4****************".into();
+        vm.hero.slots = [
+            "anthropic_default_opus_model",
+            "anthropic_default_sonnet_model",
+            "anthropic_default_haiku_model",
+            "claude_code_subagent_model",
+        ]
+        .into_iter()
+        .map(|k| (k.into(), "deepseek-v4.1-flash".into()))
+        .collect();
+        vm.details = Some(DetailsVm {
+            name: "minimax".into(),
+            id_text: "供应商 ID · 2".into(),
+            base_url: "https://api.minimax.cn/anthropic".into(),
+            messages_endpoint: "https://api.minimax.cn/anthropic/v1/messages".into(),
+            auth_label: "API Key".into(),
+            masked_key: "sk-••••••••••••••••".into(),
+            models_url: None,
+            model_count: 2,
+        });
+
+        let g = MainGeometry::new(MIN_TRACK_W, MIN_TRACK_H, &vm, 0.0);
+        // 最小宽度仍用宽屏 Hero：连接信息在模型右侧，四个槽位一行排开，不是高而窄的堆叠形态。
+        assert!(!g.hero_stacked, "minimum width must stay above the stacked-Hero breakpoint");
+        assert_eq!(g.hero_slot_rects.len(), 4);
+        assert!(g.hero_slot_rects.iter().all(|r| (r.y - g.hero_slot_rects[0].y).abs() < 0.01));
+        // 主界面在最小尺寸下无整页溢出：底栏和三个主操作都完整处在首屏内，保留底部留白。
+        assert!(g.max_scroll.abs() < 0.01, "max_scroll={}", g.max_scroll);
+        assert!(g.workbench.bottom() <= g.height - BOTTOM_PAD + 0.01);
+        for (name, r) in [
+            ("撤销", g.undo_btn),
+            ("测试", g.test_btn),
+            ("应用", g.apply_btn),
+        ] {
+            assert!(r.y >= g.deck.y && r.bottom() <= g.deck.bottom(), "{name} outside deck: {r:?}");
+            assert!(r.x >= g.deck.x && r.right() <= g.deck.right(), "{name} outside deck width: {r:?}");
+            assert!(r.bottom() <= g.height, "{name} below minimum viewport: bottom={} h={}", r.bottom(), g.height);
+            assert!(g.hit(r.cx(), r.cy(), &vm).is_some(), "{name} must stay clickable at the minimum size");
+        }
+        // 旧下限确实会把同一份内容挤出窗口；这也是此次提高下限的依据。
+        let old = MainGeometry::new(760.0, 560.0, &vm, 0.0);
+        assert!(old.max_scroll > 100.0);
+        assert!(old.deck.bottom() > old.height);
+    }
+
+    #[test]
     fn list_scroll_is_clamped_and_rows_clipped() {
         let mut vm = sample_main_vm();
         vm.providers = (0..40)
@@ -1687,6 +1756,24 @@ mod tests {
         assert!(g.copy_btn.x >= g.key_label.right() - 0.01);
         assert!(g.cancel_btn.right() <= g.save_btn.x);
         assert!(g.save_btn.right() <= g.footer.right() - 31.0);
+    }
+
+    #[test]
+    fn auth_and_api_key_fields_share_baseline_and_copy_button_stays_in_label_row() {
+        let vm = sample_editor_vm();
+        for (w, h) in [(1252.0, 920.0), (1000.0, 720.0), (1600.0, 1000.0)] {
+            let g = EditorGeometry::new(w, h, &vm, 0.0);
+            // 两枚标签同一基线；两只 44px 输入框同一顶边、同高。
+            assert!((g.auth_label.y - g.key_label.y).abs() < 0.01);
+            assert!((g.auth.y - g.key.y).abs() < 0.01, "auth={:?} key={:?}", g.auth, g.key);
+            assert!((g.auth.h - g.key.h).abs() < 0.01 && g.auth.h == 44.0);
+            // 「复制 Key」缩为标签行内的小胶囊：不与输入框重叠，也不再把 API Key 整列推低。
+            assert_eq!(g.copy_btn.h, COPY_BTN_H);
+            assert!(g.copy_btn.bottom() <= g.key.y);
+            assert!(g.copy_btn.y >= g.s2_fields.y - 2.5);
+            assert!(g.copy_btn.x >= g.key_label.right());
+            assert!(g.copy_btn.right() <= g.key.right() + 0.01);
+        }
     }
 
     #[test]

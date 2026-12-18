@@ -542,8 +542,9 @@ fn paint_auth_select(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
 }
 
 /// 「复制 Key / 已复制」小按钮（仅 `vm.editing` 时几何给出非零矩形）。
-/// 自绘：高 44、圆角 10、底 BG / 边 BORDER_SOFT / 字 FG2；图标恒为 Copy 14px（设计稿 JS 只换文案，
-/// 不换图标）；已复制态切到 success 派生色。hover / pressed / focus / disabled 全部按 vm 状态。
+/// 自绘：与字段标签同行的紧凑胶囊（高 24、圆角 8）、底 BG / 边 BORDER_SOFT / 字 FG2；
+/// 图标恒为 Copy 14px（设计稿 JS 只换文案，不换图标）；已复制态切到 success 派生色。
+/// hover / pressed / focus / disabled 全部按 vm 状态。
 fn paint_copy_button(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
     if !vm.editing {
         return;
@@ -586,8 +587,8 @@ fn paint_copy_button(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
     };
     let (bg, border, fg) = (op(bg), op(border), op(fg));
 
-    c.fill_round_rect(r, 10.0, bg);
-    c.stroke_round_rect(r, 10.0, border, 1.0);
+    c.fill_round_rect(r, 8.0, bg);
+    c.stroke_round_rect(r, 8.0, border, 1.0);
 
     let label = if vm.copied { COPIED_LABEL } else { COPY_LABEL };
     let font = body(12.0, Weight::Medium);
@@ -614,7 +615,7 @@ fn paint_copy_button(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
     );
 
     if focused {
-        draw_focus_ring(c, r, 10.0, FOCUS_RING);
+        draw_focus_ring(c, r, 8.0, FOCUS_RING);
     }
 }
 

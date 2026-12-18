@@ -64,21 +64,22 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, IsZoomed, KillTimer,
-    LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+    GetMessageW, GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, IsZoomed, KillTimer,
+    LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
     SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage,
     EC_LEFTMARGIN, EC_RIGHTMARGIN, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_LEFT,
     ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
-    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, MINMAXINFO, MSG,
-    SC_KEYMENU, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWDEFAULT, WM_CHAR, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
-    WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
-    WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_SETCURSOR,
-    WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME,
+    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
+    IDC_IBEAM, IMAGE_ICON, LR_DEFAULTCOLOR, MINMAXINFO, MSG, SC_KEYMENU, SM_CXICON, SM_CXSMICON,
+    SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWDEFAULT, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
+    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCCREATE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_SETICON, WM_SETCURSOR, WM_SIZE,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
 };
 
 use self::icons::Icon;
@@ -158,14 +159,39 @@ const TOAST_MS: u64 = 4200;
 const COPY_MS: u32 = 1500;
 
 /// 原生输入框底板上的内边距（逻辑像素）：与 `view_editor.rs` 画的输入框对齐。
-/// 单行 EDIT 水平内缩 15、垂直 1（单行 EDIT 自带垂直居中）；多行模型框内缩 (15, 12)。
 /// 输入框底色 = `view_editor::INPUT_BG`，EDIT 的 WM_CTLCOLOREDIT 返回同一个颜色。
 const EDIT_PAD_X: f32 = 15.0;
+/// 仅用于 toast 避开整个 44px 高的可见输入框（含单行框的上下点击留白）。
 const EDIT_PAD_SINGLE_Y: f32 = 1.0;
 const EDIT_PAD_MULTI_Y: f32 = 12.0;
+/// 原生单行 EDIT 的紧凑高度（逻辑 px）。Win32 单行 EDIT 把文字画在客户区顶部；
+/// 若把窗口拉满 44px 高，文字会贴着上沿。把它还原到接近字体的自然行高并垂直居中放进
+/// 自绘输入框里，原生提示、用户输入与密码掩码才都会上下居中。多行模型框保持顶部对齐 +
+/// 12px 内边距（多行文本域不应整体垂直居中）。
+const EDIT_SINGLE_H: f32 = 22.5;
 
 fn edit_inset(index: usize) -> (f32, f32) {
     (EDIT_PAD_X, if index == 4 { EDIT_PAD_MULTI_Y } else { EDIT_PAD_SINGLE_Y })
+}
+
+/// 逻辑坐标下原生 EDIT 子窗口的实际矩形（`r` 是自绘输入框外框，44px 高）。
+fn native_edit_rect(index: usize, r: Rect) -> Rect {
+    if index == 4 {
+        let (px, py) = edit_inset(index);
+        return Rect::new(
+            r.x + px,
+            r.y + py,
+            (r.w - px * 2.0).max(1.0),
+            (r.h - py * 2.0).max(1.0),
+        );
+    }
+    let h = EDIT_SINGLE_H.min(r.h);
+    Rect::new(
+        r.x + EDIT_PAD_X,
+        r.y + (r.h - h) * 0.5,
+        (r.w - EDIT_PAD_X * 2.0).max(1.0),
+        h,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -864,13 +890,7 @@ impl UiState {
             let clip = Rect::new(0.0, CAPTION_STRIP_H, w, (h - CAPTION_STRIP_H).max(0.0));
             let rects = [g.name, g.url, g.models_url, g.key, g.models];
             for (i, r) in rects.iter().enumerate() {
-                let (px, py) = edit_inset(i);
-                let field = Rect::new(
-                    r.x + px,
-                    r.y + py,
-                    (r.w - px * 2.0).max(1.0),
-                    (r.h - py * 2.0).max(1.0),
-                );
+                let field = native_edit_rect(i, *r);
                 let x0 = field.x.max(clip.x);
                 let y0 = field.y.max(clip.y);
                 let x1 = field.right().min(clip.right());
@@ -1163,6 +1183,26 @@ impl UiState {
         }
     }
 
+    /// 编辑页可见单行输入框（整只 44px 圆角外框）对应的原生 EDIT。
+    /// 原生子窗口本身只占中央约 22.5px 的紧凑行高；顶部/底部留白处由父窗口收到点击，
+    /// 再用这个映射把键盘焦点交还给正确的 EDIT，整框都可点、不会出现「点边框没反应」。
+    fn native_edit_at(&self, x: f32, y: f32) -> Option<HWND> {
+        if self.page != PAGE_EDIT
+            || self.modal.is_some()
+            || self.check.is_some()
+            || self.fetch.is_some()
+            || y < CAPTION_STRIP_H
+            || y >= self.client_h
+        {
+            return None;
+        }
+        let g = self.edit_geo.as_ref()?;
+        let fields = [g.name, g.url, g.models_url, g.key];
+        let index = fields.iter().position(|r| r.contains(x, y))?;
+        let h = edits_of(self)[index];
+        (!h.is_null()).then_some(h)
+    }
+
     fn modal_button_at(&self, x: f32, y: f32) -> Option<usize> {
         self.modal_geo
             .as_ref()?
@@ -1251,6 +1291,17 @@ impl UiState {
                 unsafe {
                     SetCapture(self.hwnd);
                 }
+            }
+            self.invalidate();
+            return;
+        }
+        // 单行输入框的上下留白落在紧凑原生 EDIT 之外：真实点击仍把焦点交给该 EDIT，
+        // EN_SETFOCUS 会同步更新聚焦描边；否则父窗口会把这一下当成「点空白」清掉焦点。
+        if let Some(h) = self.native_edit_at(x, y) {
+            self.hover = None;
+            self.pressed = None;
+            unsafe {
+                SetFocus(h);
             }
             self.invalidate();
             return;
@@ -2904,9 +2955,37 @@ fn build_fetch_provider(
 // 原生子窗口
 // ---------------------------------------------------------------------------
 
-fn register_window_class(hinst: HINSTANCE) {
+/// 从本 exe 的图标资源（`resources/app.rc`：`1 ICON "app.ico"`）按目标像素尺寸加载图标。
+/// 不再用 `LoadIcon(NULL, IDI_APPLICATION)` 的系统占位图标；`size <= 0` 时回退到系统默认图标。
+fn load_app_icon(hinst: HINSTANCE, cx: i32, cy: i32) -> windows_sys::Win32::Foundation::HANDLE {
     unsafe {
-        let icon = LoadIconW(null_mut(), 32512 as *const u16);
+        let icon = LoadImageW(
+            hinst,
+            1 as *const u16,
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_DEFAULTCOLOR,
+        );
+        if icon.is_null() {
+            // 仅当资源因非标准构建方式未链接时才退化，窗口仍可正常显示。
+            windows_sys::Win32::UI::WindowsAndMessaging::LoadIconW(null_mut(), 32512 as *const u16)
+        } else {
+            icon
+        }
+    }
+}
+
+fn register_window_class(
+    hinst: HINSTANCE,
+) -> (windows_sys::Win32::Foundation::HANDLE, windows_sys::Win32::Foundation::HANDLE) {
+    unsafe {
+        let small = load_app_icon(
+            hinst,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+        );
+        let big = load_app_icon(hinst, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON));
         // 类名缓冲区必须活得比 RegisterClassExW 调用久，不能把临时 Vec 的指针填进结构体。
         let class = to_wide(MAIN_WINDOW_CLASS);
         let wc = WNDCLASSEXW {
@@ -2918,14 +2997,15 @@ fn register_window_class(hinst: HINSTANCE) {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
-            hIcon: icon,
+            hIcon: big,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: null_mut(),
             lpszMenuName: null(),
             lpszClassName: class.as_ptr(),
-            hIconSm: icon,
+            hIconSm: small,
         };
         RegisterClassExW(&wc);
+        (small, big)
     }
 }
 
@@ -3149,10 +3229,12 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_ERASEBKGND => 1,
         // 无系统边框/标题栏：客户区覆盖整个窗口矩形，非客户区为零。
-        // （WS_THICKFRAME 只提供系统的拖动缩放能力，不保留任何可见边框。）
+        // 不使用 WS_THICKFRAME（会招来 DWM 的焦点色细边）；原生缩放循环由命中测试的
+        // HTLEFT/HTRIGHT/HTTOP/HTBOTTOM 及其角代码触发。
         WM_NCCALCSIZE if wparam != 0 => 0,
         // 最大化不能盖住任务栏，且最大化区域 = 当前显示器的工作区；
-        // 同时给出最小拖动尺寸（逻辑 760×560，内部布局流体自适应）。
+        // 同时给出最小拖动尺寸：逻辑 1000×720，保证主界面底部操作栏在最小窗口下仍完整可见。
+        // 尺寸由布局层统一定义，并随有效缩放（系统 DPI × 大屏舒适系数）换算成物理像素。
         WM_GETMINMAXINFO => {
             let mmi = &mut *(lparam as *mut MINMAXINFO);
             let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -3165,8 +3247,8 @@ unsafe extern "system" fn wnd_proc(
                 mmi.ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
             }
             let s = state.scale;
-            mmi.ptMinTrackSize.x = (760.0 * s).round() as i32;
-            mmi.ptMinTrackSize.y = (560.0 * s).round() as i32;
+            mmi.ptMinTrackSize.x = (MIN_TRACK_W * s).round() as i32;
+            mmi.ptMinTrackSize.y = (MIN_TRACK_H * s).round() as i32;
             0
         }
         // 无边框窗口的命中测试：标题条按钮 → 客户区；四边/四角 → 系统的缩放热区；
@@ -3243,22 +3325,35 @@ unsafe extern "system" fn wnd_proc(
             if let Some(g) = state.glass.as_mut() {
                 g.set_interactive(false);
             }
-            // 交互式缩放期间外壳纹理被推迟；松手后一次性重建到最终尺寸并恢复。
+            // 交互式缩放期间外壳纹理被推迟；松手后一次性恢复圆角区域、重建最终尺寸纹理，
+            // 并同步提交最后一帧，避免松手瞬间的空白过渡。
             state.sync_glass();
             state.invalidate();
+            unsafe {
+                UpdateWindow(hwnd);
+            }
             0
         }
         WM_SIZE => {
             let w = (lparam & 0xFFFF) as u16 as i32;
             let h = ((lparam >> 16) & 0xFFFF) as u16 as i32;
+            let mut resized = false;
             if w > 0 && h > 0 {
                 state.client_w = w as f32 / state.scale;
                 state.client_h = h as f32 / state.scale;
                 state.compute_geometries();
                 state.sync_children();
                 state.invalidate();
+                resized = true;
             }
             state.sync_glass();
+            // 交互式缩放期间窗口表面会先被系统重新合成；只 post 低优先级 WM_PAINT 时，
+            // 连续的尺寸事件会让父窗口在下一帧之前来不及贴新画布，原生 EDIT 子窗口却已
+            // 各自重绘，于是闪出底下其他窗口/桌面。这里立即同步提交这一尺寸的完整帧；
+            // 外壳的大纹理仍推迟到 WM_EXITSIZEMOVE 一次性重建，不把重活带回拖拽循环。
+            if resized && IsWindowVisible(hwnd) != 0 {
+                UpdateWindow(hwnd);
+            }
             0
         }
         WM_DPICHANGED => {
@@ -3336,7 +3431,15 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_SETCURSOR => {
             if (lparam & 0xFFFF) as u32 == HTCLIENT {
-                let cur = if state.is_clickable_hover() {
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                ScreenToClient(hwnd, &mut pt);
+                let over_single_line = state
+                    .native_edit_at(pt.x as f32 / state.scale, pt.y as f32 / state.scale)
+                    .is_some();
+                let cur = if over_single_line {
+                    LoadCursorW(null_mut(), IDC_IBEAM)
+                } else if state.is_clickable_hover() {
                     LoadCursorW(null_mut(), IDC_HAND)
                 } else {
                     LoadCursorW(null_mut(), IDC_ARROW)
@@ -3451,16 +3554,19 @@ pub fn run_ui() -> Result<(), String> {
         };
         let _ = icc;
         let hinst = GetModuleHandleW(null());
-        register_window_class(hinst);
+        let (small_icon, big_icon) = register_window_class(hinst);
         let mut state = UiState::new(service, scale);
         state.hinst = hinst;
         let ptr: *mut UiState = Box::into_raw(Box::new(state));
         STATE.store(ptr, Ordering::SeqCst);
 
-        // 无系统标题栏/边框：WS_POPUP 去掉外部标题栏与系统菜单，WS_THICKFRAME 仅保留
-        // 系统提供的拖动缩放能力（WM_NCCALCSIZE 返回 0 后它不产生任何可见边框）。
-        // WS_MINIMIZEBOX/WS_MAXIMIZEBOX 让任务栏点击、最小化动画、Alt+Tab 行为保持正常。
-        let style = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN;
+        // 无系统标题栏/边框：WS_POPUP 去掉外部标题栏与系统菜单。
+        // 不添加 WS_THICKFRAME：Win11 会为带该样式的窗口额外合成随焦点变色的 1px 原生边框
+        // （失焦近白、激活灰黑），即使设了 DWMWA_BORDER_COLOR=NONE、NCRENDERING_POLICY=DISABLED
+        // 仍会残留，叠在自绘玻璃亮沿内。缩放改由 WM_NCHITTEST 返回 HTLEFT/HTRIGHT/... 驱动，
+        // DefWindowProc 对无 WS_THICKFRAME 的弹出窗口同样会进入原生尺寸循环并遵守 ptMinTrackSize；
+        // 标题拖动 HTCAPTION、最大化/最小化/还原也不依赖该样式（均有真实鼠标回归）。
+        let style = WS_POPUP | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN;
         // 无系统边框后窗口物理矩形 == 客户区物理矩形，不再需要 AdjustWindowRectEx。
         let rc = RECT {
             left: 0,
@@ -3501,6 +3607,14 @@ pub fn run_ui() -> Result<(), String> {
             STATE.store(null_mut(), Ordering::SeqCst);
             drop(Box::from_raw(ptr));
             return Err("无法创建主窗口".to_string());
+        }
+        // 显式把 exe 内嵌图标同时设为小图标（任务栏 / Alt+Tab 小组）和大图标，
+        // 不只依赖窗口类默认值。图标句柄由类共享，应用退出时随进程回收。
+        if !small_icon.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small_icon as isize);
+        }
+        if !big_icon.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big_icon as isize);
         }
         {
             let state = &mut *ptr;
@@ -3619,6 +3733,27 @@ mod tests {
         assert!((effective_scale(0, 0, 0) - 1.0).abs() < 0.01);
         assert!((comfort_factor(3840.0, 2088.0) - 1.75).abs() < 0.01);
         assert!((comfort_factor(0.0, 0.0) - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn native_single_line_edits_are_compact_and_vertically_centered() {
+        let frame = Rect::new(100.0, 200.0, 520.0, 44.0);
+        // 0..=3 是四个单行原生 EDIT：还原到接近自然行高，竖直中心与外框中心重合。
+        for i in 0..4 {
+            let r = native_edit_rect(i, frame);
+            assert_eq!(r.h, EDIT_SINGLE_H);
+            assert!(r.h < frame.h);
+            assert!((r.y + r.h * 0.5 - (frame.y + frame.h * 0.5)).abs() < 0.001);
+            assert_eq!(r.x, frame.x + EDIT_PAD_X);
+            assert_eq!(r.w, frame.w - EDIT_PAD_X * 2.0);
+            assert!(r.y > frame.y && r.bottom() < frame.bottom());
+        }
+        // 多行模型框保留整块文本域与 12px 顶部内边距：多行文本从顶部起排，不做整体居中。
+        let textarea = Rect::new(100.0, 300.0, 700.0, 176.0);
+        let multi = native_edit_rect(4, textarea);
+        assert_eq!(multi.y, textarea.y + EDIT_PAD_MULTI_Y);
+        assert_eq!(multi.h, textarea.h - EDIT_PAD_MULTI_Y * 2.0);
+        assert_eq!(multi.w, textarea.w - EDIT_PAD_X * 2.0);
     }
 
     #[test]
