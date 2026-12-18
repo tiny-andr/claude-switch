@@ -116,6 +116,22 @@ pub const WARM_HOVER: u32 = 0xFFE9D7BE;
 pub const WARM_ACTIVE: u32 = 0xFFE0CBAE;
 pub const PANEL_SHADOW: u32 = argb(30, 0xFF201914);
 
+/// 主操作「应用」的进行中/成功反馈。进度填充保持足够深，白字全程可读（末端对比度 > 4.5）。
+pub const APPLY_TRACK_DARK: u32 = 0xFF4F3020;
+pub const APPLY_FILL_LEFT: u32 = 0xFF8F4F29;
+pub const APPLY_FILL_RIGHT: u32 = 0xFFAC622E;
+pub const APPLY_GLOW: u32 = 0xFFFFE3B3;
+pub const SUCCESS_BTN: u32 = 0xFF2E7D55;
+
+/// 供应商列表里的「当前配置」标记：浅鼠尾草绿状态底 + 深绿文字，和暖咖色的选中态区分。
+pub const CURRENT_ROW_BG: u32 = 0xFFEFF6EE;
+pub const CURRENT_ROW_BORDER: u32 = 0xFFC7DFCC;
+pub const CURRENT_PILL_BG: u32 = 0xFFDCEFE1;
+pub const CURRENT_PILL_BORDER: u32 = 0xFFBEDDCA;
+pub const CURRENT_AVATAR_BG: u32 = 0xFFD9EEE0;
+pub const CURRENT_TEXT: u32 = 0xFF235E42;
+pub const CURRENT_DOT: u32 = 0xFF2E9166;
+
 pub const ON_DARK_SOFT: u32 = argb(150, 0xFFFFFDF8);
 
 /// 逻辑字号（CSS px）。

@@ -67,24 +67,23 @@ pub fn paint_modal(c: &mut Canvas, vm: &ModalVm, g: &ModalGeometry, hover: Optio
     let inner_w = p.w - 52.0;
     c.text(
         &vm.title,
-        Rect::new(inner_x, g.title_y, inner_w, 28.0),
-        Font::new(Family::Body, 20.0, Weight::Semibold),
+        Rect::new(inner_x, g.title_y, inner_w, MODAL_TITLE_LH),
+        Font::new(Family::Body, MODAL_TITLE_PX, Weight::Semibold),
         FG,
         HAlign::Left,
         VAlign::Top,
     );
-    let msg_h = (g.button_rects.first().map(|r| r.y).unwrap_or(p.bottom()) - 22.0) - g.message_y;
-    // 注意：`paragraph` 的 `max_lines == 0` 表示一行都不画；这里必须按可用高度换算上限。
-    let msg_max_lines = (msg_h / 24.5).floor().max(1.0) as usize;
+    // 提示正文必须完整可读：不按固定行数截断，也不追加省略号。面板高度由 modal_layout 的
+    // 保守估行预留（中文字符与 ASCII 都留有余量），实际折行由 Canvas 按真实字宽完成。
     c.paragraph(
         &vm.message,
         inner_x,
         g.message_y,
         inner_w,
-        Font::new(Family::Body, 14.0, Weight::Regular),
+        Font::new(Family::Body, MODAL_BODY_PX, Weight::Regular),
         FG2,
-        24.5,
-        msg_max_lines,
+        MODAL_BODY_LH,
+        usize::MAX,
     );
     for (i, b) in vm.buttons.iter().enumerate() {
         let Some(r) = g.button_rects.get(i) else { continue };

@@ -62,14 +62,14 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::Graphics::GdiPlus::{
     GdipAddPathArc, GdipAddPathEllipse, GdipAddPathLine, GdipClosePathFigure, GdipCreateFromHDC,
-    GdipCreatePath, GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics,
+    GdipCreateLineBrush, GdipCreatePath, GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics,
     GdipDeletePath, GdipDeletePen, GdipDrawLine, GdipDrawLines, GdipDrawPath, GdipFillPath,
     GdipFillPolygon, GdipFillRectangleI, GdipFlush, GdipRestoreGraphics, GdipSaveGraphics,
-    GdipSetClipPath, GdipSetClipRectI, GdipSetPenDashStyle, GdipSetPenEndCap,
+    GdipSetClipPath, GdipSetClipRectI, GdipSetLinePresetBlend, GdipSetPenDashStyle, GdipSetPenEndCap,
     GdipSetPenLineJoin, GdipSetPenStartCap, GdipSetPixelOffsetMode, GdipSetSmoothingMode,
-    GdiplusStartup, GdiplusStartupInput, GpBrush, GpGraphics, GpPath, GpPen, GpSolidFill,
+    GdiplusStartup, GdiplusStartupInput, GpBrush, GpGraphics, GpLineGradient, GpPath, GpPen, GpSolidFill,
     CombineModeIntersect, DashStyleSolid, FillModeAlternate, FillModeWinding, FlushIntentionSync,
-    LineCapRound, LineJoinRound, PixelOffsetModeHalf, PointF, SmoothingModeAntiAlias, UnitPixel,
+    LineCapRound, LineJoinRound, PixelOffsetModeHalf, PointF, SmoothingModeAntiAlias, UnitPixel, WrapModeTile,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -759,6 +759,50 @@ impl Canvas {
             unsafe {
                 let _ = GdipFillRectangleI(self.graphics, brush.as_ptr(), left, top, w, h);
             }
+        }
+    }
+
+    /// 在矩形内填充水平线性渐变。`stops` 为 `(位置 0..=1, ARGB 颜色)`，位置递增；
+    /// 两个色标是普通两色渐变，更多色标用 GDI+ preset blend 一次栅格化，避免用许多细条模拟
+    /// 半透明光带时在 DPI 取整边界出现摩尔纹。调用方的裁剪区（如按钮圆角）照常生效。
+    pub fn fill_horizontal_gradient(&mut self, r: Rect, stops: &[(f32, u32)]) {
+        if !(r.w > 0.0) || !(r.h > 0.0) || stops.is_empty() {
+            return;
+        }
+        let (left, top, right, bottom) = rect_edges(r, self.scale);
+        let w = right - left;
+        let h = bottom - top;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        if stops.len() == 1 {
+            self.fill_rect(r, stops[0].1);
+            return;
+        }
+        let colors: Vec<u32> = stops.iter().map(|s| s.1).collect();
+        let positions: Vec<f32> = stops.iter().map(|s| s.0.clamp(0.0, 1.0)).collect();
+        let p1 = PointF { X: to_dev_f(r.x, self.scale), Y: to_dev_f(r.y, self.scale) };
+        let p2 = PointF { X: to_dev_f(r.x + r.w, self.scale), Y: p1.Y };
+        let mut brush: *mut GpLineGradient = null_mut();
+        let status = unsafe {
+            GdipCreateLineBrush(
+                &p1,
+                &p2,
+                colors[0],
+                colors[colors.len() - 1],
+                WrapModeTile,
+                &mut brush,
+            )
+        };
+        if status != 0 || brush.is_null() {
+            return;
+        }
+        unsafe {
+            if colors.len() > 2 {
+                let _ = GdipSetLinePresetBlend(brush, colors.as_ptr(), positions.as_ptr(), colors.len() as i32);
+            }
+            let _ = GdipFillRectangleI(self.graphics, brush as *mut GpBrush, left, top, w, h);
+            let _ = GdipDeleteBrush(brush as *mut GpBrush);
         }
     }
 
@@ -1887,6 +1931,50 @@ mod tests {
         assert_eq!(s.dib.pixel(19, 19), 0xFF00FF00);
         assert_eq!(s.dib.pixel(9, 10), 0xFFFFFFFF);
         assert_eq!(s.dib.pixel(20, 19), 0xFFFFFFFF);
+    }
+
+    #[test]
+    fn horizontal_gradient_interpolates_colors_and_alpha_smoothly() {
+        let _lk = lock();
+        // 两色渐变：左端近黑、右端近白，中间为过渡；每个像素铺满整个矩形高度。
+        let mut c = Canvas::new(100, 12, 1.0);
+        c.clear(0xFF000000);
+        c.fill_horizontal_gradient(
+            Rect::new(0.0, 0.0, 100.0, 12.0),
+            &[(0.0, 0xFF101010), (1.0, 0xFFF0F0F0)],
+        );
+        let left = c.dib.pixel(1, 6) & 0xFF;
+        let mid = c.dib.pixel(50, 6) & 0xFF;
+        let right = c.dib.pixel(98, 6) & 0xFF;
+        assert!(left < 40 && (100..=150).contains(&mid) && right > 215, "left={left} mid={mid} right={right}");
+        assert_eq!(c.dib.pixel(50, 0) & 0xFF, mid);
+
+        // 多色标 + 真实 alpha：透明→半透明红→透明的钟形光带叠在白底上，中心最红、两端不变；
+        // 相邻采样单调变化，证明是一条平滑渐变而非分离的细条。
+        let mut d = Canvas::new(96, 12, 1.0);
+        d.clear(0xFFFFFFFF);
+        let mut stops = Vec::new();
+        for i in 0..=24 {
+            let t = i as f32 / 24.0;
+            let a = (128.0 * (std::f32::consts::PI * t).sin()).round() as u8;
+            stops.push((t, ((a as u32) << 24) | 0x00FF_0000));
+        }
+        d.fill_horizontal_gradient(Rect::new(0.0, 0.0, 96.0, 12.0), &stops);
+        let edge_l = d.dib.pixel(0, 6);
+        let edge_r = d.dib.pixel(95, 6);
+        // 端点 alpha≈0：只允许 GDI+ 在像素中心采样的 1~2 级亚像素余量，底色必须仍是白。
+        assert_near(edge_l, 255, 255, 255, 3);
+        assert_near(edge_r, 255, 255, 255, 3);
+        let center = d.dib.pixel(48, 6);
+        let (r, g, b) = rgb_of(center);
+        assert_eq!(r, 255);
+        assert!((122..=132).contains(&g) && (122..=132).contains(&b), "center={center:#010x}");
+        let mut prev_g = 255;
+        for x in 0..=48 {
+            let g = rgb_of(d.dib.pixel(x, 6)).1;
+            assert!(g <= prev_g, "x={x}: g rose from {prev_g} to {g}");
+            prev_g = g;
+        }
     }
 
     #[test]

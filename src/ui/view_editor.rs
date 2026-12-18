@@ -1051,9 +1051,10 @@ mod tests {
             assert!(g.fetch_btn.bottom() <= g.fetch_aside.bottom() + 0.01);
             if let Some(sr) = g.fetch_status {
                 assert!(sr.x >= g.fetch_aside.x - 0.01 && sr.right() <= g.fetch_aside.right() + 0.01);
-                // 状态 rect 的高度含 13px 余量（图标 + 行距留白），因此 rect 底边允许与说明
-                // rect 顶边有至多 1px 的几何重叠；真正绘制的文本底边必须停在说明区上方。
-                assert!(sr.bottom() <= g.aside_caption.y + 1.01, "{w}×{h}: 状态 rect 溢出到说明区");
+                // 状态 rect 只包文字行高，与底部说明之间另有显式间距；不再靠 rect 偷偷
+                // 含留白来容纳字形，长状态的截断只发生在 aside 内部，不会压住按钮或说明。
+                assert!(sr.bottom() <= g.aside_caption.y + 0.01, "{w}×{h}: 状态 rect 溢出到说明区");
+                assert!(sr.y >= g.fetch_btn.bottom() + 0.01);
                 let lines = max_lines_for_height(sr.h, 21.84);
                 let text_bottom = sr.y + lines as f32 * 21.84;
                 assert!(text_bottom <= g.aside_caption.y + 0.01, "{w}×{h}: 状态文本溢出到说明区");
@@ -1063,9 +1064,12 @@ mod tests {
             assert!(g.aside_caption.bottom() <= g.fetch_aside.bottom() + 0.01);
             assert!(g.fetch_aside.right() <= g.models.x + 0.01 || g.models.right() <= g.fetch_aside.x + 0.01);
 
-            // 滚到底部（footer 与 aside 底部进入视口）再画一遍，仍不 panic。
+            // 即使极端长文案，动态截短后整卡仍在视口内；传入任意历史滚动量也被钳为 0。
             let g_end = paint_offscreen(w, h, 1.0, &vm, 1.0e9);
-            assert!(g_end.scroll > 0.0, "{w}×{h}: 长内容应可滚动");
+            assert_eq!(g_end.scroll, 0.0, "{w}×{h}: 编辑页固定版式不应保留滚动偏移");
+            assert!(g_end.footer.bottom() <= h + 0.01, "{w}×{h}: footer 必须留在视口内");
+            assert!(g_end.aside_caption.bottom() <= h + 0.01 && g_end.fetch_btn.bottom() <= h + 0.01);
+            assert!(g_end.save_btn.bottom() <= h + 0.01 && g_end.cancel_btn.bottom() <= h + 0.01);
             assert!(g_end.footer.y < g_end.footer.y + g_end.footer.h);
         }
     }
@@ -1156,7 +1160,7 @@ mod tests {
         // 几何低估而提前出现省略号（测量高度 <= 几何预留高度）；左列三节说明不截断，
         // 另行确认其完整高度仍落在各自 section 内、不碰下一节。
         let mut issues: Vec<String> = Vec::new();
-        for (w, h) in [(1252.0f32, 920.0f32), (1920.0, 1040.0), (960.0, 700.0)] {
+        for (w, h) in [(1000.0f32, 720.0f32), (1252.0, 920.0), (1920.0, 1040.0), (960.0, 700.0)] {
             let vm = sample_vm();
             let g = EditorGeometry::new(w, h, &vm, 0.0);
             let mut c = Canvas::new(w as i32, h as i32, 1.0);
@@ -1222,11 +1226,9 @@ mod tests {
                     body(13.0, Weight::Regular),
                     21.84,
                 );
-                if need > sr.h - 13.0 + 0.01 {
-                    issues.push(format!(
-                        "{w}×{h}: 状态需要 {need}，预留 {}",
-                        sr.h - 13.0
-                    ));
+                // 状态 rect 现在只包住文字实际行高，图标/行距间隙由几何在 rect 上方留出。
+                if need > sr.h + 0.01 {
+                    issues.push(format!("{w}×{h}: 状态需要 {need}，预留 {}", sr.h));
                 }
             }
             let cap = g.aside_caption;

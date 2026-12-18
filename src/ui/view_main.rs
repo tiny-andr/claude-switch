@@ -10,7 +10,7 @@ use super::icons::{self, Icon};
 use super::paint::{self, Canvas, Family, Font, HAlign, VAlign, Weight};
 use super::theme::*;
 use super::view::{
-    hero_stacked, ButtonStyle, DetailsVm, Focus, Hit, MainGeometry, MainVm, ProviderRowVm, Tone,
+    hero_stacked, ApplyVisual, ButtonStyle, DetailsVm, Focus, Hit, MainGeometry, MainVm, ProviderRowVm, Tone,
     HERO_DETAIL_GAP, HERO_DETAIL_LABEL_W, HERO_DETAIL_ROW_H, HERO_DETAIL_VALUE_GAP, HERO_EYEBROW_H,
     HERO_SLOTS_LABEL_W, HERO_SLOT_H, HERO_SLOTS_TOP_GAP,
 };
@@ -289,81 +289,58 @@ fn badge_palette(tone: Tone) -> (u32, u32, u32, u32, u32) {
     }
 }
 
-/// 应用内细工具条：只画会话守护徽章 + 刷新按钮。
+/// Hero eyebrow 行右侧的「刷新」按钮（深咖底上的半透明暖光胶囊）。
 ///
-/// OS 标题栏是唯一标题，这里不再画品牌标记/名称/副标题，也不填充整条背景：
-/// 主界面坐在 `paint_page_background` 上，编辑页也复用本函数（背景由调用方先画好）。
-pub fn paint_topbar(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
-    // ---- 会话守护徽章 ----
-    let badge = g.session_badge;
-    if badge.w > 4.0 && badge.h > 4.0 {
-        let (dot, bg, bd, tc, halo) = badge_palette(vm.guard_tone);
-        let br = badge.h / 2.0;
-        c.fill_round_rect(badge, br, bg);
-        c.stroke_round_rect(badge, br, bd, 1.0);
-        let f = Font::new(Family::Body, 13.0, Weight::Medium);
-        let tw = c.text_width(&vm.guard_badge, f);
-        let pad_x = 12.0f32;
-        let dot_d = 8.0f32;
-        let gap = 8.0f32;
-        let avail_w = (badge.w - pad_x * 2.0).max(0.0);
-        let content_w = dot_d + gap + tw;
-        let start = badge.x + pad_x + ((avail_w - content_w) / 2.0).max(0.0);
-        let dcx = start + dot_d / 2.0;
-        let dcy = badge.cy();
-        c.fill_circle(dcx, dcy, 8.0, halo);
-        c.fill_circle(dcx, dcy, 4.0, dot);
-        let text_x = start + dot_d + gap;
-        let avail = (badge.right() - pad_x - text_x).max(0.0);
-        if avail > 1.0 {
-            let tr = Rect::new(text_x, badge.y, avail, badge.h);
-            if tw <= avail + 0.25 {
-                c.text(&vm.guard_badge, tr, f, tc, HAlign::Left, VAlign::Middle);
-            } else {
-                c.text_ellipsis(&vm.guard_badge, tr, f, tc, HAlign::Left, VAlign::Middle);
-            }
-        }
-    }
-
-    // ---- 刷新按钮 ----
-    paint_refresh_button(c, vm, g);
-}
-
+/// 会话状态徽标已从标题栏移除；刷新按钮挪到「当前 Claude 配置 · 只读」之后。
+/// 颜色直接叠在深色 Hero 上：常态用很轻的磨砂提亮 + 暖白文字；悬停/按下逐级提亮；
+/// Key 检测期间显示旋转指示并禁用；应用写入期间随其他操作锁定变暗。
 fn paint_refresh_button(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
     let r = g.refresh_btn;
+    if r.w <= 1.0 || r.h <= 1.0 {
+        return;
+    }
     const FONT_SIZE: f32 = 13.0;
     const ICON_SIZE: f32 = 16.0;
     const GAP: f32 = 6.0;
-    const PAD_X: f32 = 12.0;
+    const PAD_X: f32 = 11.0;
     let label_font = Font::new(Family::Body, FONT_SIZE, Weight::Medium);
-    // 高 30 的胶囊：圆角取高度一半；颜色/hover/pressed/focus/disabled 仍由 draw_button 统一处理。
-    let radius = (r.h / 2.0).max(0.0);
-    let mut st = BtnState::under(BG);
-    // 设计稿：检测期间刷新按钮 disabled，图标位换成旋转反馈（文案保持「刷新」）。
-    st.disabled = !vm.enabled.refresh || vm.checking;
-    st.hover = vm.hover == Some(Hit::Refresh) && !st.disabled;
-    st.pressed = vm.pressed == Some(Hit::Refresh) && !st.disabled;
-    st.focused = vm.focus == Some(Focus::Refresh);
-    if vm.checking {
-        // 检测期间不可刷新：保留 Outline 底；宽度足够时图标位换 spinner、文案仍「刷新」。
-        let tw = c.text_width("刷新", label_font);
-        let gap = GAP;
-        let slot = ICON_SIZE;
-        let content_w = slot + gap + tw;
-        if r.w >= content_w + 2.0 * (PAD_X - 1.0) {
-            draw_button(c, r, ButtonStyle::Outline, None, "", FONT_SIZE, slot, gap, PAD_X, radius, &st);
-            let col = if st.disabled { apply_opacity(FG, BG, 0.42) } else { FG };
-            let start_x = r.x + (PAD_X - 1.0).max((r.w - content_w) / 2.0);
-            let sr = Rect::new(start_x, r.cy() - slot / 2.0, slot, slot);
-            icons::draw_spinner(c, sr, col, 1.8, vm.spin_angle);
-            let tr = Rect::new(start_x + slot + gap, r.y, tw + 4.0, r.h);
-            c.text("刷新", tr, label_font, col, HAlign::Left, VAlign::Middle);
-        } else {
-            st.hide_icon = true;
-            draw_button(c, r, ButtonStyle::Outline, Some(Icon::Refresh), "刷新", FONT_SIZE, slot, gap, PAD_X, radius, &st);
-        }
+    let radius = r.h / 2.0;
+    let checking = vm.checking;
+    let enabled = vm.enabled.refresh && !checking;
+    let hover = enabled && vm.hover == Some(Hit::Refresh);
+    let pressed = enabled && vm.pressed == Some(Hit::Refresh);
+
+    let (bg, border, fg) = if checking {
+        // 检测中：刷新动作不可用，但保留可见的旋转反馈。
+        (on_dark(13), on_dark(46), 0xFFD9D0C6)
+    } else if !vm.enabled.refresh {
+        (on_dark(8), on_dark(24), 0xFF9D938A)
+    } else if pressed {
+        (on_dark(50), on_dark(112), HERO_TEXT)
+    } else if hover {
+        (on_dark(34), on_dark(92), HERO_TEXT)
     } else {
-        draw_button(c, r, ButtonStyle::Outline, Some(Icon::Refresh), "刷新", FONT_SIZE, ICON_SIZE, GAP, PAD_X, radius, &st);
+        (on_dark(19), on_dark(58), 0xFFF3ECE3)
+    };
+    c.fill_round_rect(r, radius, bg);
+    c.stroke_round_rect(r, radius, border, 1.0);
+
+    let label = "刷新";
+    let tw = c.text_width(label, label_font);
+    let content_w = ICON_SIZE + GAP + tw;
+    let start_x = r.x + (PAD_X - 1.0).max((r.w - content_w) / 2.0);
+    if checking {
+        let sr = Rect::new(start_x, r.cy() - ICON_SIZE / 2.0, ICON_SIZE, ICON_SIZE);
+        icons::draw_spinner(c, sr, 0xFFF0D9C1, 1.8, vm.spin_angle);
+    } else {
+        let ir = Rect::new(start_x, r.cy() - ICON_SIZE / 2.0, ICON_SIZE, ICON_SIZE);
+        icons::draw(c, Icon::Refresh, ir, fg, 1.8);
+    }
+    let tr = Rect::new(start_x + ICON_SIZE + GAP, r.y, tw + 4.0, r.h);
+    c.text(label, tr, label_font, fg, HAlign::Left, VAlign::Middle);
+    if vm.focus == Some(Focus::Refresh) && enabled {
+        // 深咖底上用暖金浅色焦点环，保持清晰又不突兀。
+        draw_focus_ring(c, r, radius, argb(190, 0xFFF4D8A8));
     }
 }
 
@@ -391,6 +368,9 @@ fn paint_hero_content(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
     c.fill_round_rect(pill, pill_h / 2.0, on_dark(20));
     c.stroke_round_rect(pill, pill_h / 2.0, on_dark(61), 1.0);
     tracked_line(c, "只读", pill.x + 8.5, pill.y, pill.h, pill_font, on_dark(215), 0.8);
+
+    // 刷新按钮紧跟在只读胶囊右侧，位于同一条 eyebrow 行上。
+    paint_refresh_button(c, vm, g);
 
     // ---- 可选槽位提示条（未完成写入等警告） ----
     if let (Some(r), Some(warning)) = (g.hero_warning, vm.hero.warning.as_deref()) {
@@ -739,77 +719,134 @@ fn paint_providers(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
 
 fn paint_provider_row(c: &mut Canvas, vm: &MainVm, i: usize, p: &ProviderRowVm, row: Rect) {
     let selected = vm.selected_provider == Some(i);
+    let current = p.current;
     // 设计稿 .provider-row:disabled { opacity: .42 }，检测期间整行禁用（含悬停/按下态）。
     let disabled = vm.checking;
     let dim = |col: u32| -> u32 { if disabled { apply_opacity(col, SURFACE, 0.42) } else { col } };
     let hover = !disabled && !selected && vm.hover == Some(Hit::ProviderRow(i));
     let pressed = !disabled && vm.pressed == Some(Hit::ProviderRow(i));
 
-    // 行底：36px 行内居中放 34px 高的圆角底（radius 10），比旧 60px 两行布局紧凑得多。
-    let bg_r = Rect::new(row.x, row.cy() - 17.0, row.w, 34.0);
+    // 两行内容（名称 + 次要信息/当前配置胶囊）居中放在 42px 高的圆角底里。
+    // 选中态是暖咖色；当前配置是独立的浅鼠尾草绿状态，两者重叠时保持选中暖底 + 绿色胶囊。
+    let bg_r = Rect::new(row.x, row.cy() - 21.0, row.w, 42.0);
     if selected {
         let bg = if pressed { mix(0xFFE0CBAE, SURFACE_WARM, 150) } else { SURFACE_WARM };
-        c.fill_round_rect(bg_r, 10.0, dim(bg));
-        c.stroke_round_rect(bg_r, 10.0, dim(BORDER), 1.0);
+        c.fill_round_rect(bg_r, 11.0, dim(bg));
+        c.stroke_round_rect(bg_r, 11.0, dim(BORDER), 1.0);
+    } else if current {
+        let bg = if pressed {
+            mix(CURRENT_ROW_BORDER, CURRENT_ROW_BG, 170)
+        } else if hover {
+            mix(CURRENT_ROW_BORDER, CURRENT_ROW_BG, 86)
+        } else {
+            CURRENT_ROW_BG
+        };
+        c.fill_round_rect(bg_r, 11.0, dim(bg));
+        c.stroke_round_rect(bg_r, 11.0, dim(CURRENT_ROW_BORDER), 1.0);
     } else if pressed {
-        c.fill_round_rect(bg_r, 10.0, dim(mix(0xFFE0CBAE, SURFACE, 160)));
+        c.fill_round_rect(bg_r, 11.0, dim(mix(0xFFE0CBAE, SURFACE, 160)));
     } else if hover {
-        c.fill_round_rect(bg_r, 10.0, dim(mix(SURFACE_WARM, SURFACE, 140)));
+        c.fill_round_rect(bg_r, 11.0, dim(mix(SURFACE_WARM, SURFACE, 140)));
     }
 
-    // monogram 22×22，圆角 7（保留原配色：选中深咖底反白字，未选中奶油底 + FG2 字）。
-    let av = Rect::new(row.x + 8.0, row.cy() - 11.0, 22.0, 22.0);
+    // monogram 26×26，圆角 8：选中深咖底反白字；当前配置用淡绿底 + 深绿字；其余奶油底。
+    let av = Rect::new(row.x + 8.0, row.cy() - 13.0, 26.0, 26.0);
     if selected {
-        c.fill_round_rect(av, 7.0, dim(FG));
-        c.stroke_round_rect(av, 7.0, dim(FG), 1.0);
+        c.fill_round_rect(av, 8.0, dim(FG));
+        c.stroke_round_rect(av, 8.0, dim(FG), 1.0);
+    } else if current {
+        c.fill_round_rect(av, 8.0, dim(CURRENT_AVATAR_BG));
+        c.stroke_round_rect(av, 8.0, dim(CURRENT_PILL_BORDER), 1.0);
     } else {
-        c.fill_round_rect(av, 7.0, dim(BG));
-        c.stroke_round_rect(av, 7.0, dim(BORDER_SOFT), 1.0);
+        c.fill_round_rect(av, 8.0, dim(BG));
+        c.stroke_round_rect(av, 8.0, dim(BORDER_SOFT), 1.0);
     }
     if !p.initial.is_empty() {
-        let f_av = Font::new(Family::Body, 11.0, Weight::Medium);
-        let color = dim(if selected { SURFACE } else { FG2 });
+        let f_av = Font::new(Family::Body, 12.0, Weight::Medium);
+        let color = dim(if selected {
+            SURFACE
+        } else if current {
+            CURRENT_TEXT
+        } else {
+            FG2
+        });
         let mut ar = av;
         ar.y -= 0.5;
         c.text(&p.initial, ar, f_av, color, HAlign::Center, VAlign::Middle);
     }
 
-    // 单行：名称 13px semibold 在 monogram 右侧 8px；右侧 11px muted 的「N 个模型」，
-    // 行宽不够时优先保证名称可读（省略 meta）；最右是 16px 选中指示。
     let cy = row.cy();
-    let check_cx = bg_r.right() - 9.0 - 8.0;
+    let check_cx = bg_r.right() - 17.0;
     let check_d = 16.0f32;
-    let text_x = av.right() + 8.0;
+    let text_x = av.right() + 9.0;
     let text_right = check_cx - check_d / 2.0 - 8.0;
     let avail = (text_right - text_x).max(0.0);
 
-    let f_name = Font::new(Family::Body, 13.0, Weight::Regular);
-    let f_meta = Font::new(Family::Body, 11.0, Weight::Regular);
-    let meta_text = p.meta.as_str();
-    let meta_w = if meta_text.is_empty() { 0.0 } else { c.text_width(meta_text, f_meta) };
-    // 13px semibold 的常见供应商名（如「MiniMax 官方」）约需 94px；低于此宽度时
-    // 宁可不画「N 个模型」，把整段行宽让给名称，避免默认窗口里名称被截成「MiniMax…」。
-    const NAME_MIN_W: f32 = 100.0;
-    const META_GAP: f32 = 8.0;
-    let show_meta = !meta_text.is_empty() && avail >= meta_w + META_GAP + NAME_MIN_W;
-    let name_w = if show_meta { (avail - meta_w - META_GAP).max(0.0) } else { avail };
-    if name_w > 0.0 {
-        let name_r = Rect::new(text_x, bg_r.y, name_w, bg_r.h);
-        c.text_ellipsis(&p.name, name_r, f_name, dim(FG), HAlign::Left, VAlign::Middle);
+    // 第一行：供应商名称。次要信息移到第二行后，名称独占全部可用宽度，不再和数量互相挤压。
+    if avail > 1.0 {
+        let name_r = Rect::new(text_x, bg_r.y + 3.0, avail, 18.0);
+        c.text_ellipsis(
+            &p.name,
+            name_r,
+            Font::new(Family::Body, 13.0, Weight::Regular),
+            dim(FG),
+            HAlign::Left,
+            VAlign::Middle,
+        );
     }
-    if show_meta {
+
+    // 第二行：当前配置显示绿色状态胶囊；其他行保留中性的模型数量说明。
+    let sub_y = bg_r.y + 21.5;
+    if current {
+        let label = "当前配置";
+        let f = Font::new(Family::Body, 11.0, Weight::Medium);
+        let tw = c.text_width(label, f);
+        let pad_l = 8.0f32;
+        let dot_d = 5.0f32;
+        let gap = 4.0f32;
+        let pad_r = 9.0f32;
+        let pill_w = pad_l + dot_d + gap + tw + pad_r;
+        if avail >= pill_w {
+            let pill = Rect::new(text_x, sub_y, pill_w, 18.0);
+            c.fill_round_rect(pill, 9.0, dim(CURRENT_PILL_BG));
+            c.stroke_round_rect(pill, 9.0, dim(CURRENT_PILL_BORDER), 1.0);
+            let dot_cx = pill.x + pad_l + dot_d / 2.0;
+            c.fill_circle(dot_cx, pill.cy(), dot_d / 2.0, dim(CURRENT_DOT));
+            let tr = Rect::new(
+                pill.x + pad_l + dot_d + gap,
+                pill.y,
+                tw + 2.0,
+                pill.h,
+            );
+            c.text(label, tr, f, dim(CURRENT_TEXT), HAlign::Left, VAlign::Middle);
+        }
+    } else if !p.meta.is_empty() && avail > 1.0 {
         let meta_color = if selected || hover || pressed { FG2 } else { MUTED };
-        let meta_r = Rect::new(text_right - meta_w, bg_r.y, meta_w, bg_r.h);
-        c.text_ellipsis(meta_text, meta_r, f_meta, dim(meta_color), HAlign::Right, VAlign::Middle);
+        let meta_r = Rect::new(text_x, sub_y, avail, 15.0);
+        c.text_ellipsis(
+            &p.meta,
+            meta_r,
+            Font::new(Family::Body, 11.0, Weight::Regular),
+            dim(meta_color),
+            HAlign::Left,
+            VAlign::Middle,
+        );
     }
 
     // 右端 16px 选中指示：实心圆 + 反白 check / 未选中细描边圆环。
+    // 它只表示「当前正在查看/选中的供应商」，当前配置由左侧绿色胶囊单独表达。
     if selected {
         c.fill_circle(check_cx, cy, 8.0, dim(FG));
         let cr = Rect::new(check_cx - 5.0, cy - 5.0, 10.0, 10.0);
         icons::draw(c, Icon::Check, cr, dim(0xFFFFFFFF), 2.2);
     } else {
-        let ring = if hover || pressed { MUTED } else { BORDER };
+        let ring = if hover || pressed {
+            MUTED
+        } else if current {
+            CURRENT_PILL_BORDER
+        } else {
+            BORDER
+        };
         c.stroke_circle(check_cx, cy, 7.25, dim(ring), 1.5);
     }
 }
@@ -1276,7 +1313,14 @@ fn paint_test_button(c: &mut Canvas, vm: &MainVm, g: &MainGeometry, d_bg: u32) {
 }
 
 fn paint_apply_button(c: &mut Canvas, vm: &MainVm, g: &MainGeometry, d_bg: u32) {
-    let r = g.apply_btn;
+    match vm.apply_view {
+        ApplyVisual::Running { progress, sheen } => paint_apply_progress(c, g.apply_btn, progress, sheen),
+        ApplyVisual::Success => paint_apply_success(c, g.apply_btn),
+        ApplyVisual::Idle => paint_apply_idle(c, vm, g.apply_btn, d_bg),
+    }
+}
+
+fn paint_apply_idle(c: &mut Canvas, vm: &MainVm, r: Rect, d_bg: u32) {
     // 设计稿：checking || !hasProvider || !hasModel 时应用按钮禁用（透明 .42、无柔影）。
     let disabled = !vm.enabled.apply || vm.checking;
     let pressed = !disabled && vm.pressed == Some(Hit::Apply);
@@ -1327,6 +1371,112 @@ fn paint_apply_button(c: &mut Canvas, vm: &MainVm, g: &MainGeometry, d_bg: u32) 
     if focused {
         draw_focus_ring(c, r, radius, 0x991C5F8A);
     }
+}
+
+/// 进行中的主按钮：深咖底，进度从左侧圆角边界向右填充成暖琥珀色。
+///
+/// 光效只做两层且刻意很轻：填充前沿的柔和亮尖（高斯衰减），以及一条低透明度暖白高光
+/// 沿着已填充区域缓慢扫过。全部绘制都裁剪在按钮自身的 16px 圆角内；末尾仍保持白字可读。
+fn paint_apply_progress(c: &mut Canvas, r: Rect, progress: f32, sheen: f32) {
+    let radius = 16.0f32;
+    let p = if progress.is_finite() { progress.clamp(0.0, 1.0) } else { 0.0 };
+    // 与主按钮同源的柔和落影，让“深色轨道”仍像同一枚按钮而不是一条普通进度条。
+    for &(dy, inset, a) in &[(6.0, 6.0, 22u8), (11.0, 10.0, 15), (16.0, 14.0, 8)] {
+        let s = Rect::new(r.x + inset, r.y + dy, r.w - 2.0 * inset, r.h);
+        c.fill_round_rect(s, (radius - inset * 0.25).max(8.0), argb(a, ACCENT));
+    }
+    c.fill_round_rect(r, radius, APPLY_TRACK_DARK);
+
+    c.push_round_clip(r, radius);
+
+    // ---- 进度填充：沿整条按钮宽度从左到右的暖琥珀线性渐变，裁到已完成的宽度 ----
+    let fill_w = r.w * p;
+    if fill_w > 0.01 {
+        c.push_clip(Rect::new(r.x, r.y, fill_w, r.h));
+        c.fill_horizontal_gradient(r, &[(0.0, APPLY_FILL_LEFT), (1.0, APPLY_FILL_RIGHT)]);
+        c.pop_clip();
+    }
+
+    // ---- 前沿柔光：GDI+ 多色标渐变一次成形，高斯衰减平滑无条带 ----
+    if fill_w > 0.02 {
+        let tip_x = r.x + fill_w;
+        // 向已填充一侧的回光（在琥珀填充上提亮），18px 内按 sigma=6 高斯衰减。
+        const TRAIL_W: f32 = 18.0;
+        let mut stops = Vec::with_capacity(19);
+        for i in 0..=18 {
+            let d = TRAIL_W - i as f32;
+            let a = 32.0 * (-(d * d) / (2.0 * 6.0 * 6.0)).exp();
+            stops.push((i as f32 / 18.0, argb(a.round().clamp(0.0, 255.0) as u8, APPLY_GLOW)));
+        }
+        c.fill_horizontal_gradient(Rect::new(tip_x - TRAIL_W, r.y, TRAIL_W, r.h), &stops);
+        // 向未填充一侧的轻微溢光（落在深底上），8px 内更快衰减，避免像第二条进度。
+        const AHEAD_W: f32 = 8.0;
+        let mut ahead = Vec::with_capacity(9);
+        for i in 0..=8 {
+            let d = i as f32;
+            let a = 30.0 * (-(d * d) / (2.0 * 2.5 * 2.5)).exp();
+            ahead.push((i as f32 / 8.0, argb(a.round().clamp(0.0, 255.0) as u8, APPLY_GLOW)));
+        }
+        c.fill_horizontal_gradient(Rect::new(tip_x, r.y, AHEAD_W, r.h), &ahead);
+    }
+
+    // ---- 缓慢流光：一条很淡的暖白高光带只扫过已填充部分 ----
+    if fill_w > 0.5 {
+        let phase = if sheen.is_finite() { sheen.rem_euclid(1.0) } else { 0.0 };
+        const BAND_W: f32 = 64.0;
+        let band_left = r.x - BAND_W + (r.w + BAND_W * 2.0) * phase;
+        if band_left < r.x + fill_w && band_left + BAND_W > r.x {
+            // sin 包络在两端平滑归零，峰值只有约 8% 的暖白；一次渐变绘制，无细条接缝。
+            const N: usize = 24;
+            let mut stops = Vec::with_capacity(N + 1);
+            for i in 0..=N {
+                let t = i as f32 / N as f32;
+                let a = 21.0 * (std::f32::consts::PI * t).sin();
+                stops.push((t, argb(a.round().clamp(0.0, 255.0) as u8, 0xFFFFF1DD)));
+            }
+            c.push_clip(Rect::new(r.x, r.y, fill_w, r.h));
+            c.fill_horizontal_gradient(Rect::new(band_left, r.y, BAND_W, r.h), &stops);
+            c.pop_clip();
+        }
+    }
+
+    c.pop_clip();
+
+    // 文案保持原动作名称：按钮形状和文字不变，改变的是它自身的底色与光效。
+    let f = Font::new(Family::Body, 14.0, Weight::Medium);
+    let text = "应用所选模型到 Claude";
+    let tw = c.text_width(text, f);
+    let gap = 8.0f32;
+    let arrow_w = 18.0f32;
+    let content_w = tw + gap + arrow_w;
+    let pad_x = 20.0f32;
+    let start_x = r.x + (pad_x - 1.0).max((r.w - content_w) / 2.0);
+    let tr = Rect::new(start_x, r.y, tw + 4.0, r.h);
+    c.text(text, tr, f, ACCENT_ON, HAlign::Left, VAlign::Middle);
+    let ar = Rect::new(start_x + tw + gap, r.cy() - arrow_w / 2.0, arrow_w, arrow_w);
+    icons::draw(c, Icon::ArrowRight, ar, ACCENT_ON, 1.9);
+}
+
+/// 应用成功的最终反馈：整枚按钮变为绿色，保留温和的绿色落影与白色勾选 +「应用成功」。
+fn paint_apply_success(c: &mut Canvas, r: Rect) {
+    let radius = 16.0f32;
+    for &(dy, inset, a) in &[(6.0, 6.0, 26u8), (11.0, 10.0, 18), (16.0, 14.0, 10)] {
+        let s = Rect::new(r.x + inset, r.y + dy, r.w - 2.0 * inset, r.h);
+        c.fill_round_rect(s, (radius - inset * 0.25).max(8.0), argb(a, SUCCESS_BTN));
+    }
+    c.fill_round_rect(r, radius, SUCCESS_BTN);
+
+    let f = Font::new(Family::Body, 14.0, Weight::Medium);
+    let text = "应用成功";
+    let tw = c.text_width(text, f);
+    let icon = 18.0f32;
+    let gap = 8.0f32;
+    let content_w = icon + gap + tw;
+    let start_x = r.x + ((r.w - content_w) / 2.0).max(12.0);
+    let ir = Rect::new(start_x, r.cy() - icon / 2.0, icon, icon);
+    icons::draw(c, Icon::CheckCircle, ir, ACCENT_ON, 1.9);
+    let tr = Rect::new(start_x + icon + gap, r.y, tw + 4.0, r.h);
+    c.text(text, tr, f, ACCENT_ON, HAlign::Left, VAlign::Middle);
 }
 
 #[cfg(test)]
@@ -1383,6 +1533,8 @@ mod tests {
                 name: (*name).to_string(),
                 initial: name.chars().next().unwrap_or('?').to_string(),
                 meta: format!("{} 个模型", i + 1),
+                // 示例数据里让第一行同时作为「已选中 + 当前配置」，覆盖两种状态叠加的绘制分支。
+                current: i == 0,
             });
         }
         for i in 0..48 {
@@ -1454,15 +1606,28 @@ mod tests {
     }
 
     #[test]
-    fn paint_topbar_is_self_contained_for_editor_overlay() {
-        // 编辑页复用 paint_topbar：工具条只画徽章与按钮，不要求先画主界面、不清整条背景。
+    fn paint_apply_feedback_states_and_hero_refresh_smoke() {
+        // 覆盖进度条的起点、中段、收尾、两种流光相位以及绿色成功态；同时覆盖刷新按钮在
+        // Hero 内 hover / pressed / checking spinner / 应用期间禁用等分支。
         let mut vm = sample_vm();
-        vm.checking = true;
+        for (p, sheen) in [(0.0, 0.0), (0.08, 0.18), (0.47, 0.52), (0.93, 0.88), (1.0, 0.99)] {
+            vm.apply_view = ApplyVisual::Running { progress: p, sheen };
+            vm.enabled.apply = false;
+            render(&vm, 1252, 920, 0.0);
+        }
+        vm.apply_view = ApplyVisual::Success;
+        render(&vm, 1252, 920, 0.0);
+        render(&vm, 1000, 720, 0.0);
+
+        vm.apply_view = ApplyVisual::Idle;
+        vm.enabled = EnabledVm::all_enabled();
+        vm.hover = Some(Hit::Refresh);
         vm.focus = Some(Focus::Refresh);
-        let g = MainGeometry::new(1252.0, 920.0, &vm, 0.0);
-        let mut c = Canvas::new(1252, 80, 1.0);
-        c.clear(BG);
-        paint_topbar(&mut c, &vm, &g);
+        render(&vm, 1252, 920, 0.0);
+        vm.hover = None;
+        vm.pressed = Some(Hit::Refresh);
+        vm.checking = true;
+        render(&vm, 1252, 920, 0.0);
     }
 
 }

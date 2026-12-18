@@ -29,6 +29,94 @@ pub struct ApplyOutcome {
     pub record: Option<SwitchRecord>,
 }
 
+/// 应用到 Claude 的可见阶段。后台线程用它驱动按钮内的进度条；它不是写入百分比的承诺，
+/// 只表示当前进行到哪一步，UI 再据此平滑推进。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ApplyStage {
+    /// 启动后的会话保护检查（含 `claude agents --json` 探测）。
+    CheckingSession = 1,
+    /// 会话空闲，读取并校验当前配置，准备目标字段。
+    Preparing = 2,
+    /// 写前日志已落盘，正在做写入前的第二次会话保护检查。
+    RecheckingSession = 3,
+    /// 正在原子替换 Claude 配置。
+    Writing = 4,
+    /// Claude 配置已写入，正在保存本地历史与清理写前日志。
+    Finalizing = 5,
+    /// 后台任务已经返回（成功或失败）。
+    Done = 6,
+}
+
+impl ApplyStage {
+    pub fn code(self) -> u8 {
+        self as u8
+    }
+}
+
+/// `apply` 失败的类别。UI 只对已确认被会话保护拦下的情况给出面向用户的简短文案，
+/// 其他失败仍保留具体原因，避免错误地声称「未写入」但实际已写入。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplyErrorKind {
+    /// 会话忙碌或无法确认空闲：保护检查在写入 Claude 配置前拒绝了操作。
+    SessionNotIdle,
+    /// 其他错误（参数、配置文件、写前日志、写入或本地历史等）。
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApplyError {
+    pub kind: ApplyErrorKind,
+    pub message: String,
+}
+
+impl ApplyError {
+    pub fn other(message: impl Into<String>) -> Self {
+        Self { kind: ApplyErrorKind::Other, message: message.into() }
+    }
+
+    fn guard(message: String) -> Self {
+        // `guard_check_from_report` 是这些前缀的唯一生产来源；注入的测试 guard 若返回其他
+        // 文案则仍保留为 Other，不误归类成会话保护。
+        let kind = if message.starts_with("检测到 Claude 会话正在回复或执行任务")
+            || message.starts_with("检测到正在运行的 Claude 会话")
+            || message.starts_with("无法确认 Claude 会话是否空闲")
+        {
+            ApplyErrorKind::SessionNotIdle
+        } else {
+            ApplyErrorKind::Other
+        };
+        Self { kind, message }
+    }
+}
+
+impl std::fmt::Display for ApplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ApplyError {}
+
+impl From<String> for ApplyError {
+    fn from(message: String) -> Self {
+        Self::other(message)
+    }
+}
+
+impl From<&str> for ApplyError {
+    fn from(message: &str) -> Self {
+        Self::other(message)
+    }
+}
+
+impl std::ops::Deref for ApplyError {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.message
+    }
+}
+
 /// 集成层核心控制器。
 pub struct AppService {
     settings_path: PathBuf,
@@ -194,40 +282,67 @@ impl AppService {
     /// 把所选供应商的模型应用到 Claude 配置。
     ///
     /// 生产入口：两次 guard 都调用真实 `guard::find_running_claude()`（含官方会话状态探测）。
-    pub fn apply(&mut self, provider_id: u64, model: &str) -> Result<ApplyOutcome, String> {
-        let mut guard_check = real_guard_check;
-        self.apply_with_guard(provider_id, model, &mut guard_check)
+    pub fn apply(&mut self, provider_id: u64, model: &str) -> Result<ApplyOutcome, ApplyError> {
+        self.apply_observed(provider_id, model, &mut |_| {})
     }
 
-    /// 与 `apply` 相同，但接受可注入的 guard 判断（仅用于测试；生产入口不走这里）。
+    /// 与 [`Self::apply`] 相同，并在关键阶段通过 `observer` 报告进度阶段。
+    /// 观察者运行在调用线程上，不能阻塞；UI 用它更新按钮进度条。
+    pub fn apply_observed(
+        &mut self,
+        provider_id: u64,
+        model: &str,
+        observer: &mut dyn FnMut(ApplyStage),
+    ) -> Result<ApplyOutcome, ApplyError> {
+        let mut guard_check = real_guard_check;
+        self.apply_with_guard_observed(provider_id, model, &mut guard_check, observer)
+    }
+
+    /// 与 `apply` 相同，但接受可注入的 guard 判断（仅测试；生产走 `apply_observed`）。
+    #[cfg(test)]
     fn apply_with_guard<F>(
         &mut self,
         provider_id: u64,
         model: &str,
         guard_check: &mut F,
-    ) -> Result<ApplyOutcome, String>
+    ) -> Result<ApplyOutcome, ApplyError>
     where
         F: FnMut() -> Result<(), String>,
     {
+        self.apply_with_guard_observed(provider_id, model, guard_check, &mut |_| {})
+    }
+
+    fn apply_with_guard_observed<F>(
+        &mut self,
+        provider_id: u64,
+        model: &str,
+        guard_check: &mut F,
+        observer: &mut dyn FnMut(ApplyStage),
+    ) -> Result<ApplyOutcome, ApplyError>
+    where
+        F: FnMut() -> Result<(), String>,
+    {
+        observer(ApplyStage::CheckingSession);
         if self.data.pending.is_some() {
-            return Err(PENDING_BLOCKED_MESSAGE.to_string());
+            return Err(PENDING_BLOCKED_MESSAGE.into());
         }
 
         let provider = match self.data.provider(provider_id) {
             Some(provider) => provider.clone(),
-            None => return Err("找不到所选的供应商".to_string()),
+            None => return Err("找不到所选的供应商".into()),
         };
         let model = model.trim();
         if model.is_empty() {
-            return Err("请选择要应用的模型".to_string());
+            return Err("请选择要应用的模型".into());
         }
         if !provider.models.iter().any(|candidate| candidate == model) {
-            return Err("所选模型不在该供应商的模型列表中".to_string());
+            return Err("所选模型不在该供应商的模型列表中".into());
         }
 
         // 第一次 guard：确认没有运行中的 Claude 会话、扫描结果可信。
-        guard_check()?;
+        guard_check().map_err(ApplyError::guard)?;
 
+        observer(ApplyStage::Preparing);
         let target = ApplyTarget {
             base_url: provider.base_url.clone(),
             auth: provider.auth,
@@ -266,7 +381,7 @@ impl AppService {
                 "ERROR",
                 &format!("apply 写前日志保存失败，已取消（provider_id={provider_id}）"),
             );
-            return Err(format!("无法保存切换写前日志，已取消切换：{err}"));
+            return Err(format!("无法保存切换写前日志，已取消切换：{err}").into());
         }
         self.data = pending_data;
         self.log_line(
@@ -279,16 +394,18 @@ impl AppService {
         );
 
         // 第二次 guard：防止在写前日志落盘期间新启动了 Claude。
+        observer(ApplyStage::RecheckingSession);
         if let Err(err) = guard_check() {
             let cleanup = self.clear_pending_and_save();
             self.log_line(
                 "WARN",
                 &format!("apply 第二次 guard 未通过，已取消（provider_id={provider_id}）"),
             );
-            return Err(join_cleanup_error(err, cleanup));
+            return Err(ApplyError::guard(join_cleanup_error(err, cleanup)));
         }
 
         // 真正写 Claude 配置。失败则清 pending（保存失败也如实说明）。
+        observer(ApplyStage::Writing);
         if let Err(err) = settings::apply_plan(&plan) {
             let cleanup = self.clear_pending_and_save();
             self.log_line(
@@ -296,10 +413,11 @@ impl AppService {
                 &format!("apply 写入 Claude 配置失败（provider_id={provider_id}）"),
             );
             let message = format!("写入 Claude 配置失败：{err}");
-            return Err(join_cleanup_error(message, cleanup));
+            return Err(join_cleanup_error(message, cleanup).into());
         }
 
         // 成功：推进 history、清 pending，再保存本地库。
+        observer(ApplyStage::Finalizing);
         let mut finalized = self.data.clone();
         finalized.push_record(record.clone());
         finalized.pending = None;
@@ -311,7 +429,8 @@ impl AppService {
             );
             return Err(format!(
                 "Claude 配置已更新，但本地历史保存失败，请重启应用核对状态：{err}"
-            ));
+            )
+            .into());
         }
         self.data = finalized;
         self.log_line(
@@ -1256,9 +1375,108 @@ mod tests {
         let mut guard = || guard_check_from_report(&report);
         let err = svc.apply_with_guard(id, NEW_MODEL, &mut guard).unwrap_err();
         assert!(err.contains("正在回复或执行任务"), "err={err}");
+        assert_eq!(err.kind, ApplyErrorKind::SessionNotIdle);
         assert_eq!(fs::read(&env.settings).unwrap(), before);
         assert!(svc.last_record().is_none());
         assert!(!svc.pending());
+    }
+
+    #[test]
+    fn apply_observer_reports_real_stages_and_finalizing_is_after_config_write() {
+        let env = TempEnv::new("observe-stages");
+        env.write_settings(&bare_env_json());
+        let mut svc = env.service();
+        let id = add_test_provider(&mut svc);
+        let mut seen = Vec::new();
+        let mut saw_written_at_finalizing = false;
+        let mut guard = || -> Result<(), String> { Ok(()) };
+        let mut observer = |stage: ApplyStage| {
+            seen.push(stage);
+            if stage == ApplyStage::Finalizing {
+                // 到 Finalizing 时 Claude 配置已在磁盘上更新，只剩本地历史落库。
+                let now = settings::inspect_settings(&env.settings);
+                saw_written_at_finalizing = now
+                    .detected
+                    .and_then(|d| d.primary_model)
+                    .as_deref()
+                    == Some(NEW_MODEL);
+            }
+        };
+        let outcome = svc
+            .apply_with_guard_observed(id, NEW_MODEL, &mut guard, &mut observer)
+            .expect("apply with idle guard");
+        assert!(!outcome.already_active);
+        assert_eq!(
+            seen,
+            vec![
+                ApplyStage::CheckingSession,
+                ApplyStage::Preparing,
+                ApplyStage::RecheckingSession,
+                ApplyStage::Writing,
+                ApplyStage::Finalizing,
+            ]
+        );
+        assert!(saw_written_at_finalizing, "Finalizing 必须在真实写入之后上报");
+        assert!(svc.pending() == false);
+        assert!(svc.last_record().is_some());
+    }
+
+    #[test]
+    fn apply_error_kinds_distinguish_session_guard_from_other_failures() {
+        let env = TempEnv::new("error-kinds");
+        env.write_settings(&bare_env_json());
+        let mut svc = env.service();
+        let id = add_test_provider(&mut svc);
+
+        let mut unknown = report_with_process(4444);
+        unknown.activity = SessionActivity::Unknown;
+        unknown.warnings = vec!["claude agents --json 未返回 PID 4444 的会话状态".into()];
+        let mut stages = Vec::new();
+        let mut guard = || guard_check_from_report(&unknown);
+        let err = svc
+            .apply_with_guard_observed(id, NEW_MODEL, &mut guard, &mut |s| stages.push(s))
+            .unwrap_err();
+        assert_eq!(err.kind, ApplyErrorKind::SessionNotIdle);
+        assert!(err.contains("未返回 PID 4444"), "err={err}");
+        assert_eq!(stages, vec![ApplyStage::CheckingSession], "失败前不应虚报后续阶段");
+        assert!(!svc.pending());
+        assert!(svc.last_record().is_none());
+
+        // 参数/目标错误不会被误分类成会话保护，因而 UI 不会错误宣称「未写入任何配置」。
+        let mut ok = || -> Result<(), String> { Ok(()) };
+        let err = svc.apply_with_guard(id, "not-a-model-of-this-provider", &mut ok).unwrap_err();
+        assert_eq!(err.kind, ApplyErrorKind::Other);
+        assert!(err.contains("不在该供应商的模型列表"), "err={err}");
+
+        // 第二次 guard 在真实写前日志流程中拒绝：同样归为会话保护，并确实没有改配置。
+        let before = fs::read(&env.settings).unwrap();
+        let calls = Cell::new(0u32);
+        let mut second = || -> Result<(), String> {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                guard_check_from_report(&unknown)
+            } else {
+                Ok(())
+            }
+        };
+        let mut stages = Vec::new();
+        let err = svc
+            .apply_with_guard_observed(id, NEW_MODEL, &mut second, &mut |s| stages.push(s))
+            .unwrap_err();
+        assert_eq!(err.kind, ApplyErrorKind::SessionNotIdle);
+        assert_eq!(
+            stages,
+            vec![
+                ApplyStage::CheckingSession,
+                ApplyStage::Preparing,
+                ApplyStage::RecheckingSession,
+            ],
+            "第二次 guard 拒绝时尚未进入 Writing"
+        );
+        assert!(!stages.contains(&ApplyStage::Writing));
+        assert_eq!(fs::read(&env.settings).unwrap(), before);
+        assert!(!svc.pending());
+        assert!(svc.last_record().is_none());
     }
 
     #[test]

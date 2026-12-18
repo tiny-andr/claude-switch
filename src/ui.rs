@@ -27,7 +27,7 @@ pub mod view_overlay;
 use std::ffi::c_void;
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -36,13 +36,15 @@ use crate::clipboard;
 use crate::instance::MAIN_WINDOW_CLASS;
 use claude_switch::guard;
 use claude_switch::model::{
-    mask_key, normalize_models_list_url, AuthMode, Provider, ProviderDraft,
+    mask_key, normalize_base_url, normalize_models_list_url, AuthMode, Provider, ProviderDraft,
 };
 use claude_switch::netcheck::{
     self, KeyCheckResult, KeyCheckStatus, ModelListResult, ModelListStatus,
 };
-use claude_switch::service::{AppService, AUTO_IMPORT_NAME};
-use claude_switch::settings::{CheckLevel, ModelField, SettingsInspection};
+use claude_switch::service::{
+    ApplyError, ApplyErrorKind, ApplyOutcome, ApplyStage, AppService, AUTO_IMPORT_NAME,
+};
+use claude_switch::settings::{CheckLevel, DetectedConfig, ModelField, SettingsInspection};
 use zeroize::Zeroizing;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -108,6 +110,37 @@ const TIMER_FETCH_ID: usize = 2;
 const TIMER_COPY_ID: usize = 3;
 const TIMER_TOAST_ID: usize = 4;
 const TIMER_ANIM_ID: usize = 5;
+const TIMER_APPLY_ID: usize = 6;
+
+/// 应用按钮内进度条/流光的刷新间隔（约 60fps）。
+const APPLY_TICK_MS: u32 = 16;
+/// 即使后台写入瞬间完成，也让进度条至少走完一轮再切成功绿，避免只闪一下看不清反馈。
+const APPLY_MIN_PROGRESS_MS: u64 = 900;
+/// 「应用成功」绿色按钮的停留时间；之后自动回到可再次操作的主按钮。
+const APPLY_SUCCESS_HOLD_MS: u64 = 2600;
+/// 流光完整扫过一枚按钮的周期（秒）。
+const APPLY_SHEEN_PERIOD_S: f32 = 1.45;
+
+/// 应用失败弹窗的文案。会话保护拒绝时直接告诉用户发生了什么、下一步怎么办，
+/// 不再把 `claude agents --json` 之类的内部命令和长技术原因塞进弹窗。
+pub const APPLY_FAILED_TITLE: &str = "配置应用失败";
+/// 两行：第一行说明结果，第二行说明原因与下一步。换行放在逗号后，避免 Canvas 在
+/// 拉丁词 `claude` 中间折行（例如把 `clau` / `de` 拆开）影响可读性。
+pub const APPLY_SESSION_NOT_IDLE_MESSAGE: &str =
+    "未写入任何配置，\nclaude会话活动中，请中断或等待当前活动的claude会话。";
+
+/// 根据错误类别给出弹窗 `(标题, 正文)`。
+/// 只有确认被会话保护检查拦下的失败才使用用户友好文案；其他失败保留真实原因，
+/// 因为其中包含「Claude 已更新但本地历史保存失败」等不能声称未写入的情况。
+fn apply_failure_copy(err: &ApplyError) -> (String, String) {
+    match err.kind {
+        ApplyErrorKind::SessionNotIdle => (
+            APPLY_FAILED_TITLE.to_string(),
+            APPLY_SESSION_NOT_IDLE_MESSAGE.to_string(),
+        ),
+        ApplyErrorKind::Other => (APPLY_FAILED_TITLE.to_string(), err.message.clone()),
+    }
+}
 
 const ID_EDIT_NAME: usize = 130;
 const ID_EDIT_URL: usize = 131;
@@ -221,6 +254,31 @@ struct FetchInFlight {
     join: Option<JoinHandle<()>>,
 }
 
+/// 后台应用线程的完整返回值：把操作后的 `AppService` 一起交还 UI 线程，
+/// 避免重新加载导致刚写入的历史记录或 pending 状态丢失。
+struct ApplyWorkerDone {
+    result: Result<ApplyOutcome, ApplyError>,
+    service: Option<AppService>,
+}
+
+/// 一次正在后台执行、或在等待进度动画收尾的应用操作。
+struct ApplyInFlight {
+    #[allow(dead_code)]
+    provider_id: u64,
+    #[allow(dead_code)]
+    model: String,
+    started: Instant,
+    last_tick: Instant,
+    /// 已展示的平滑进度 0..=1。
+    shown: f32,
+    /// 后台线程写入的阶段码（ApplyStage::code）；无锁读取避免动画卡在锁上。
+    stage: Arc<AtomicU8>,
+    slot: Arc<Mutex<Option<ApplyWorkerDone>>>,
+    join: Option<JoinHandle<()>>,
+    /// 已取回的最终结果；Ok 会等进度走完再切成功态，Err 立即弹窗。
+    finished: Option<Result<ApplyOutcome, ApplyError>>,
+}
+
 struct Toast {
     vm: ToastVm,
     until: Instant,
@@ -303,6 +361,10 @@ struct UiState {
     toast: Option<Toast>,
     toast_rect: Option<(Rect, Rect)>,
     toast_hover_close: bool,
+    /// 后台应用/进度动画进行中。
+    apply_in_flight: Option<ApplyInFlight>,
+    /// 绿色「应用成功」按钮的停留截止时间；超时后恢复普通主按钮。
+    apply_success_until: Option<Instant>,
     modal: Option<ModalState>,
     modal_geo: Option<ModalGeometry>,
 
@@ -382,6 +444,47 @@ fn toast_rearm_ms(now: Instant, until: Instant) -> Option<u32> {
     Some((ceil_ms.max(1)).min(u32::MAX as u128) as u32)
 }
 
+/// 应用进度条的后台阶段 → 期望进度映射。Done 单独处理为 1.0。
+fn apply_stage_target(code: u8) -> f32 {
+    match code {
+        x if x == ApplyStage::CheckingSession.code() => 0.22,
+        x if x == ApplyStage::Preparing.code() => 0.38,
+        x if x == ApplyStage::RecheckingSession.code() => 0.58,
+        x if x == ApplyStage::Writing.code() => 0.76,
+        x if x == ApplyStage::Finalizing.code() => 0.92,
+        _ => 1.0,
+    }
+}
+
+/// 推进一帧按钮进度（纯函数，便于验证单调性/有界性）。
+///
+/// * 后台阶段给出最低目标；另有很慢的时间基线（最高 88%），让耗时的会话探测仍有可见前进，
+///   但后台未返回前绝不会冲到 100% 或提前显示成功。
+/// * 用指数趋近让每一段都平滑起落，不会逐格跳变；`Done` 到达后目标锁定 1.0。
+/// * 无论后台多快，UI 只在 `APPLY_MIN_PROGRESS_MS` 之后才切到成功态，避免进度条一闪而过。
+fn advance_apply_progress(shown: f32, stage_code: u8, elapsed: Duration, dt: Duration) -> f32 {
+    let mut shown = if shown.is_finite() { shown.clamp(0.0, 1.0) } else { 0.0 };
+    let elapsed_s = elapsed.as_secs_f32().max(0.0);
+    let dt_s = dt.as_secs_f32().clamp(0.0, 0.25);
+    let done = stage_code == ApplyStage::Done.code();
+    let desired = if done {
+        1.0
+    } else {
+        let clock = 0.88 * (1.0 - (-elapsed_s / 1.4).exp());
+        apply_stage_target(stage_code).max(clock).clamp(0.0, 0.88)
+    };
+    // 很短的收尾用更快的时间常数，避免后台早已成功后进度条还拖着长尾。
+    let tau = if done && elapsed_s >= APPLY_MIN_PROGRESS_MS as f32 / 1000.0 { 0.07 } else { 0.14 };
+    let alpha = 1.0 - (-dt_s / tau).exp();
+    let next = shown + (desired - shown) * alpha;
+    if next >= 0.992 {
+        shown = 1.0;
+    } else if next > shown {
+        shown = next;
+    }
+    shown
+}
+
 /// 密码框 / 模型文本域占位符覆盖层的显隐判据（纯函数，便于单测）：
 /// 编辑页可见、可编辑、且输入框文本为空。与设计稿（HTML `::placeholder` 无
 /// `:focus` 隐藏规则）及单行输入的原生 cue（`EM_SETCUEBANNER` wParam=1，聚焦时
@@ -450,6 +553,8 @@ impl UiState {
             toast: None,
             toast_rect: None,
             toast_hover_close: false,
+            apply_in_flight: None,
+            apply_success_until: None,
             modal: None,
             modal_geo: None,
             hover: None,
@@ -507,6 +612,17 @@ impl UiState {
             KillTimer(self.hwnd, TIMER_TOAST_ID);
         }
         self.invalidate();
+    }
+
+    /// 用户开始下一个操作时立刻收起绿色「应用成功」反馈，避免旧操作的成功状态
+    /// 被误读成对新选择/新动作的确认。后台仍在运行时不触碰计时器。
+    fn dismiss_apply_success(&mut self) {
+        if self.apply_in_flight.is_none() && self.apply_success_until.take().is_some() {
+            unsafe {
+                KillTimer(self.hwnd, TIMER_APPLY_ID);
+            }
+            self.invalidate();
+        }
     }
 
     fn update_anim_timer(&mut self) {
@@ -664,6 +780,11 @@ impl UiState {
         let sel_idx = self
             .selected_provider
             .and_then(|id| vis.iter().position(|p| p.id == id));
+        let active_id = current_provider_id(
+            &self.insp,
+            &vis,
+            self.service.last_record().map(|r| r.provider_id),
+        );
         let providers: Vec<ProviderRowVm> = vis
             .iter()
             .map(|p| {
@@ -677,6 +798,7 @@ impl UiState {
                     name: p.name.clone(),
                     initial,
                     meta: format!("{} 个模型", p.models.len()),
+                    current: active_id == Some(p.id),
                 }
             })
             .collect();
@@ -739,14 +861,18 @@ impl UiState {
         let checking = self.check.is_some();
         let has_provider = self.selected_provider.is_some();
         let has_model = self.selected_model.is_some();
+        // 后台写入期间锁定所有会改动配置/供应商库的入口与刷新，避免和服务线程抢写；
+        // 绿色成功态只禁用「应用」按钮本身，其他操作触发时会主动收起成功提示。
+        let applying = self.apply_in_flight.is_some();
+        let success = self.apply_success_until.is_some();
         let en = EnabledVm {
-            refresh: true,
-            add: !checking,
-            edit: has_provider && !checking,
-            delete: has_provider && !checking,
-            undo: self.service.last_record().is_some(),
-            test: if checking { true } else { has_provider && has_model },
-            apply: has_provider && has_model,
+            refresh: !applying,
+            add: !checking && !applying,
+            edit: has_provider && !checking && !applying,
+            delete: has_provider && !checking && !applying,
+            undo: self.service.last_record().is_some() && !applying,
+            test: if checking { true } else { has_provider && has_model && !applying },
+            apply: has_provider && has_model && !checking && !applying && !success,
             check_cancel: checking,
             auth: false,
             fetch: false,
@@ -755,6 +881,17 @@ impl UiState {
             cancel: false,
         };
         let (hover, pressed) = self.main_vm_hover();
+        let apply_view = if let Some(run) = self.apply_in_flight.as_ref() {
+            let elapsed = Instant::now().saturating_duration_since(run.started).as_secs_f32();
+            ApplyVisual::Running {
+                progress: run.shown.clamp(0.0, 1.0),
+                sheen: (elapsed / APPLY_SHEEN_PERIOD_S).rem_euclid(1.0),
+            }
+        } else if success {
+            ApplyVisual::Success
+        } else {
+            ApplyVisual::Idle
+        };
 
         MainVm {
             guard_tone,
@@ -774,6 +911,8 @@ impl UiState {
             checking,
             check_cancelling: self.check.as_ref().map_or(false, |i| i.cancel.load(Ordering::Relaxed)),
             fetching: self.fetch.is_some(),
+            applying,
+            apply_view,
             enabled: en,
             prov_scroll: self.prov_scroll,
             model_scroll: self.model_scroll,
@@ -863,7 +1002,7 @@ impl UiState {
                 self.edit_scroll = g.scroll;
             }
             self.edit_geo = Some(g);
-            // 顶栏几何与编辑页共用同一滚动偏移：整页滚动时顶栏一起滚走（原型：非 sticky）。
+            // 编辑页固定版式不滚动，edit_scroll 在正常窗口始终为 0；仅为极小的离屏几何保留钳制。
             let mvm = self.make_main_vm();
             let mut mg = MainGeometry::new(w, h, &mvm, 0.0);
             if self.edit_scroll != 0.0 {
@@ -886,7 +1025,7 @@ impl UiState {
         let mut desired: Vec<(bool, i32, i32, i32, i32, bool)> = Vec::with_capacity(5);
         if show_page {
             let g = self.edit_geo.as_ref().unwrap();
-            // 原生输入框不允许盖到固定标题条上（编辑页整页滚动时输入框滚到标题条下方即被裁掉）。
+            // 原生输入框不允许盖到固定标题条上（固定版式下各输入框始终在标题条下方）。
             let clip = Rect::new(0.0, CAPTION_STRIP_H, w, (h - CAPTION_STRIP_H).max(0.0));
             let rects = [g.name, g.url, g.models_url, g.key, g.models];
             for (i, r) in rects.iter().enumerate() {
@@ -1122,12 +1261,8 @@ impl UiState {
         }
         let maximized = unsafe { IsZoomed(self.hwnd) != 0 };
         view_caption::paint_caption(c, w, self.hover.filter(|h| h.is_caption()), maximized);
-        // 会话徽章与刷新按钮直接放在磨砂标题条内（与标题同一行）：不再单独占一整行 32px，
-        // 主界面 / 编辑页共用同一固定位置，不随页面滚动。
-        let mvm = self.make_main_vm();
-        if let Some(mg) = self.main_geo.as_ref() {
-            view_main::paint_topbar(c, &mvm, mg);
-        }
+        // 标题条不再绘制会话状态徽标或刷新按钮：刷新按钮归主界面 Hero eyebrow 行，
+        // 编辑页没有该 Hero，因此也不会出现刷新入口。
         self.sync_children();
     }
 
@@ -1164,22 +1299,14 @@ impl UiState {
             let g = self.main_geo.as_ref()?;
             let vm = self.make_main_vm();
             let h = g.hit(x, y, &vm)?;
-            if vm.checking && matches!(h, Hit::ProviderRow(_) | Hit::ModelRow(_)) {
+            if (vm.checking || vm.applying) && matches!(h, Hit::ProviderRow(_) | Hit::ModelRow(_)) {
                 return None;
             }
             Some(h)
         } else {
             let g = self.edit_geo.as_ref()?;
             let evm = self.make_editor_vm();
-            if let Some(h) = g.hit(x, y, &evm) {
-                return Some(h);
-            }
-            if let Some(mg) = self.main_geo.as_ref() {
-                if mg.refresh_btn.contains(x, y) && self.check.is_none() {
-                    return Some(Hit::Refresh);
-                }
-            }
-            None
+            g.hit(x, y, &evm)
         }
     }
 
@@ -1435,14 +1562,9 @@ impl UiState {
                 self.main_scroll = next;
                 self.resync_hover_after_scroll(x, y);
             }
-        } else if let Some(g) = self.edit_geo.as_ref() {
-            let max_scroll = g.max_scroll;
-            let next = (self.edit_scroll - steps * 64.0).clamp(0.0, max_scroll);
-            if (next - self.edit_scroll).abs() > 0.01 {
-                self.edit_scroll = next;
-                self.resync_hover_after_scroll(x, y);
-            }
         }
+        // 编辑页是原生表单，不是网页：整页不响应滚轮上下滚动。模型 ID 多行文本域原生
+        // EDIT 自有的内部文本滚动不受影响（焦点在它内部且内容超过可见行时）。
     }
 
     /// 滚轮滚动后列表/页面几何已整体位移：必须按指针的静止位置重新求一次命中，
@@ -1469,7 +1591,7 @@ impl UiState {
             Hit::Refresh => self.on_refresh_clicked(),
             Hit::AddProvider => self.on_add_clicked(),
             Hit::ProviderRow(i) => {
-                if self.check.is_some() {
+                if self.check.is_some() || self.apply_in_flight.is_some() {
                     return;
                 }
                 self.select_provider_index(i);
@@ -1482,7 +1604,7 @@ impl UiState {
             Hit::EditProvider => self.on_edit_clicked(),
             Hit::DeleteProvider => self.on_delete_clicked(),
             Hit::ModelRow(i) => {
-                if self.check.is_some() {
+                if self.check.is_some() || self.apply_in_flight.is_some() {
                     return;
                 }
                 self.select_model_index(i);
@@ -1523,6 +1645,10 @@ impl UiState {
     }
 
     fn select_provider_index(&mut self, idx: usize) {
+        if self.check.is_some() || self.apply_in_flight.is_some() {
+            return;
+        }
+        self.dismiss_apply_success();
         let vis: Vec<(u64, Vec<String>)> = visible_providers(self.service.providers())
             .iter()
             .map(|p| (p.id, p.models.clone()))
@@ -1542,6 +1668,10 @@ impl UiState {
     }
 
     fn select_model_index(&mut self, idx: usize) {
+        if self.check.is_some() || self.apply_in_flight.is_some() {
+            return;
+        }
+        self.dismiss_apply_success();
         let models: Vec<String> = self
             .selected_provider
             .and_then(|id| self.service.provider(id))
@@ -1707,21 +1837,27 @@ impl UiState {
     // -----------------------------------------------------------------------
 
     fn on_refresh_clicked(&mut self) {
+        if self.apply_in_flight.is_some() {
+            return;
+        }
+        self.dismiss_apply_success();
         self.refresh_all();
         self.toast_now(Tone::Info, "已刷新：重新读取 Claude 配置、供应商库与运行中会话状态。");
     }
 
     fn on_add_clicked(&mut self) {
-        if self.check.is_some() || self.fetch.is_some() {
+        if self.check.is_some() || self.fetch.is_some() || self.apply_in_flight.is_some() {
             return;
         }
+        self.dismiss_apply_success();
         self.open_editor_new();
     }
 
     fn on_edit_clicked(&mut self) {
-        if self.check.is_some() || self.fetch.is_some() {
+        if self.check.is_some() || self.fetch.is_some() || self.apply_in_flight.is_some() {
             return;
         }
+        self.dismiss_apply_success();
         self.open_editor_existing();
     }
 
@@ -1978,9 +2114,10 @@ impl UiState {
     }
 
     fn on_test_clicked(&mut self) {
-        if self.check.is_some() {
+        if self.check.is_some() || self.apply_in_flight.is_some() {
             return;
         }
+        self.dismiss_apply_success();
         let Some(pid) = self.selected_provider else {
             self.toast_now(Tone::Warning, "请先选择供应商与模型。");
             return;
@@ -2100,7 +2237,7 @@ impl UiState {
     }
 
     fn on_apply_clicked(&mut self) {
-        if self.check.is_some() {
+        if self.check.is_some() || self.apply_in_flight.is_some() || self.apply_success_until.is_some() {
             return;
         }
         let Some(pid) = self.selected_provider else {
@@ -2111,37 +2248,226 @@ impl UiState {
             self.toast_now(Tone::Warning, "请先选择要应用的模型。");
             return;
         };
-        let res = self.service.apply(pid, &model);
-        self.refresh_all();
-        self.compute_geometries();
-        match res {
-            Ok(outcome) => {
-                if outcome.already_active {
-                    self.toast_now(Tone::Info, "当前 Claude 配置已是该供应商 / 模型，无需切换。");
-                } else if let Some(rec) = &outcome.record {
-                    self.toast_now(
-                        Tone::Success,
-                        &format!(
-                            "已切换：{} / {}。请新开 Claude 会话；运行中的旧会话不会被更改。",
-                            rec.provider_name, rec.model
-                        ),
-                    );
-                } else {
-                    self.toast_now(Tone::Info, "没有需要切换的字段。");
+
+        // 真实应用包含两次可能耗时数秒的会话探测与原子写入：放到独立线程，UI 线程
+        // 才能以约 60fps 驱动按钮里的进度条/流光，并在这段时间及时响应重绘与最小化。
+        // 后台实例使用同一 settings/vault 路径；操作期间 UI 已禁用其他写入口，不会并发写库。
+        let settings_path = self.service.settings_path().to_path_buf();
+        let vault_path = self.service.vault_path().to_path_buf();
+        let stage = Arc::new(AtomicU8::new(ApplyStage::CheckingSession.code()));
+        let slot: Arc<Mutex<Option<ApplyWorkerDone>>> = Arc::new(Mutex::new(None));
+        let stage2 = stage.clone();
+        let slot2 = slot.clone();
+        let worker_model = model.clone();
+        let spawned = std::thread::Builder::new()
+            .name("claude-switch-apply".to_string())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut svc = match AppService::with_paths(settings_path, vault_path) {
+                        Ok(svc) => svc,
+                        Err(err) => {
+                            return ApplyWorkerDone {
+                                result: Err(ApplyError::other(format!(
+                                    "无法打开本地配置存储：{err}"
+                                ))),
+                                service: None,
+                            };
+                        }
+                    };
+                    let mut observer = |s: ApplyStage| {
+                        stage2.store(s.code(), Ordering::Release);
+                    };
+                    let result = svc.apply_observed(pid, &worker_model, &mut observer);
+                    ApplyWorkerDone {
+                        result,
+                        service: Some(svc),
+                    }
+                }));
+                let done = match outcome {
+                    Ok(done) => done,
+                    Err(_) => ApplyWorkerDone {
+                        result: Err(ApplyError::other("应用过程异常终止，请重试。")),
+                        service: None,
+                    },
+                };
+                stage2.store(ApplyStage::Done.code(), Ordering::Release);
+                let mut g = slot2.lock().unwrap_or_else(|e| e.into_inner());
+                *g = Some(done);
+            });
+
+        match spawned {
+            Ok(join) => {
+                let now = Instant::now();
+                self.apply_success_until = None;
+                self.apply_in_flight = Some(ApplyInFlight {
+                    provider_id: pid,
+                    model,
+                    started: now,
+                    last_tick: now,
+                    shown: 0.0,
+                    stage,
+                    slot,
+                    join: Some(join),
+                    finished: None,
+                });
+                self.hover = None;
+                self.pressed = None;
+                unsafe {
+                    SetTimer(self.hwnd, TIMER_APPLY_ID, APPLY_TICK_MS, None);
                 }
+                self.invalidate();
             }
             Err(e) => {
-                let text = format!("切换失败：{e}");
-                self.show_error_modal("无法应用所选模型", &text);
+                self.show_error_modal(
+                    APPLY_FAILED_TITLE,
+                    &format!("无法启动应用任务，请重试：{e}"),
+                );
             }
+        }
+    }
+
+    /// 每一帧应用计时器：回收后台结果、推进平滑进度、在合适时机切换成功绿或失败弹窗。
+    fn poll_apply(&mut self) {
+        let now = Instant::now();
+        if self.apply_in_flight.is_none() {
+            // 绿色成功态的定时收起：提前醒来时按剩余毫秒补时，避免停留近两倍时长。
+            if let Some(until) = self.apply_success_until {
+                if now >= until {
+                    self.apply_success_until = None;
+                    unsafe {
+                        KillTimer(self.hwnd, TIMER_APPLY_ID);
+                    }
+                    self.invalidate();
+                } else {
+                    let left = until.saturating_duration_since(now);
+                    let ms = (left.as_millis().max(1)).min(u32::MAX as u128) as u32;
+                    unsafe {
+                        SetTimer(self.hwnd, TIMER_APPLY_ID, ms, None);
+                    }
+                }
+            } else {
+                unsafe {
+                    KillTimer(self.hwnd, TIMER_APPLY_ID);
+                }
+            }
+            return;
+        }
+
+        // 1) 非阻塞取回后台线程的返回（结果由 worker 写入后线程立即结束）。
+        let fetched = {
+            let slot = self.apply_in_flight.as_ref().map(|r| r.slot.clone());
+            slot.and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take())
+        };
+        if let Some(mut done) = fetched {
+            let join = self.apply_in_flight.as_mut().and_then(|r| r.join.take());
+            if let Some(join) = join {
+                let _ = join.join();
+            }
+            // 成功和失败都交还线程内更新后的服务状态；即使失败，pending 清理/内存库也以它为准。
+            if let Some(svc) = done.service.take() {
+                self.service = svc;
+            } else {
+                // 极端兜底（后台 panic）：从磁盘重新加载，避免 UI 继续使用陈旧的内存库。
+                if let Ok(svc) = AppService::with_paths(
+                    self.service.settings_path().to_path_buf(),
+                    self.service.vault_path().to_path_buf(),
+                ) {
+                    self.service = svc;
+                }
+            }
+            if let Some(run) = self.apply_in_flight.as_mut() {
+                run.finished = Some(done.result);
+            }
+            // 只更新实际 Claude 配置的读取，用于「当前配置」标记；不再同步调用可能很慢的 guard，
+            // 让失败弹窗/成功反馈立刻可见。会话状态仍由刷新按钮按需重查。
+            self.insp = self.service.inspect_claude();
+        }
+
+        // 2) 推进本帧进度。
+        let (stage_code, shown, elapsed) = {
+            let run = self.apply_in_flight.as_mut().unwrap();
+            let elapsed = now.saturating_duration_since(run.started);
+            let dt = now.saturating_duration_since(run.last_tick);
+            run.last_tick = now;
+            let code = run.stage.load(Ordering::Acquire);
+            run.shown = advance_apply_progress(run.shown, code, elapsed, dt);
+            (code, run.shown, elapsed)
+        };
+
+        // 3) 失败：立即关闭进度态并按类别弹出友好提示（不等待进度走完）。
+        let failed = matches!(
+            self.apply_in_flight.as_ref().and_then(|r| r.finished.as_ref()),
+            Some(Err(_))
+        );
+        if failed {
+            let run = self.apply_in_flight.take().unwrap();
+            unsafe {
+                KillTimer(self.hwnd, TIMER_APPLY_ID);
+            }
+            let err = match run.finished {
+                Some(Err(err)) => err,
+                _ => ApplyError::other("应用失败"),
+            };
+            self.complete_apply_failure(&err);
+            return;
+        }
+
+        // 4) 成功：后台完成 + 进度已走满 + 至少展示一轮进度动画，才切绿色成功按钮。
+        let done_ok = matches!(
+            self.apply_in_flight.as_ref().and_then(|r| r.finished.as_ref()),
+            Some(Ok(_))
+        );
+        if done_ok
+            && stage_code == ApplyStage::Done.code()
+            && shown >= 1.0
+            && elapsed >= Duration::from_millis(APPLY_MIN_PROGRESS_MS)
+        {
+            let _run = self.apply_in_flight.take();
+            self.complete_apply_success(now);
+            return;
+        }
+
+        // 进度动画仍在进行：维持 ~60fps 计时器并请求下一帧重绘。
+        let wait = if done_ok && elapsed < Duration::from_millis(APPLY_MIN_PROGRESS_MS) {
+            let rem = Duration::from_millis(APPLY_MIN_PROGRESS_MS).saturating_sub(elapsed);
+            APPLY_TICK_MS.min((rem.as_millis().max(1)) as u32).max(1)
+        } else {
+            APPLY_TICK_MS
+        };
+        unsafe {
+            SetTimer(self.hwnd, TIMER_APPLY_ID, wait.max(1), None);
+        }
+        self.invalidate();
+    }
+
+    fn complete_apply_failure(&mut self, err: &ApplyError) {
+        self.apply_success_until = None;
+        self.hover = None;
+        self.pressed = None;
+        // 失败提示也用最新配置刷新列表标记（失败通常没有改动，但可纠正陈旧状态）。
+        self.compute_geometries();
+        let (title, message) = apply_failure_copy(err);
+        self.show_error_modal(&title, &message);
+    }
+
+    fn complete_apply_success(&mut self, now: Instant) {
+        self.apply_success_until = Some(now + Duration::from_millis(APPLY_SUCCESS_HOLD_MS));
+        self.hover = None;
+        self.pressed = None;
+        self.compute_geometries();
+        self.sync_children();
+        unsafe {
+            // 成功态是静态绿色按钮：只在到期时再唤醒一次，不再以 60fps 空转重绘。
+            SetTimer(self.hwnd, TIMER_APPLY_ID, APPLY_SUCCESS_HOLD_MS as u32, None);
         }
         self.invalidate();
     }
 
     fn on_undo_clicked(&mut self) {
-        if self.check.is_some() {
+        if self.check.is_some() || self.apply_in_flight.is_some() {
             return;
         }
+        self.dismiss_apply_success();
         let res = self.service.undo_last();
         self.refresh_all();
         self.compute_geometries();
@@ -2195,9 +2521,10 @@ impl UiState {
     }
 
     fn on_delete_clicked(&mut self) {
-        if self.check.is_some() || self.fetch.is_some() {
+        if self.check.is_some() || self.fetch.is_some() || self.apply_in_flight.is_some() {
             return;
         }
+        self.dismiss_apply_success();
         let Some(id) = self.selected_provider else { return };
         let Some(p) = self.service.provider(id) else { return };
         let (name, count) = (p.name.clone(), p.models.len());
@@ -2605,23 +2932,19 @@ impl UiState {
     /// 整页滚动由滚轮与本组按键驱动，列表内滚动仍用滚轮与方向键。
     /// 原生 EDIT 聚焦时 `handle_pre_key` 在调用本方法之前已返回 false，把这些键留给输入框。
     fn page_key(&mut self, vk: u16) -> bool {
-        let (current, max_scroll, viewport_h, main) = if self.page == PAGE_MAIN {
-            let Some(g) = self.main_geo.as_ref() else { return false };
-            (self.main_scroll, g.max_scroll, g.height, true)
-        } else if let Some(g) = self.edit_geo.as_ref() {
-            (self.edit_scroll, g.max_scroll, g.height, false)
-        } else {
+        // 只有主界面支持整页翻页；编辑表单固定不滚动（PageUp/PageDown/Home/End 不再移动它）。
+        if self.page != PAGE_MAIN {
             return false;
-        };
+        }
+        let Some(g) = self.main_geo.as_ref() else { return false };
+        let current = self.main_scroll;
+        let max_scroll = g.max_scroll;
+        let viewport_h = g.height;
         let Some(target) = page_scroll_target(vk, current, max_scroll, viewport_h) else {
             return false;
         };
         if (target - current).abs() > 0.01 {
-            if main {
-                self.main_scroll = target;
-            } else {
-                self.edit_scroll = target;
-            }
+            self.main_scroll = target;
             self.invalidate();
         }
         true
@@ -2662,6 +2985,7 @@ impl UiState {
                     self.update_anim_timer();
                 }
             }
+            TIMER_APPLY_ID => self.poll_apply(),
             _ => {}
         }
     }
@@ -2692,6 +3016,13 @@ impl Drop for UiState {
         }
         if let Some(inf) = self.fetch.take() {
             inf.cancel.store(true, Ordering::SeqCst);
+            if let Some(j) = inf.join {
+                let _ = j.join();
+            }
+        }
+        // 应用一旦开始就不可安全取消（可能正在原子写入配置）：退出时等后台线程完成，
+        // 确保设置文件/写前日志的收尾结束再结束进程；已经 join 过的成功态这里为空操作。
+        if let Some(inf) = self.apply_in_flight.take() {
             if let Some(j) = inf.join {
                 let _ = j.join();
             }
@@ -2816,6 +3147,75 @@ fn build_config_summary(insp: &SettingsInspection, pending: bool) -> String {
 /// 供恢复和撤销使用，但不再混进可管理的供应商列表。
 fn visible_providers(providers: &[Provider]) -> Vec<&Provider> {
     providers.iter().filter(|provider| provider.name != AUTO_IMPORT_NAME).collect()
+}
+
+/// 一个供应商库条目是否与 Claude 当前实际读取的配置一致。
+///
+/// 应用会写入标准化的 Base URL、对应认证键与完整 Key，并删除另一认证键、同步主模型。
+/// 这里比较磁盘上真实读到的值，而不是「上次点了哪一条」：手动改过配置、撤销、外部切换后，
+/// 标记都会随 `inspect_claude()` 自动校正。库条目只改了名称不影响匹配；改了地址/Key/认证方式
+/// 而尚未重新应用时不再冒充当前配置。两个认证键同时出现属于歧义配置，不标记任何供应商。
+fn provider_matches_detected(provider: &Provider, detected: &DetectedConfig) -> bool {
+    let Some(actual_base) = detected.base_url.as_deref() else {
+        return false;
+    };
+    let (Ok(actual_base), Ok(provider_base)) = (
+        normalize_base_url(actual_base),
+        normalize_base_url(&provider.base_url),
+    ) else {
+        return false;
+    };
+    if actual_base != provider_base {
+        return false;
+    }
+    let expected_key = provider.api_key.trim();
+    if expected_key.is_empty() {
+        return false;
+    }
+    let (active, other) = match provider.auth {
+        AuthMode::Bearer => (detected.auth_token.as_deref(), detected.api_key.as_ref()),
+        AuthMode::ApiKey => (detected.api_key.as_deref(), detected.auth_token.as_ref()),
+    };
+    active == Some(expected_key) && other.is_none()
+}
+
+/// 按当前真实 Claude 配置找出供应商列表里的「当前配置」。
+///
+/// 1. 先筛出 Base URL、认证方式、Key 与唯一认证键全部吻合的可见供应商；
+/// 2. 优先其中模型列表包含当前主模型的条目（同地址同 Key 的别名按模型区分）；
+/// 3. 若仍并列（例如完全重复的连接档案），用最近一次成功应用记录的 provider_id 决胜，
+///    否则取列表最靠前的一条。只返回一个 ID，避免多行同时自称当前配置。
+fn current_provider_id(
+    insp: &SettingsInspection,
+    visible: &[&Provider],
+    last_applied_provider_id: Option<u64>,
+) -> Option<u64> {
+    let detected = insp.detected.as_ref()?;
+    let candidates: Vec<&Provider> = visible
+        .iter()
+        .copied()
+        .filter(|p| provider_matches_detected(p, detected))
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let primary = detected
+        .primary_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    let model_matches: Vec<&Provider> = candidates
+        .iter()
+        .copied()
+        .filter(|p| primary.is_some_and(|m| p.models.iter().any(|candidate| candidate == m)))
+        .collect();
+    let pool = if model_matches.is_empty() { &candidates } else { &model_matches };
+    if let Some(last_id) = last_applied_provider_id {
+        if let Some(p) = pool.iter().find(|p| p.id == last_id) {
+            return Some(p.id);
+        }
+    }
+    pool.first().map(|p| p.id)
 }
 
 fn build_provider_details(p: &Provider) -> String {
@@ -3269,13 +3669,7 @@ unsafe extern "system" fn wnd_proc(
             if cb.hit(lx, ly).is_some() {
                 return HTCLIENT as LRESULT;
             }
-            // 标题条里还放着实用的「刷新」按钮：它必须作为客户区接收点击/悬停，
-            // 不能被下面的 HTCAPTION 拖动区分走。会话徽章只读，仍可拖动窗口。
-            if let Some(mg) = state.main_geo.as_ref() {
-                if mg.refresh_btn.contains(lx, ly) {
-                    return HTCLIENT as LRESULT;
-                }
-            }
+            // 刷新按钮现在位于 Hero 内容区，天然是 HTCLIENT，不需要再从拖动区里单独挖出来。
             // 2) 未最大化时，窗口边缘约 12 个逻辑像素为缩放热区（四角优先）。
             //    圆角区域把最尖的角像素裁掉了：半径 24 的圆弧在 45° 方向内缩约 7px，
             //    热区必须比这更宽，圆角内侧的可见像素才会被判为 HTTOPLEFT 等而不是拖动标题。
@@ -3524,6 +3918,7 @@ unsafe extern "system" fn wnd_proc(
                     TIMER_COPY_ID,
                     TIMER_TOAST_ID,
                     TIMER_ANIM_ID,
+                    TIMER_APPLY_ID,
                 ] {
                     KillTimer(hwnd, id);
                 }
@@ -4054,6 +4449,280 @@ mod tests {
         // 即使极端提前（离到期还 4199ms）补时也接近一个周期而非翻倍
         let almost_full = toast_rearm_ms(t0 + Duration::from_millis(1), until).unwrap();
         assert!((4199..=4200).contains(&almost_full), "rearm={almost_full}");
+    }
+
+    #[test]
+    fn apply_failure_copy_uses_direct_session_message_only_for_guard_refusals() {
+        // 用户实际遇到的是 guard 返回“无法确认 Claude 会话是否空闲”：内部命令/详细原因不外显。
+        let blocked = ApplyError {
+            kind: ApplyErrorKind::SessionNotIdle,
+            message: "无法确认 Claude 会话是否空闲，已取消写入：claude agents --json 未返回 PID 4444 的会话状态".into(),
+        };
+        let (title, body) = apply_failure_copy(&blocked);
+        assert_eq!(title, "配置应用失败");
+        assert_eq!(
+            body,
+            "未写入任何配置，\nclaude会话活动中，请中断或等待当前活动的claude会话。"
+        );
+        assert!(!body.contains("claude agents"));
+        assert!(!body.contains('…'));
+        // 其他错误不能冒充“会话活动/未写入”，仍原样展示真实原因。
+        let other = ApplyError::other("Claude 配置已更新，但本地历史保存失败，请重启应用核对状态：磁盘满");
+        let (title2, body2) = apply_failure_copy(&other);
+        assert_eq!(title2, "配置应用失败");
+        assert_eq!(body2, other.message);
+        assert!(!body2.contains("未写入任何配置"));
+    }
+
+    fn detected_fixture(token: Option<&str>, api_key: Option<&str>, model: &str) -> DetectedConfig {
+        DetectedConfig {
+            file_path: PathBuf::from("C:/fixture/settings.json"),
+            exists: true,
+            base_url: Some("https://api.example.test/".into()),
+            auth_token: token.map(str::to_string),
+            api_key: api_key.map(str::to_string),
+            primary_model: Some(model.into()),
+            top_level_model: None,
+            slot_models: vec![],
+            other_env_model_keys: vec![],
+        }
+    }
+
+    fn insp_fixture(detected: Option<DetectedConfig>) -> SettingsInspection {
+        SettingsInspection {
+            path: PathBuf::from("C:/fixture/settings.json"),
+            exists: true,
+            detected,
+            error: None,
+            checks: vec![],
+        }
+    }
+
+    fn catalog_provider(id: u64, name: &str, auth: AuthMode, key: &str, models: &[&str]) -> Provider {
+        let mut p = provider(id, name, "https://api.example.test");
+        p.auth = auth;
+        p.api_key = key.into();
+        p.models = models.iter().map(|m| (*m).to_string()).collect();
+        p
+    }
+
+    #[test]
+    fn current_provider_marker_matches_real_config_not_browsing_selection() {
+        let bearer = catalog_provider(1, "主力 Bearer", AuthMode::Bearer, "fake-bearer-key", &["m-a", "m-b"]);
+        let apikey = catalog_provider(2, "备用 API Key", AuthMode::ApiKey, "fake-api-key", &["m-c"]);
+        let list = vec![&bearer, &apikey];
+
+        // 实际配置是 Bearer 供应商 A，即使浏览选择停在 B，当前配置标记仍应是 A。
+        let mut insp = insp_fixture(Some(detected_fixture(Some("fake-bearer-key"), None, "m-b")));
+        assert_eq!(current_provider_id(&insp, &list, Some(2)), Some(1));
+        // 只改名不影响匹配；实际配置的模型可以是该供应商的任一模型。
+        let mut renamed = bearer.clone();
+        renamed.name = "改过名称".into();
+        assert_eq!(current_provider_id(&insp, &[&renamed, &apikey], Some(2)), Some(1));
+        // 外部删掉/改了主模型：连接档案仍完全对应 A，A 仍是当前配置。
+        insp = insp_fixture(Some(detected_fixture(Some("fake-bearer-key"), None, "manual-other-model")));
+        assert_eq!(current_provider_id(&insp, &list, None), Some(1));
+
+        // 认证方式/Key/地址必须与真实配置吻合；库里改了 Key 而配置没变时不应继续宣称当前。
+        let mut edited = bearer.clone();
+        edited.api_key = "fake-new-key".into();
+        assert_eq!(current_provider_id(&insp, &[&edited, &apikey], None), None);
+        let mut wrong_url = bearer.clone();
+        wrong_url.base_url = "https://other.example.test".into();
+        assert_eq!(current_provider_id(&insp, &[&wrong_url, &apikey], None), None);
+        // 同一 Key 写在另一种认证字段里不匹配。
+        let swapped = catalog_provider(3, "错误认证", AuthMode::ApiKey, "fake-bearer-key", &["m-a"]);
+        assert_eq!(current_provider_id(&insp, &[&swapped], None), None);
+
+        // API Key 认证的供应商同理。
+        let insp_key = insp_fixture(Some(detected_fixture(None, Some("fake-api-key"), "m-c")));
+        assert_eq!(current_provider_id(&insp_key, &list, Some(1)), Some(2));
+
+        // 两个认证键同时存在（歧义配置）或没有可用配置时不标记任何行。
+        let ambiguous = insp_fixture(Some(detected_fixture(Some("fake-bearer-key"), Some("fake-api-key"), "m-a")));
+        assert_eq!(current_provider_id(&ambiguous, &list, None), None);
+        assert_eq!(current_provider_id(&insp_fixture(None), &list, Some(1)), None);
+    }
+
+    #[test]
+    fn current_provider_marker_prefers_matching_model_then_last_applied_tiebreaker() {
+        // 同地址同 Key 的两个别名：优先模型列表包含当前主模型的那一个。
+        let a_wrong_model = catalog_provider(10, "A（不含当前模型）", AuthMode::Bearer, "fake-shared", &["other"]);
+        let b_has_model = catalog_provider(11, "B（包含当前模型）", AuthMode::Bearer, "fake-shared", &["m-shared"]);
+        let insp = insp_fixture(Some(detected_fixture(Some("fake-shared"), None, "m-shared")));
+        assert_eq!(current_provider_id(&insp, &[&a_wrong_model, &b_has_model], Some(10)), Some(11));
+
+        // 完全重复的连接档案无法从配置值区分：用最近一次成功应用记录决胜，无记录则取列表首项；
+        // 永远只返回一个 ID，不会两行同时自称当前配置。
+        let dup1 = catalog_provider(20, "重复一", AuthMode::Bearer, "fake-shared", &["m-shared"]);
+        let dup2 = catalog_provider(21, "重复二", AuthMode::Bearer, "fake-shared", &["m-shared"]);
+        assert_eq!(current_provider_id(&insp, &[&dup1, &dup2], Some(21)), Some(21));
+        assert_eq!(current_provider_id(&insp, &[&dup1, &dup2], Some(999)), Some(20));
+        assert_eq!(current_provider_id(&insp, &[&dup1, &dup2], None), Some(20));
+    }
+
+    #[test]
+    fn apply_progress_is_monotonic_bounded_and_waits_for_background_completion() {
+        let tick = Duration::from_millis(16);
+        // 1) 后台一直停在会话探测：进度缓慢前进但绝不满格、不虚报完成。
+        let mut shown = 0.0f32;
+        let mut last = 0.0f32;
+        for i in 0..400u64 {
+            let elapsed = Duration::from_millis(i * 16);
+            shown = advance_apply_progress(shown, ApplyStage::CheckingSession.code(), elapsed, tick);
+            assert!((0.0..=0.9).contains(&shown), "i={i} shown={shown}");
+            assert!(shown + 1e-6 >= last, "进度不得回退：{last} -> {shown}");
+            last = shown;
+        }
+        assert!(shown > 0.80, "耗时探测期间仍应缓慢前进，shown={shown}");
+        assert!(shown < 1.0, "后台未返回不得到 100%");
+
+        // 2) 真实阶段只会把目标推高：同样的时间下 Writing/Finalizing 的进度更大或相等。
+        let elapsed = Duration::from_millis(320);
+        let mut at_stage = Vec::new();
+        for code in [
+            ApplyStage::CheckingSession.code(),
+            ApplyStage::Preparing.code(),
+            ApplyStage::RecheckingSession.code(),
+            ApplyStage::Writing.code(),
+            ApplyStage::Finalizing.code(),
+        ] {
+            let mut s = 0.0f32;
+            for i in 0..=20u64 {
+                s = advance_apply_progress(s, code, Duration::from_millis(i * 16), tick);
+            }
+            at_stage.push(s);
+        }
+        for pair in at_stage.windows(2) {
+            assert!(pair[1] + 1e-6 >= pair[0], "阶段进度应单调：{at_stage:?}");
+        }
+        let _ = elapsed;
+
+        // 3) 后台已经 Done：进度趋近并到达 1.0，且首轮足够平滑、不会第一帧就满。
+        let mut shown = 0.0f32;
+        let mut first = None;
+        let mut reached_at = None;
+        for i in 0..200u64 {
+            let elapsed = Duration::from_millis(i * 16);
+            shown = advance_apply_progress(shown, ApplyStage::Done.code(), elapsed, tick);
+            if i == 0 {
+                first = Some(shown);
+                assert!(shown > 0.0 && shown < 0.15, "首帧应已启动但远未满：{shown}");
+            }
+            if shown >= 1.0 && reached_at.is_none() {
+                reached_at = Some(elapsed);
+            }
+            assert!(shown <= 1.0);
+        }
+        assert_eq!(shown, 1.0);
+        let reached = reached_at.expect("progress reaches 100%");
+        assert!(reached >= Duration::from_millis(400), "progress animation must be visible, reached={reached:?}");
+        // UI 另有最短展示门槛：通常约 0.6~0.7s 到 100%，再等到 900ms 才切绿色成功。
+        assert_eq!(APPLY_MIN_PROGRESS_MS, 900);
+        assert!(APPLY_SUCCESS_HOLD_MS >= 1800, "成功反馈应停留到用户能看清");
+        assert!(first.unwrap() < 0.2);
+
+        // 4) 非有限/异常输入被收敛，不允许画到按钮外或产生 NaN。
+        assert!(advance_apply_progress(f32::NAN, 255, Duration::ZERO, Duration::ZERO).is_finite());
+    }
+
+    #[test]
+    fn applying_feedback_state_machine_switches_to_green_then_idle_and_shows_failure_modal() {
+        use std::fs;
+        use std::sync::atomic::AtomicU64;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        // 完全隔离的临时路径：只用于构造 UiState/AppService，不触碰任何真实 Claude 配置。
+        let dir = std::env::temp_dir().join(format!(
+            "claude-switch-ui-apply-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.json");
+        let vault = dir.join("state.dat");
+        fs::write(&settings, r#"{"env":{}}"#).unwrap();
+        let mut svc = AppService::with_paths(settings, vault).unwrap();
+        let pid = svc
+            .save_provider(
+                None,
+                ProviderDraft {
+                    name: "假数据供应商".into(),
+                    base_url: "https://api.example.test".into(),
+                    models_url: String::new(),
+                    auth: AuthMode::Bearer,
+                    api_key: "fake-test-token-not-real-0123456789".into(),
+                    models: vec!["fake-model-a".into()],
+                },
+            )
+            .unwrap();
+        let mut st = UiState::new(svc, 1.0);
+        st.selected_provider = Some(pid);
+        st.selected_model = Some("fake-model-a".into());
+        let idle = st.make_main_vm();
+        assert_eq!(idle.apply_view, ApplyVisual::Idle);
+        assert!(idle.enabled.apply && !idle.applying);
+
+        let make_run = |finished: Option<Result<ApplyOutcome, ApplyError>>, shown: f32| ApplyInFlight {
+            provider_id: pid,
+            model: "fake-model-a".into(),
+            started: Instant::now() - Duration::from_secs(2),
+            last_tick: Instant::now() - Duration::from_millis(16),
+            shown,
+            stage: Arc::new(AtomicU8::new(ApplyStage::Done.code())),
+            slot: Arc::new(Mutex::new(None)),
+            join: None,
+            finished,
+        };
+
+        // 成功返回已就绪、进度已接近满格：一帧后进入绿色「应用成功」，期间其他写入口锁定。
+        st.apply_in_flight = Some(make_run(
+            Some(Ok(ApplyOutcome { already_active: false, record: None })),
+            0.99,
+        ));
+        st.poll_apply();
+        assert!(st.apply_in_flight.is_none());
+        assert!(st.apply_success_until.is_some(), "green success state armed");
+        let vm = st.make_main_vm();
+        assert_eq!(vm.apply_view, ApplyVisual::Success);
+        assert!(!vm.applying);
+        assert!(!vm.enabled.apply, "成功态按钮自身不再接受重复点击");
+        assert!(
+            vm.enabled.refresh && vm.enabled.add && vm.enabled.edit && vm.enabled.delete && vm.enabled.test,
+            "后台写入已结束，其他入口应恢复；只有应用按钮暂时保持成功反馈"
+        );
+        assert!(st.toast.is_none(), "成功反馈由按钮承担，不再弹旧的底部 toast");
+
+        // 停留期到点：恢复普通 accent 主按钮，可再次应用。
+        st.apply_success_until = Some(Instant::now() - Duration::from_millis(1));
+        st.poll_apply();
+        assert!(st.apply_success_until.is_none());
+        let back = st.make_main_vm();
+        assert_eq!(back.apply_view, ApplyVisual::Idle);
+        assert!(back.enabled.apply);
+
+        // 后台返回会话保护拒绝：立即退出进度态，用新的短文案弹窗，不使用成功绿。
+        st.apply_in_flight = Some(make_run(
+            Some(Err(ApplyError {
+                kind: ApplyErrorKind::SessionNotIdle,
+                message: "claude agents --json 未返回 PID 4444 的会话状态".into(),
+            })),
+            0.4,
+        ));
+        st.poll_apply();
+        assert!(st.apply_in_flight.is_none());
+        assert!(st.apply_success_until.is_none());
+        let modal = st.modal.as_ref().expect("failure modal shown");
+        assert_eq!(modal.vm.title, "配置应用失败");
+        assert_eq!(modal.vm.message, APPLY_SESSION_NOT_IDLE_MESSAGE);
+        assert!(!modal.vm.message.contains("claude agents --json"));
+        assert!(modal.vm.danger);
+        assert_eq!(modal.vm.buttons.len(), 1);
+        assert_eq!(modal.vm.buttons[0].label, "知道了");
+        let after_fail = st.make_main_vm();
+        assert_eq!(after_fail.apply_view, ApplyVisual::Idle);
+        drop(st);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
