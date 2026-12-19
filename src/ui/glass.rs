@@ -17,23 +17,25 @@
 //!    区域只保留「整个像素方格都在圆角 SDF 轮廓内」的像素（圆角弧段逐像素内缩约 1 物理
 //!    像素，直边仍保留最外一行/列），轮廓上的抗锯齿过渡完全交给分层窗口的预乘 alpha 合成，
 //!    主窗口的不透明霜面不会从圆角处探出；区域以整数网格多边形提交，不依赖 GDI 圆弧近似。
+//!    外壳层在轮廓内完全不透明（只有抗锯齿覆盖率决定边缘透明度），所以圆角内缩出的那条
+//!    仅由外壳绘制的环带与直边亮沿的复合结果一致，不会被背后的桌面衬成亮楔形。
 //! 4. **最大化**：去掉窗口区域并隐藏外壳层，让内容方形铺满工作区（`WM_GETMINMAXINFO` 负责
 //!    把最大化矩形限制在显示器工作区，不遮住任务栏）；还原时重新裁切并显示外壳。
 //!
-//! 纯计算部分（[`rounded_rect_sdf`]、[`paint_halo_pixels`]、[`Frost::render`]、[`metrics_for`]、
-//! 以及 `claude_switch::window_shape` 里的圆角区域计算）不接触 Win32，单元测试可以直接调用。
+//! 纯计算部分（[`Frost::render`]、[`metrics_for`]、以及 `claude_switch::window_shape` 里的
+//! `rounded_rect_sdf`、圆角区域与外壳像素合成）不接触 Win32，单元测试可以直接调用。
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
 use super::paint::Canvas;
-use claude_switch::window_shape::rounded_region_polygon;
-pub use claude_switch::window_shape::{Metrics, metrics_for, rounded_rect_sdf};
+use claude_switch::window_shape::{paint_halo_rgba, rounded_region_polygon};
+pub use claude_switch::window_shape::{Metrics, metrics_for};
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SIZE};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-    DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, CreatePolygonRgn, DeleteDC, DeleteObject, GetDC,
@@ -63,10 +65,6 @@ pub const FROST_MIX: f32 = 0.90;
 const SNAP_CELL: i32 = 10;
 /// 三轮盒式模糊的半径（格）。5 格 ≈ 50px 盒宽，三轮后的等效高斯标准差约 5.5 格 ≈ 55px。
 const SNAP_BLUR_RADIUS: usize = 5;
-
-fn clamp01(v: f32) -> f32 {
-    v.clamp(0.0, 1.0)
-}
 
 // ---------------------------------------------------------------------------
 // 霜面底图
@@ -380,9 +378,8 @@ impl Frost {
 /// * `w`、`h`：主窗口客户区物理尺寸；缓冲与霜面比它四周各大 `m.margin`。
 /// * `frost`：同一坐标系的霜面底图，用来给玻璃沿与抗锯齿边取色（保证与窗口内霜面无缝）。
 ///
-/// SDF 距离换算到玻璃外轮廓：`d = 0` 是外轮廓线，`d = -rim` 是主窗口区域边界。
-/// 亮边亮度用 `t_rim = clamp(1 + d/rim)` 从轮廓处的 1 线性衰减到区域边界的 0，
-/// 因此在主窗口硬裁剪的接缝处颜色与窗口内部霜面完全连续。
+/// 像素合成的纯计算在 `claude_switch::window_shape::paint_halo_rgba`，这里只把 `Frost`
+/// 的 0xAARRGGBB 像素解包成 RGB 回调，方便库内跨平台单元测试覆盖角部亮沿/抗锯齿行为。
 pub fn paint_halo_pixels(dst: &mut [u8], frost: &Frost, w: usize, h: usize, m: &Metrics) {
     let mi = m.margin as usize;
     let fw = w + 2 * mi;
@@ -393,82 +390,14 @@ pub fn paint_halo_pixels(dst: &mut [u8], frost: &Frost, w: usize, h: usize, m: &
     if dst.len() < fw * fh * 4 || frost.pixels.len() < fw * fh {
         return;
     }
-    dst.fill(0);
-    const SHADOW: [f32; 3] = [38.0, 28.0, 20.0];
-    const HILITE: [f32; 3] = [255.0, 253.0, 255.0];
-    let wf = w as f32;
-    let hf = h as f32;
-    let r = (m.radius as f32).min(0.5 * wf).min(0.5 * hf);
-    let rim = m.rim as f32;
-    let sigma = m.sigma.max(0.5);
-    let ext = m.extend.max(0.5);
-    let margin = mi as f32;
-    // 只有玻璃外轮廓向内 `rim + 2.5px` 以内、向外 `ext + 1px` 以内的环带会写入非零像素；
-    // 内部整块保持透明（由主窗口覆盖）。逐行跳过内部：离上下边不足 band 的行整行处理，
-    // 其余中间行只处理左右两条 band 宽的竖带。需要计算的像素从整窗 ~230 万降到 ~24 万。
-    let band = (mi + m.rim.max(0) as usize + 3).min(fw.max(fh));
-    let mut put = |x: usize, y: usize| {
-        let px = x as f32 + 0.5 - margin;
-        let py = y as f32 + 0.5 - margin;
-        let d = rounded_rect_sdf(px, py, wf, hf, r);
-        if d > ext + 1.0 || d < -rim - 2.5 {
-            return;
-        }
-        // 投影：只在玻璃外侧，随距离高斯衰减。
-        let sa = if d > 0.0 {
-            let t = d / sigma;
-            m.shadow * (-(t * t) * 0.85).exp()
-        } else {
-            0.0
-        };
-        // 抗锯齿覆盖：轮廓线外 0.5px 起衰减到 0。
-        let cov = clamp01(0.5 - d);
-        if cov <= 0.0 && sa <= 0.001 {
-            return;
-        }
-        let t_rim = if d < 0.0 { clamp01(1.0 + d / rim.max(1.0)) } else { 0.0 };
-        let rim_a = 0.48 * t_rim * cov;
-        // 玻璃本体近乎不透明；最外沿略微更透，让投影/桌面隐约透出一点。
-        let pa = (0.965 - 0.08 * t_rim) * cov;
+    paint_halo_rgba(dst, w, h, m, |x, y| {
         let fp = frost.pixels[y * fw + x];
-        let fr = ((fp >> 16) & 0xFF) as f32;
-        let fg = ((fp >> 8) & 0xFF) as f32;
-        let fb = (fp & 0xFF) as f32;
-        let cr = fr + (HILITE[0] - fr) * rim_a;
-        let cg = fg + (HILITE[1] - fg) * rim_a;
-        let cb = fb + (HILITE[2] - fb) * rim_a;
-        let a = pa + (1.0 - pa) * sa;
-        if a <= 0.0005 {
-            return;
-        }
-        // 预乘：玻璃色 * pa + 投影色 * (1-pa) * sa。
-        let rr = cr * pa + SHADOW[0] * (1.0 - pa) * sa;
-        let gg = cg * pa + SHADOW[1] * (1.0 - pa) * sa;
-        let bb = cb * pa + SHADOW[2] * (1.0 - pa) * sa;
-        let i = (y * fw + x) * 4;
-        dst[i] = bb.round().clamp(0.0, 255.0) as u8;
-        dst[i + 1] = gg.round().clamp(0.0, 255.0) as u8;
-        dst[i + 2] = rr.round().clamp(0.0, 255.0) as u8;
-        dst[i + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
-    };
-    for y in 0..fh {
-        if y < band || y + band >= fh {
-            for x in 0..fw {
-                put(x, y);
-            }
-        } else {
-            let left_end = band.min(fw);
-            for x in 0..left_end {
-                put(x, y);
-            }
-            let right_start = fw.saturating_sub(band);
-            if right_start > left_end {
-                for x in right_start..fw {
-                    put(x, y);
-                }
-            }
-        }
-    }
+        [
+            ((fp >> 16) & 0xFF) as f32,
+            ((fp >> 8) & 0xFF) as f32,
+            (fp & 0xFF) as f32,
+        ]
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -479,8 +408,12 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// 主窗口没有系统非客户区：告诉 DWM 不要给 WS_POPUP 加原生圆角/边框颜色。
-/// 圆角、亮沿、投影全部由 [`Glass`] 自绘，避免出现第二层外框或残留阴影。
+/// 主窗口没有系统非客户区：告诉 DWM 不要画原生非客户区，但保留系统圆角偏好，让系统生成的
+/// 拖动缩略图与贴靠预览也跟随圆角。
+///
+/// 静态窗口的圆角、亮沿、投影仍全部由 [`Glass`] 自绘：DWM 的 8px 系统圆角半径小于我们
+/// 自绘的 `18 * scale` 圆角，而且非客户区渲染已关闭，因此不会在静态外观上多出一层边框；
+/// 主窗口区域与外壳已经裁得比系统圆角更靠内。
 pub fn disable_system_frame(hwnd: HWND) {
     unsafe {
         // 关闭 DWM 对非客户区的渲染：WS_THICKFRAME 自绘边框时系统仍可能画一层阴影/细边，
@@ -492,7 +425,9 @@ pub fn disable_system_frame(hwnd: HWND) {
             &ncrp as *const i32 as *const c_void,
             std::mem::size_of::<i32>() as u32,
         );
-        let pref: i32 = DWMWCP_DONOTROUND;
+        // 使用系统圆角（而不是 DONOTROUND）：Windows 11 的拖动缩略图/贴靠预览形状由该偏好
+        // 决定，DONOTROUND 会让它们在拖动时变成直角方块；静态窗口仍由自绘区域与外壳决定。
+        let pref: i32 = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE as u32,
@@ -894,6 +829,7 @@ impl Drop for Glass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use claude_switch::window_shape::rounded_rect_sdf;
 
     fn flat_snap(rgb: [f32; 3]) -> DesktopSnap {
         DesktopSnap::from_grid(0, 0, 10.0, 4, 4, vec![rgb; 16])
@@ -1022,7 +958,7 @@ mod tests {
 
     #[test]
     fn halo_edge_is_seamless_with_window_frost() {
-        // 亮沿在 d=-rim 处衰减到 0：紧贴区域边界内侧的像素颜色 == 霜面颜色，alpha≈0.965。
+        // 亮沿在 d=-rim 处衰减到 0：紧贴区域边界内侧的像素颜色 == 霜面颜色，不透明。
         let (dst, frost, m) = halo_for(200, 120, 1.0);
         let mi = m.margin as usize;
         let fw = 200 + 2 * mi;
@@ -1040,7 +976,7 @@ mod tests {
         let b = dst[i] as f32 / a;
         assert!((r - fr).abs() <= 2.5 && (g - fg).abs() <= 2.5 && (b - fb).abs() <= 2.5,
             "接缝处直通色 ({r},{g},{b}) 应与霜面 ({fr},{fg},{fb}) 连续");
-        assert!(a > 0.90, "玻璃本体 alpha 应≈0.965，实际 {a}");
+        assert!(a > 0.99, "玻璃本体应完全不透明，实际 alpha={a}");
     }
 
     #[test]

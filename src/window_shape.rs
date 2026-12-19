@@ -179,6 +179,113 @@ pub fn rounded_region_polygon(width: i32, height: i32, m: &Metrics) -> Option<Ve
     }
 }
 
+fn clamp01(v: f32) -> f32 {
+    v.clamp(0.0, 1.0)
+}
+
+/// 把「玻璃亮沿 + 抗锯齿外沿 + 柔和投影」写进预乘 BGRA 缓冲 `dst`（纯计算）。
+///
+/// * `w`、`h`：主窗口客户区物理尺寸；缓冲比它四周各大 `m.margin`。
+/// * `dst`：`(w + 2*margin) × (h + 2*margin)` 的预乘 BGRA 字节缓冲（4 字节/像素）。
+/// * `frost_at(x, y)`：返回同一坐标系下霜面底图在缓冲像素 `(x, y)` 处的 RGB（0..255）。
+///
+/// SDF 距离换算到玻璃外轮廓：`d = 0` 是外轮廓线，`d = -rim` 是亮沿衰减终点。
+/// 亮边亮度用 `t_rim = clamp(1 + d/rim)` 从轮廓处的 1 线性衰减到 `d = -rim` 的 0，
+/// 因此在主窗口硬裁剪的接缝处颜色与窗口内部霜面完全连续。
+pub fn paint_halo_rgba<F>(dst: &mut [u8], w: usize, h: usize, m: &Metrics, frost_at: F)
+where
+    F: Fn(usize, usize) -> [f32; 3],
+{
+    let mi = m.margin as usize;
+    let fw = w + 2 * mi;
+    let fh = h + 2 * mi;
+    if fw == 0 || fh == 0 {
+        return;
+    }
+    if dst.len() < fw * fh * 4 {
+        return;
+    }
+    dst.fill(0);
+    const SHADOW: [f32; 3] = [38.0, 28.0, 20.0];
+    const HILITE: [f32; 3] = [255.0, 253.0, 255.0];
+    let wf = w as f32;
+    let hf = h as f32;
+    let r = (m.radius as f32).min(0.5 * wf).min(0.5 * hf);
+    let rim = m.rim as f32;
+    let sigma = m.sigma.max(0.5);
+    let ext = m.extend.max(0.5);
+    let margin = mi as f32;
+    // 只有玻璃外轮廓向内 `rim + 2.5px` 以内、向外 `ext + 1px` 以内的环带会写入非零像素；
+    // 内部整块保持透明（由主窗口覆盖）。逐行跳过内部：离上下边不足 band 的行整行处理，
+    // 其余中间行只处理左右两条 band 宽的竖带。圆角弧在窗口角部可延伸到距两边约 r 的位置，
+    // 因此 band 必须覆盖 `r + rim + 3`，否则 45° 附近的亮沿、抗锯齿与投影会被整块跳过，
+    // 在四角留下能看到背后桌面的透明缺口。
+    let band = (mi + r.ceil() as usize + m.rim.max(0) as usize + 3).min(fw.max(fh));
+    let mut put = |x: usize, y: usize| {
+        let px = x as f32 + 0.5 - margin;
+        let py = y as f32 + 0.5 - margin;
+        let d = rounded_rect_sdf(px, py, wf, hf, r);
+        if d > ext + 1.0 || d < -rim - 2.5 {
+            return;
+        }
+        // 投影：只在玻璃外侧，随距离高斯衰减。
+        let sa = if d > 0.0 {
+            let t = d / sigma;
+            m.shadow * (-(t * t) * 0.85).exp()
+        } else {
+            0.0
+        };
+        // 抗锯齿覆盖：轮廓线外 0.5px 起衰减到 0。
+        let cov = clamp01(0.5 - d);
+        if cov <= 0.0 && sa <= 0.001 {
+            return;
+        }
+        let t_rim = if d < 0.0 { clamp01(1.0 + d / rim.max(1.0)) } else { 0.0 };
+        let rim_a = 0.48 * t_rim * cov;
+        // 轮廓内的玻璃本体完全不透明，只有抗锯齿覆盖率 `cov` 让轮廓像素按面积透出背景。
+        // 主窗口区域在圆角弧段逐像素内缩约 1px，这段环带只能由外壳层单独绘制；若这里保留
+        // 半透明，露出的桌面会把亮沿环带衬成比直边更亮的白色楔形。霜面颜色与主窗口一致，
+        // 因此不透明外壳叠在主窗口上也不会产生接缝。
+        let pa = cov;
+        let fp = frost_at(x, y);
+        let (fr, fg, fb) = (fp[0], fp[1], fp[2]);
+        let cr = fr + (HILITE[0] - fr) * rim_a;
+        let cg = fg + (HILITE[1] - fg) * rim_a;
+        let cb = fb + (HILITE[2] - fb) * rim_a;
+        let a = pa + (1.0 - pa) * sa;
+        if a <= 0.0005 {
+            return;
+        }
+        // 预乘：玻璃色 * pa + 投影色 * (1-pa) * sa。
+        let rr = cr * pa + SHADOW[0] * (1.0 - pa) * sa;
+        let gg = cg * pa + SHADOW[1] * (1.0 - pa) * sa;
+        let bb = cb * pa + SHADOW[2] * (1.0 - pa) * sa;
+        let i = (y * fw + x) * 4;
+        dst[i] = bb.round().clamp(0.0, 255.0) as u8;
+        dst[i + 1] = gg.round().clamp(0.0, 255.0) as u8;
+        dst[i + 2] = rr.round().clamp(0.0, 255.0) as u8;
+        dst[i + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+    };
+    for y in 0..fh {
+        if y < band || y + band >= fh {
+            for x in 0..fw {
+                put(x, y);
+            }
+        } else {
+            let left_end = band.min(fw);
+            for x in 0..left_end {
+                put(x, y);
+            }
+            let right_start = fw.saturating_sub(band);
+            if right_start > left_end {
+                for x in right_start..fw {
+                    put(x, y);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,6 +492,134 @@ mod tests {
                     "scale={scale} {w}x{h} 轮廓到区域的死区 {max_gap:.3}px 过大"
                 );
             }
+        }
+    }
+
+    const HALO_SCALES: [f32; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
+    /// 深色桌面快照混入 90% 奶油后的霜面 RGB，与真实窗口内深色背景时的颜色一致。
+    const HALO_FROST: [f32; 3] = [226.0, 221.0, 214.0];
+
+    fn halo_layer(w: usize, h: usize, scale: f32, frost: [f32; 3]) -> (Vec<u8>, Metrics, usize) {
+        let m = metrics_for(scale);
+        let mi = m.margin as usize;
+        let fw = w + 2 * mi;
+        let fh = h + 2 * mi;
+        let mut dst = vec![0u8; fw * fh * 4];
+        paint_halo_rgba(&mut dst, w, h, &m, |_, _| frost);
+        (dst, m, fw)
+    }
+
+    /// 读缓冲像素，返回 `[R, G, B, A]`（预乘）。
+    fn halo_px(dst: &[u8], fw: usize, x: usize, y: usize) -> [u8; 4] {
+        let i = (y * fw + x) * 4;
+        [dst[i + 2], dst[i + 1], dst[i], dst[i + 3]]
+    }
+
+    #[test]
+    fn halo_corner_ring_and_fringe_have_no_skipped_pixels_at_all_scales() {
+        let (w, h) = (320usize, 240usize);
+        for scale in HALO_SCALES {
+            let (dst, m, fw) = halo_layer(w, h, scale, HALO_FROST);
+            let mi = m.margin as usize;
+            let r = (m.radius as f32).min(0.5 * w as f32).min(0.5 * h as f32);
+            let rim = m.rim as f32;
+            for y in 0..h + 2 * mi {
+                for x in 0..fw {
+                    let px = x as f32 + 0.5 - mi as f32;
+                    let py = y as f32 + 0.5 - mi as f32;
+                    let d = rounded_rect_sdf(px, py, w as f32, h as f32, r);
+                    let a = halo_px(&dst, fw, x, y)[3];
+                    if d >= -rim - 2.5 && d <= -0.5 {
+                        assert!(
+                            a >= 250,
+                            "scale={scale} ({px:.1},{py:.1}) d={d:.3} 轮廓内玻璃本体应不透明，实际 alpha={a}"
+                        );
+                    } else if d > 0.0 && d <= 0.5 {
+                        assert!(a > 0, "scale={scale} ({px:.1},{py:.1}) d={d:.3} 抗锯齿像素被跳过");
+                        assert!(
+                            a as f32 <= 0.65 * 255.0 + 2.0,
+                            "scale={scale} ({px:.1},{py:.1}) 轮廓外像素覆盖率过高 alpha={a}"
+                        );
+                    } else if d > -rim - 2.5 && d <= 0.0 {
+                        assert!(
+                            a > 0,
+                            "scale={scale} ({px:.1},{py:.1}) d={d:.3} 的亮沿像素被跳过（alpha=0）"
+                        );
+                    } else if d > 0.5 && d <= m.sigma {
+                        assert!(
+                            a >= 5,
+                            "scale={scale} ({px:.1},{py:.1}) d={d:.3} 的投影被跳过 alpha={a}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn corner_ring_is_opaque_and_not_brighter_than_straight_edge_rim() {
+        let (w, h) = (400usize, 300usize);
+        for scale in HALO_SCALES {
+            let (dst, m, fw) = halo_layer(w, h, scale, HALO_FROST);
+            let mi = m.margin as usize;
+            let r = (m.radius as f32).min(0.5 * w as f32).min(0.5 * h as f32);
+            let rim = m.rim as f32;
+            // 直边亮沿基准：顶边中点 y=0 行（d=-0.5）是整圈亮沿最亮的位置。
+            let straight = halo_px(&dst, fw, w / 2 + mi, mi);
+            assert_eq!(straight[3], 255, "scale={scale} 直边亮沿应完全不透明: {straight:?}");
+            let straight_max = straight[0].max(straight[1]).max(straight[2]) as f32;
+            let unasc = |p: [u8; 4]| -> [f32; 3] {
+                let a = p[3] as f32 / 255.0;
+                [p[0] as f32 / a, p[1] as f32 / a, p[2] as f32 / a]
+            };
+            let ref_u = unasc(straight);
+            let mut corner_px = 0usize;
+            for y in 0..h + 2 * mi {
+                for x in 0..fw {
+                    let px = x as f32 + 0.5 - mi as f32;
+                    let py = y as f32 + 0.5 - mi as f32;
+                    let d = rounded_rect_sdf(px, py, w as f32, h as f32, r);
+                    if d >= -rim - 2.5 && d <= 0.0 {
+                        let p = halo_px(&dst, fw, x, y);
+                        assert!(p[3] > 0, "scale={scale} ({px:.1},{py:.1}) d={d:.3} 无外壳像素");
+                        let cov = clamp01(0.5 - d);
+                        let a = p[3] as f32 / 255.0;
+                        assert!(
+                            a >= cov - 0.01,
+                            "scale={scale} ({px:.1},{py:.1}) d={d:.3} alpha={a:.3} < 覆盖率 {cov:.3}"
+                        );
+                        let u = unasc(p);
+                        for ch in 0..3 {
+                            assert!(
+                                u[ch] <= ref_u[ch] + 1.5,
+                                "scale={scale} ({px:.1},{py:.1}) d={d:.3} 通道 {ch} 比直边亮沿更亮: {u:?} vs {ref_u:?}"
+                            );
+                            assert!(
+                                p[ch] as f32 <= straight_max * cov + 1.5,
+                                "scale={scale} ({px:.1},{py:.1}) d={d:.3} 预乘通道 {ch} 超过直边亮沿按覆盖率的上限"
+                            );
+                        }
+                        if x < mi + r as usize && y < mi + r as usize {
+                            corner_px += 1;
+                        }
+                    } else if d > 0.0 && d <= 0.5 {
+                        // 轮廓外只允许抗锯齿边（覆盖率 ≤0.5）与投影，不允许亮白楔形。
+                        let p = halo_px(&dst, fw, x, y);
+                        assert!(
+                            p[3] as f32 <= 0.65 * 255.0 + 2.0,
+                            "scale={scale} ({px:.1},{py:.1}) d={d:.3} 轮廓外 alpha 过高: {}",
+                            p[3]
+                        );
+                        let maxc = p[0].max(p[1]).max(p[2]) as f32;
+                        let cov = 0.5 - d;
+                        assert!(
+                            maxc <= straight_max * cov + 40.0,
+                            "scale={scale} ({px:.1},{py:.1}) d={d:.3} 轮廓外颜色过亮: {p:?}"
+                        );
+                    }
+                }
+            }
+            assert!(corner_px > 0, "scale={scale} 应扫描到角部像素");
         }
     }
 
