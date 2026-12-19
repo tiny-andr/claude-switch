@@ -6,7 +6,7 @@
 - CLI 支持 `export --out <FILE> [--force]` / `import --in <FILE>`：把可见供应商（不含隐藏自动导入快照）导出为明文 JSON，并在同一单写者锁下合并回供应商库；导入去重（相同 `name+base_url+auth+key` 跳过，同名同地址但 Key/认证不同自动改名 `name (2)`、`(3)`…），不读写 Claude `settings.json`，不运行会话 guard。导出文件本身含明文 Key（Unix 权限 0600），stdout/stderr/日志仍不回显 Key
 - 窗口支持拖动标题条、从四边/四角缩放与最大化；用户缩放的逻辑下限为 **1000×720**（按有效 DPI 缩放换算成物理像素），默认逻辑尺寸 1252×920，Hero、输入框、列表、工作台和底部操作区随窗口大小自适应
 - 应用空闲时工作集约 12 MB（私有内存约 2 MB），无常驻后台服务或高频轮询
-- 只在 Claude 的 `settings.json` 里改动白名单字段，不生成长期备份文件，不改任何其他文件
+- 只在 Claude 的 `settings.json` 里改动白名单字段，不生成长期备份文件；唯一的额外写入是应用成功后 best-effort 更新 `~/.claude.json` 的 `customApiKeyResponses` 以免 Claude Code 再次询问是否信任该 Key（见「改动边界」）
 - 同一 Windows 登录会话内 GUI 与 `ClaudeSwitchCli.exe` 共用一个单写者互斥体：GUI 已运行时再次启动 GUI 会唤起已有窗口；GUI 占用时 CLI 立即返回结构化 `APP_BUSY`，不会让两个进程用各自的内存快照互相覆盖供应商库。Linux 上 CLI 使用数据目录锁文件上的非阻塞 `flock`，占用时同样返回 `APP_BUSY`（退出码 3）
 
 > 当前版本 **v1.1.0** 适用于 **Windows 10/11 x64**，目标配置文件固定为 `%USERPROFILE%\.claude\settings.json`；Linux（x86_64）上只提供控制台 CLI，目标配置文件为 `$HOME/.claude/settings.json`（见下方「Linux（仅 CLI）」）。
@@ -42,7 +42,7 @@ CLI 退出码：`0` 成功；`2` 用法/不存在/导入输入错误（`USAGE` /
 
 Linux 上不需要也不构建 Win32 GUI、剪贴板、WinHTTP `netcheck` 与 Win32 guard：`cargo build --release --locked` 生成库与控制台 `target/release/ClaudeSwitchCli`（另有一个在 Linux 上仅打印提示并退出 1 的 `ClaudeSwitch` 占位可执行文件）；也可只构建 `cargo build --release --locked --bin ClaudeSwitchCli`。`build.rs` 在非 Windows 上自动跳过 rc 图标/清单嵌入。Windows 上原有 GUI + CLI 构建方式不变。
 
-- **路径**：Claude 配置为 `$HOME/.claude/settings.json`（镜像 Windows `%USERPROFILE%\.claude\settings.json`；`HOME` 未设置会给出明确错误）。本工具数据目录为 `$XDG_DATA_HOME/claude-switch`（`XDG_DATA_HOME` 已设置且非空时），否则 `$HOME/.local/share/claude-switch`，其中保存 `state.dat`、`claude-switch.log` 与锁文件 `claude-switch.lock`。
+- **路径**：Claude 配置为 `$HOME/.claude/settings.json`（镜像 Windows `%USERPROFILE%\.claude\settings.json`；`HOME` 未设置会给出明确错误）。Claude Code 信任文件为 `$CLAUDE_CONFIG_DIR/.claude.json`（`CLAUDE_CONFIG_DIR` 已设置且非空时）否则 `$HOME/.claude.json`（Windows 为 `%USERPROFILE%\.claude.json`）。本工具数据目录为 `$XDG_DATA_HOME/claude-switch`（`XDG_DATA_HOME` 已设置且非空时），否则 `$HOME/.local/share/claude-switch`，其中保存 `state.dat`、`claude-switch.log` 与锁文件 `claude-switch.lock`。
 - **供应商库**：Linux 没有 DPAPI，`state.dat` 按约定保存 `AppData` 的明文 JSON，文件权限固定 `0600`，临时文件 + 原子替换，读取/保存执行同样的完整性校验；Windows 上仍走 DPAPI 加密路径。导出文件在 Unix 上也固定 `0600`。请注意 `state.dat` 与导出 JSON 都含明文 Key/Token，需限制访问权限与备份范围。
 - **单写者锁**：在数据目录 `claude-switch.lock` 上做非阻塞 `flock(LOCK_EX | LOCK_NB)`，被占用时与 Windows 一样返回 `APP_BUSY` 退出码 3；Linux 无 GUI 进程。
 - **会话 guard**：扫描 `/proc` 识别 Claude Code CLI（`claude`，以及命令行含 `@anthropic-ai/claude-code` 的 `node`/`bun`；排除 Claude Desktop 路径/名称），发现进程后运行 `claude agents --json`，沿用与 Windows 相同的判定：每个检测到的 PID 都必须为 `idle`，否则（忙碌、缺少 PID、探测拒绝/超时/输出异常）CLI 返回 `CLAUDE_BUSY`（退出码 3）。`import`/`export` 不运行 guard、不读写 Claude 配置。
@@ -82,7 +82,8 @@ Linux 上不需要也不构建 Win32 GUI、剪贴板、WinHTTP `netcheck` 与 Wi
 
 - 只更新 `env` 中**已经存在**的可选槽位；不存在的槽位不会创建。
 - 切换认证方式时写入所选认证键，并删除另一个旧认证键，避免两套凭据共存。
-- 其余环境变量、根对象中的其他字段、键顺序、缩进、数字写法、换行符（CRLF/LF）、BOM 都保留。写入采用同目录临时文件 + 原子替换；不改其他 Claude 文件（如 `~/.claude.json`），也不改系统环境变量。
+- 其余环境变量、根对象中的其他字段、键顺序、缩进、数字写法、换行符（CRLF/LF）、BOM 都保留。写入采用同目录临时文件 + 原子替换；不改系统环境变量。
+- 应用成功写入 `settings.json` 后，工具会 best-effort 预批准 Claude Code 的 API Key 信任：在 `$CLAUDE_CONFIG_DIR/.claude.json`（未设置或为空时为 `$HOME/.claude.json`，Windows 为 `%USERPROFILE%\.claude.json`）的 `customApiKeyResponses.approved` 中加入本次写入 Key（`ANTHROPIC_AUTH_TOKEN` 或 `ANTHROPIC_API_KEY`）的**最后 20 个字符**，并把同一后缀从 `rejected` 中移除；文件或 `customApiKeyResponses` 缺失时会创建。只改该字段，其余内容原样保留，同样使用临时文件 + 原子替换，Unix 上保留已有文件权限（新文件 0600），Windows 上拒绝符号链接/重解析点。该步骤失败（文件缺失且无法创建、只读、格式异常等）只记脱敏告警，不回滚也不影响切换；少于 20 个字符的 Key 跳过且不输出任何敏感信息。撤销不会改动 `~/.claude.json`，已写入的批准会保留。
 - 顶层 `model` 字段只检测提示，**不会修改**；名字含 `MODEL` 的其他环境变量也只提示、不修改。
 - 第一版要求配置文件已经存在且是严格 UTF-8 JSON 对象；文件缺失、带注释或尾逗号、重复键、关键字段类型不对时会拒绝修改并显示原因，不会替你重写或“修复”配置。
 - Base URL 接受 `https://`，以及本机回环或局域网私有地址的 `http://`：`localhost` / `127.0.0.1` / `[::1]`，`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`，IPv6 ULA `fc00::/7`。公网 `http://` 会被拒绝，避免明文传输 Key；局域网 `http://` 仍可能被同网段设备监听，只应用于你信任的网络（如自建 Magpie 网关 `http://192.168.1.12:3425`）。这里要填 Claude Code 的 **Anthropic 兼容地址**，不能以 `/v1` 结尾，因为 Claude Code 会再追加 `/v1/messages`；例如 MiniMax 应填 `https://api.minimax.cn/anthropic`，而不是 OpenAI 兼容地址 `https://api.minimax.cn/v1`。保存、检测、拉取和应用前都会校验并给出修正提示；已有 Claude 配置的只读展示不受影响。

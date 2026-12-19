@@ -4606,7 +4606,11 @@ mod tests {
 
         // 成功返回已就绪、进度已接近满格：一帧后进入绿色「应用成功」，期间其他写入口锁定。
         st.apply_in_flight = Some(make_run(
-            Some(Ok(ApplyOutcome { already_active: false, record: None })),
+            Some(Ok(ApplyOutcome {
+                already_active: false,
+                record: None,
+                key_trust: claude_switch::service::KeyTrustOutcome::NotAttempted,
+            })),
             0.99,
         ));
         st.poll_apply();

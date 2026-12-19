@@ -618,6 +618,7 @@ struct ApplyDto {
     model: String,
     changed_fields: Vec<String>,
     next_action: &'static str,
+    key_trust: &'static str,
 }
 
 #[derive(Serialize)]
@@ -758,6 +759,7 @@ fn command_apply(backend: &mut dyn Backend, provider_id: u64, model: &str, json:
         model: model.to_string(),
         changed_fields,
         next_action: if outcome.already_active { "none" } else { "start_new_session" },
+        key_trust: outcome.key_trust.code(),
     };
     if json {
         Ok(compact_json(&dto))
@@ -1237,6 +1239,9 @@ fn human_apply(dto: &ApplyDto) -> String {
     }
     let _ = writeln!(out, "provider: {} {}", dto.provider_id, clip(&dto.provider_name, 48));
     let _ = writeln!(out, "model: {}", clip(&dto.model, 160));
+    if dto.key_trust == "failed" {
+        out.push_str("warning: could not pre-approve the key in Claude Code trust config; Claude Code may ask you to trust it.\n");
+    }
     if dto.next_action == "start_new_session" {
         out.push_str("next: start a new Claude Code session.\n");
     }
@@ -1517,10 +1522,19 @@ mod tests {
         assert_eq!(value["provider_name"], "Fixture Provider");
         assert_eq!(value["model"], NEW_MODEL);
         assert_eq!(value["next_action"], "start_new_session");
+        assert_eq!(value["key_trust"], "approved");
         assert!(value["changed_fields"].as_array().unwrap().iter().any(|v| v == "ANTHROPIC_MODEL"));
         for secret in [KEY, OLD_KEY] {
             assert!(!applied.stdout.contains(secret) && !applied.stderr.contains(secret));
         }
+        let suffix = crate::settings::key_trust_suffix(KEY).unwrap();
+        let trust_path = env.dir.join(".claude.json");
+        let trust_value: Value =
+            serde_json::from_slice(&fs::read(&trust_path).unwrap()).unwrap();
+        assert_eq!(
+            trust_value["customApiKeyResponses"]["approved"],
+            serde_json::json!([suffix])
+        );
         let disk = env.settings_json();
         assert_eq!(disk["env"]["ANTHROPIC_BASE_URL"], "https://new.example.test");
         assert_eq!(disk["env"]["ANTHROPIC_MODEL"], NEW_MODEL);
@@ -1543,6 +1557,7 @@ mod tests {
         assert_eq!(value["already_active"], true);
         assert_eq!(value["changed_fields"], serde_json::json!([]));
         assert_eq!(value["next_action"], "none");
+        assert_eq!(value["key_trust"], "not_attempted");
         assert_eq!(fs::read(&env.settings).unwrap(), after_first);
 
         // undo 也保留 guard：忙碌时拒绝且配置保持已应用状态。
@@ -1552,6 +1567,7 @@ mod tests {
         assert_eq!(json(&refused.stdout)["error"]["retryable"], true);
         assert_eq!(fs::read(&env.settings).unwrap(), after_first);
 
+        let trust_before_undo = fs::read(&trust_path).unwrap();
         let undone = invoke(&env, &["undo", "--json"], None);
         assert_eq!(undone.exit, 0, "stdout={} stderr={}", undone.stdout, undone.stderr);
         let value = json(&undone.stdout);
@@ -1568,6 +1584,7 @@ mod tests {
         assert_eq!(restored["env"]["ANTHROPIC_API_KEY"], OLD_KEY);
         assert!(restored["env"].get("ANTHROPIC_AUTH_TOKEN").is_none());
         assert_eq!(restored["theme"], "dark");
+        assert_eq!(fs::read(&trust_path).unwrap(), trust_before_undo, "undo 不触碰信任文件");
 
         let listed = invoke(&env, &["providers", "--json"], None);
         assert_eq!(json(&listed.stdout)["providers"][0]["current"], false);
@@ -1576,6 +1593,45 @@ mod tests {
         let value = json(&nothing.stdout);
         assert_eq!(value["error"]["code"], "NOTHING_TO_UNDO");
         assert_eq!(value["error"]["retryable"], false);
+    }
+
+    #[test]
+    fn apply_reports_trust_failure_but_still_succeeds_without_leaking() {
+        let env = CliEnv::new("trust-failed-json");
+        let id = env.add_provider();
+        let id_text = id.to_string();
+        let trust = env.dir.join(".claude.json");
+        let malformed = r#"{"secret":"MALFORMED-TRUST-SECRET", not json"#;
+        fs::write(&trust, malformed).unwrap();
+
+        let applied = invoke(&env, &["apply", "--provider", &id_text, "--model", NEW_MODEL, "--json"], None);
+        assert_eq!(applied.exit, 0, "stdout={} stderr={}", applied.stdout, applied.stderr);
+        assert!(applied.stderr.is_empty());
+        let value = json(&applied.stdout);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["schema"], 1);
+        assert_eq!(value["key_trust"], "failed");
+        assert_eq!(value["next_action"], "start_new_session");
+        for forbidden in [KEY, OLD_KEY, "MALFORMED-TRUST-SECRET", "customApiKeyResponses"] {
+            assert!(!applied.stdout.contains(forbidden), "CLI leaked {forbidden}");
+        }
+        assert_eq!(env.settings_json()["env"]["ANTHROPIC_MODEL"], NEW_MODEL);
+        assert_eq!(fs::read_to_string(&trust).unwrap(), malformed, "malformed trust file untouched");
+
+        // 人读输出同样只给简短告警，仍成功退出。
+        let env2 = CliEnv::new("trust-failed-human");
+        let id2 = env2.add_provider();
+        let id2_text = id2.to_string();
+        let trust2 = env2.dir.join(".claude.json");
+        fs::write(&trust2, malformed).unwrap();
+        let human = invoke(&env2, &["apply", "--provider", &id2_text, "--model", NEW_MODEL], None);
+        assert_eq!(human.exit, 0, "stdout={} stderr={}", human.stdout, human.stderr);
+        assert!(human.stdout.starts_with("Applied.\n"));
+        assert!(human.stdout.contains("warning:"), "stdout={}", human.stdout);
+        assert!(human.stdout.lines().count() <= 6, "human apply output too long: {}", human.stdout);
+        assert!(!human.stdout.contains(KEY) && !human.stdout.contains("MALFORMED-TRUST-SECRET"));
+        assert_eq!(env2.settings_json()["env"]["ANTHROPIC_MODEL"], NEW_MODEL);
+        assert_eq!(fs::read_to_string(&trust2).unwrap(), malformed);
     }
 
     #[test]

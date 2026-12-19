@@ -64,6 +64,7 @@ impl Sandbox {
             .env("XDG_DATA_HOME", &self.local)
             .env("LOCALAPPDATA", &self.local)
             .env("APPDATA", self.dir.join("appdata"))
+            .env_remove("CLAUDE_CONFIG_DIR")
             .output()
             .expect("spawn ClaudeSwitchCli")
     }
@@ -148,13 +149,23 @@ fn real_console_process_contract_providers_errors_and_single_writer_lock() {
         assert_eq!(value["provider_id"], id);
         assert_eq!(value["model"], MODEL);
         assert_eq!(value["next_action"], "start_new_session");
+        assert_eq!(value["key_trust"], "approved");
         let disk: Value = serde_json::from_slice(&fs::read(&sandbox.settings).unwrap()).unwrap();
         assert_eq!(disk["env"]["ANTHROPIC_MODEL"], MODEL);
         assert_eq!(disk["env"]["ANTHROPIC_BASE_URL"], "https://new.integration.test");
+        let suffix = claude_switch::settings::key_trust_suffix(KEY).unwrap();
+        let trust_path = sandbox.home.join(".claude.json");
+        let trust: Value = serde_json::from_slice(&fs::read(&trust_path).unwrap()).unwrap();
+        assert_eq!(
+            trust["customApiKeyResponses"]["approved"],
+            serde_json::json!([suffix])
+        );
+        let trust_before_undo = fs::read(&trust_path).unwrap();
         let undo = sandbox.run(&["undo", "--json"]);
         assert_eq!(exit_code(&undo), 0, "stderr={}", String::from_utf8_lossy(&undo.stderr));
         assert_eq!(stdout_json(&undo)["undone_model"], MODEL);
         assert_eq!(fs::read(&sandbox.settings).unwrap(), before);
+        assert_eq!(fs::read(&trust_path).unwrap(), trust_before_undo, "undo must not touch trust file");
     } else {
         assert_eq!(code, 3, "unexpected apply result: {value}");
         assert_eq!(value["ok"], false);

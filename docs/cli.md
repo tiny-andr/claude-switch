@@ -41,10 +41,11 @@ ClaudeSwitchCli providers --json
 - `current` 与 GUI 的绿色「当前配置」同一判定，来自磁盘实际配置；最多一个 `true`。`pending` 为 `true` 表示有未解决的写前日志，apply/undo 会被阻止。
 
 ```json
-{"ok":true,"schema":1,"command":"apply","already_active":false,"provider_id":2,"provider_name":"Work","model":"claude-opus-5-5","changed_fields":["ANTHROPIC_BASE_URL","ANTHROPIC_AUTH_TOKEN","ANTHROPIC_MODEL"],"next_action":"start_new_session"}
+{"ok":true,"schema":1,"command":"apply","already_active":false,"provider_id":2,"provider_name":"Work","model":"claude-opus-5-5","changed_fields":["ANTHROPIC_BASE_URL","ANTHROPIC_AUTH_TOKEN","ANTHROPIC_MODEL"],"next_action":"start_new_session","key_trust":"approved"}
 ```
 
-- `already_active:true` 时 `changed_fields` 为空、`next_action` 为 `none`，重复调用是幂等成功。
+- `already_active:true` 时 `changed_fields` 为空、`next_action` 为 `none`、`key_trust` 为 `not_attempted`，重复调用是幂等成功。
+- 应用成功写入 Claude `settings.json` 后，会 best-effort 把本次写入 Key 的最后 20 个字符加入 Claude Code 信任文件 `~/.claude.json`（`$CLAUDE_CONFIG_DIR/.claude.json` 非空时优先，Windows 为 `%USERPROFILE%\.claude.json`）的 `customApiKeyResponses.approved` 并从 `rejected` 移除，只改该字段、保留其余内容，避免下次启动 Claude Code 再次询问是否信任该 Key。`key_trust` 报告结果：`approved` / `already_approved` / `skipped_short_key`（Key 少于 20 字符）/ `failed`（文件缺失且无法创建、只读或格式异常，只在日志记脱敏告警）；失败不影响退出码、切换结果或撤销，`undo` 也不改动该信任文件。
 - 隐藏的旧版自动导入快照不出现在 `providers`，也不能通过 CLI 应用或导出。
 
 ```json

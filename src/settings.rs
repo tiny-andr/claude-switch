@@ -151,6 +151,45 @@ fn unix_settings_path(home: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".claude").join("settings.json"))
 }
 
+/// 解析 Claude Code 自身的 `~/.claude.json` 路径：`CLAUDE_CONFIG_DIR`（非空）优先，
+/// 否则回落到用户主目录（Linux/macOS 为 `HOME`，Windows 为 `USERPROFILE`）。
+fn resolve_claude_config_path(
+    config_dir: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(dir) = config_dir.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join(".claude.json"));
+    }
+    let home = home.filter(|v| !v.is_empty())?;
+    Some(PathBuf::from(home).join(".claude.json"))
+}
+
+#[cfg(windows)]
+pub fn default_claude_config_path() -> Result<PathBuf, String> {
+    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR");
+    let home = std::env::var_os("USERPROFILE");
+    resolve_claude_config_path(config_dir.as_deref(), home.as_deref()).ok_or_else(|| {
+        "无法确定 Claude Code 配置路径：环境变量 CLAUDE_CONFIG_DIR 与 USERPROFILE 均为空".to_string()
+    })
+}
+
+#[cfg(not(windows))]
+pub fn default_claude_config_path() -> Result<PathBuf, String> {
+    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR");
+    let home = std::env::var_os("HOME");
+    unix_claude_config_path(config_dir.as_deref(), home.as_deref()).ok_or_else(|| {
+        "无法确定 Claude Code 配置路径：环境变量 CLAUDE_CONFIG_DIR 与 HOME 均为空".to_string()
+    })
+}
+
+#[cfg(not(windows))]
+fn unix_claude_config_path(
+    config_dir: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    resolve_claude_config_path(config_dir, home)
+}
+
 // ---------------------------------------------------------------------------
 // 严格 JSON 扫描器（保留每个节点的原始字节区间）
 // ---------------------------------------------------------------------------
@@ -1379,6 +1418,273 @@ pub fn apply_plan(plan: &WritePlan) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
+// Claude Code API Key 信任（~/.claude.json）
+// ---------------------------------------------------------------------------
+
+/// 预批准 API Key 的结果。密钥过短时跳过，不视为错误。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyTrustResult {
+    Approved,
+    AlreadyApproved,
+    SkippedShortKey,
+}
+
+const TRUST_BAD_DOCUMENT: &str = "Claude Code 配置文件格式不符合预期";
+
+/// Claude Code 用 Key 的最后 20 个字符作为信任条目标识；不足 20 个字符无法计算。
+pub fn key_trust_suffix(api_key: &str) -> Option<String> {
+    let chars: Vec<char> = api_key.chars().collect();
+    if chars.len() < 20 {
+        return None;
+    }
+    Some(chars[chars.len() - 20..].iter().collect())
+}
+
+/// 删除数组中指定下标元素的字节区间编辑（保留其余元素的原始字节）。
+fn array_remove_edits(nodes: &[JNode], remove: &[usize]) -> Vec<Edit> {
+    let mut edits = Vec::new();
+    if remove.is_empty() {
+        return edits;
+    }
+    if remove.len() == nodes.len() {
+        if let (Some(first), Some(last)) = (nodes.first(), nodes.last()) {
+            edits.push(Edit { start: first.start, end: last.end, bytes: Vec::new() });
+        }
+        return edits;
+    }
+    let mut i = 0;
+    while i < remove.len() {
+        let mut j = i;
+        while j + 1 < remove.len() && remove[j + 1] == remove[j] + 1 {
+            j += 1;
+        }
+        let first_idx = remove[i];
+        let last_idx = remove[j];
+        if first_idx == 0 {
+            // 从开头删除：去掉首个元素到下一个保留元素之前（含逗号与空白）。
+            edits.push(Edit {
+                start: nodes[0].start,
+                end: nodes[last_idx + 1].start,
+                bytes: Vec::new(),
+            });
+        } else {
+            // 从上一个保留元素的结尾删到最后一个被删元素结尾（含其前面的逗号）。
+            edits.push(Edit {
+                start: nodes[first_idx - 1].end,
+                end: nodes[last_idx].end,
+                bytes: Vec::new(),
+            });
+        }
+        i = j + 1;
+    }
+    edits
+}
+
+/// 只修改 `customApiKeyResponses`，保留其余字段（包括缩进、键顺序、BOM 与换行）原样。
+/// 返回修改后的字节与是否发生变化。
+fn modify_trust_document(original: &[u8], suffix: &str) -> Result<(Vec<u8>, bool), String> {
+    let doc = parse_json_document(original).map_err(|_| TRUST_BAD_DOCUMENT.to_string())?;
+    let root_members = doc.root.as_object().ok_or_else(|| TRUST_BAD_DOCUMENT.to_string())?;
+    if find_member(root_members, "customApiKeyResponses").is_none() {
+        let text = format!(
+            "{}:{{\"approved\":[{}]}}",
+            json_quote("customApiKeyResponses"),
+            json_quote(suffix)
+        );
+        let edit = insert_members_edit(&doc.root, &[text])?;
+        let state = apply_edits(original, vec![edit])?;
+        return Ok((state, true));
+    }
+
+    let mut state = original.to_vec();
+    let mut changed = false;
+
+    // 阶段 1：确保 approved 数组包含后缀。
+    {
+        let doc1 = parse_json_document(&state).map_err(|_| TRUST_BAD_DOCUMENT.to_string())?;
+        let root1 = doc1.root.as_object().ok_or_else(|| TRUST_BAD_DOCUMENT.to_string())?;
+        let responses = find_member(root1, "customApiKeyResponses")
+            .ok_or_else(|| TRUST_BAD_DOCUMENT.to_string())?;
+        let response_members = responses
+            .value
+            .as_object()
+            .ok_or_else(|| TRUST_BAD_DOCUMENT.to_string())?;
+        match find_member(response_members, "approved") {
+            None => {
+                let text = format!("{}:[{}]", json_quote("approved"), json_quote(suffix));
+                let edit = insert_members_edit(&responses.value, &[text])?;
+                state = apply_edits(&state, vec![edit])?;
+                changed = true;
+            }
+            Some(member) => {
+                let JKind::Array(nodes) = &member.value.kind else {
+                    return Err(TRUST_BAD_DOCUMENT.to_string());
+                };
+                if !nodes.iter().any(|node| node.as_str() == Some(suffix)) {
+                    let edit = match nodes.last() {
+                        Some(last) => Edit {
+                            start: last.end,
+                            end: last.end,
+                            bytes: format!(",{}", json_quote(suffix)).into_bytes(),
+                        },
+                        None => Edit {
+                            start: member.value.start + 1,
+                            end: member.value.start + 1,
+                            bytes: json_quote(suffix).into_bytes(),
+                        },
+                    };
+                    state = apply_edits(&state, vec![edit])?;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // 阶段 2：从 rejected 中移除后缀（若存在）。
+    {
+        let doc2 = parse_json_document(&state).map_err(|_| TRUST_BAD_DOCUMENT.to_string())?;
+        let root2 = doc2.root.as_object().ok_or_else(|| TRUST_BAD_DOCUMENT.to_string())?;
+        let responses = find_member(root2, "customApiKeyResponses")
+            .ok_or_else(|| TRUST_BAD_DOCUMENT.to_string())?;
+        let response_members = responses
+            .value
+            .as_object()
+            .ok_or_else(|| TRUST_BAD_DOCUMENT.to_string())?;
+        if let Some(member) = find_member(response_members, "rejected") {
+            let JKind::Array(nodes) = &member.value.kind else {
+                return Err(TRUST_BAD_DOCUMENT.to_string());
+            };
+            let remove: Vec<usize> = nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, node)| node.as_str() == Some(suffix))
+                .map(|(idx, _)| idx)
+                .collect();
+            if !remove.is_empty() {
+                let edits = array_remove_edits(nodes, &remove);
+                state = apply_edits(&state, edits)?;
+                changed = true;
+            }
+        }
+    }
+
+    // 最终自校验：结果必须仍是合法 JSON 对象。
+    let check = parse_json_document(&state).map_err(|_| TRUST_BAD_DOCUMENT.to_string())?;
+    if check.root.as_object().is_none() {
+        return Err(TRUST_BAD_DOCUMENT.to_string());
+    }
+    Ok((state, changed))
+}
+
+fn write_trust_document_atomic(
+    path: &Path,
+    bytes: &[u8],
+    original: Option<&[u8]>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("无法创建 Claude Code 配置目录：{err}"))?;
+        }
+    }
+
+    let mut temp: Option<PathBuf> = None;
+    for _ in 0..8 {
+        let candidate = temp_candidate(path);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(mut f) => {
+                let write_res = f.write_all(bytes).and_then(|_| f.sync_all());
+                drop(f);
+                if let Err(err) = write_res {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(format!("写入 Claude Code 临时文件失败：{err}"));
+                }
+                temp = Some(candidate);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("无法创建 Claude Code 临时文件：{err}")),
+        }
+    }
+    let Some(tmp) = temp else {
+        return Err("无法创建 Claude Code 临时文件：重试次数用尽".to_string());
+    };
+
+    // Unix 上保留已有文件的权限位，绝不放宽；新文件以 0600 创建。
+    #[cfg(unix)]
+    if original.is_some() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = match fs::metadata(path) {
+            Ok(meta) => meta.permissions().mode() & 0o7777,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("无法读取 Claude Code 配置文件权限：{err}"));
+            }
+        };
+        if let Err(err) = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("无法设置 Claude Code 临时文件权限：{err}"));
+        }
+    }
+
+    // 替换前再确认原文件内容未被其他程序改动。
+    if let Some(original) = original {
+        match fs::read(path) {
+            Ok(now) if now == original => {}
+            Ok(_) => {
+                let _ = fs::remove_file(&tmp);
+                return Err("Claude Code 配置文件在处理期间发生变化，已跳过写入".to_string());
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("重新读取 Claude Code 配置文件失败：{err}"));
+            }
+        }
+    }
+
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("原子替换 Claude Code 配置文件失败：{err}"));
+    }
+    Ok(())
+}
+
+/// best-effort 预批准：把 `api_key` 最后 20 个字符加入 Claude Code 的 approved 列表，
+/// 并从 rejected 中移除。任何失败都只返回脱敏原因（不含 Key 或文件内容），由调用方记日志。
+pub fn approve_claude_api_key(path: &Path, api_key: &str) -> Result<KeyTrustResult, String> {
+    let Some(suffix) = key_trust_suffix(api_key) else {
+        return Ok(KeyTrustResult::SkippedShortKey);
+    };
+
+    let existed = match fs::symlink_metadata(path) {
+        Ok(_) => {
+            reject_reparse_target(path)?;
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(format!("无法检查 Claude Code 配置文件：{err}")),
+    };
+    let original = if existed {
+        Some(fs::read(path).map_err(|err| format!("读取 Claude Code 配置文件失败：{err}"))?)
+    } else {
+        None
+    };
+    let (state, changed) = modify_trust_document(original.as_deref().unwrap_or(b"{}"), &suffix)?;
+    if !changed {
+        return Ok(KeyTrustResult::AlreadyApproved);
+    }
+    write_trust_document_atomic(path, &state, original.as_deref())?;
+    Ok(KeyTrustResult::Approved)
+}
+
+// ---------------------------------------------------------------------------
 // tests
 // ---------------------------------------------------------------------------
 
@@ -2087,4 +2393,350 @@ mod tests {
         assert!(r.error.is_none());
         assert_eq!(r.detected.unwrap().base_url.as_deref(), Some("https://new.example.com/api"));
     }
+
+    // ---- Claude Code API Key 信任预批准 ---------------------------------
+
+    const TRUST_KEY: &str = "sk-fixture-0123456789abcdefghij";
+    const TRUST_SUFFIX: &str = "0123456789abcdefghij";
+
+    #[test]
+    fn key_trust_suffix_uses_last_20_chars_and_skips_short_keys() {
+        assert_eq!(key_trust_suffix(TRUST_KEY).as_deref(), Some(TRUST_SUFFIX));
+        assert_eq!(
+            key_trust_suffix("01234567890123456789").as_deref(),
+            Some("01234567890123456789")
+        );
+        assert_eq!(key_trust_suffix(&"x".repeat(19)), None);
+        assert_eq!(key_trust_suffix(""), None);
+        assert_eq!(key_trust_suffix("短密钥"), None);
+    }
+
+    #[test]
+    fn approve_adds_suffix_preserves_other_bytes_and_removes_rejected() {
+        let dir = TestDir::new("trust-modify");
+        let path = dir.path.join(".claude.json");
+        let original = r#"{
+  "userID": "user-secret-123",
+  "mcpServers": {"srv": {"token": "mcp-token"}},
+  "customApiKeyResponses": {
+    "approved": ["existing-suffix-000000"],
+    "rejected": ["old-rej", "0123456789abcdefghij", "keep-rej"],
+    "other": 1
+  },
+  "flags": [1, 2.50, true, null],
+  "note": "中文"
+}"#;
+        fs::write(&path, original.as_bytes()).unwrap();
+
+        let result = approve_claude_api_key(&path, TRUST_KEY).unwrap();
+        assert_eq!(result, KeyTrustResult::Approved);
+        let expected = original
+            .replace(
+                r#"["existing-suffix-000000"]"#,
+                r#"["existing-suffix-000000","0123456789abcdefghij"]"#,
+            )
+            .replace(
+                r#"["old-rej", "0123456789abcdefghij", "keep-rej"]"#,
+                r#"["old-rej", "keep-rej"]"#,
+            );
+        assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
+
+        // 再次调用：已批准且不在 rejected -> 不改写。
+        let result = approve_claude_api_key(&path, TRUST_KEY).unwrap();
+        assert_eq!(result, KeyTrustResult::AlreadyApproved);
+        assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
+    }
+
+    #[test]
+    fn approve_creates_missing_file_and_custom_responses_container() {
+        let dir = TestDir::new("trust-create");
+        let missing = dir.path.join(".claude.json");
+        let result = approve_claude_api_key(&missing, TRUST_KEY).unwrap();
+        assert_eq!(result, KeyTrustResult::Approved);
+        let v: serde_json::Value = serde_json::from_slice(&fs::read(&missing).unwrap()).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "customApiKeyResponses": {"approved": [TRUST_SUFFIX]}
+            })
+        );
+        assert_eq!(entries(&dir), vec![".claude.json".to_string()]);
+
+        // 已有文件但没有 customApiKeyResponses：只在根对象末尾追加，其余字节不变。
+        let dir2 = TestDir::new("trust-no-container");
+        let path2 = dir2.path.join(".claude.json");
+        let body = r#"{"userID":"u1","nested":{"n":[1,2.50]}}"#;
+        fs::write(&path2, body).unwrap();
+        assert_eq!(
+            approve_claude_api_key(&path2, TRUST_KEY).unwrap(),
+            KeyTrustResult::Approved
+        );
+        let expected = format!(
+            r#"{{"userID":"u1","nested":{{"n":[1,2.50]}},"customApiKeyResponses":{{"approved":["{TRUST_SUFFIX}"]}}}}"#
+        );
+        assert_eq!(fs::read_to_string(&path2).unwrap(), expected);
+
+        // 空 customApiKeyResponses 对象 / 空 approved 数组 / 缺 approved 但有 rejected。
+        for (name, body, expected_approved, expected_rejected) in [
+            (
+                "empty-responses",
+                r#"{"x":1,"customApiKeyResponses":{}}"#,
+                vec![TRUST_SUFFIX],
+                None,
+            ),
+            (
+                "empty-approved",
+                r#"{"customApiKeyResponses":{"approved":[]}}"#,
+                vec![TRUST_SUFFIX],
+                None,
+            ),
+            (
+                "only-rejected",
+                r#"{"customApiKeyResponses":{"rejected":["other"]}}"#,
+                vec![TRUST_SUFFIX],
+                Some(vec!["other"]),
+            ),
+        ] {
+            let p = dir2.path.join(format!("{name}.json"));
+            fs::write(&p, body).unwrap();
+            assert_eq!(
+                approve_claude_api_key(&p, TRUST_KEY).unwrap(),
+                KeyTrustResult::Approved,
+                "{name}"
+            );
+            let v: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+            let responses = &v["customApiKeyResponses"];
+            let approved: Vec<&str> = responses["approved"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_str().unwrap())
+                .collect();
+            assert_eq!(approved, expected_approved, "{name}");
+            match expected_rejected {
+                None => assert!(responses.get("rejected").is_none(), "{name}"),
+                Some(expected) => assert_eq!(
+                    responses["rejected"],
+                    serde_json::json!(expected),
+                    "{name}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn approve_removes_rejected_from_first_middle_last_and_duplicates() {
+        let dir = TestDir::new("trust-rejected");
+        for (name, rejected, expected) in [
+            ("only", format!(r#"["{TRUST_SUFFIX}"]"#), serde_json::json!([])),
+            (
+                "first",
+                format!(r#"["{TRUST_SUFFIX}","keep"]"#),
+                serde_json::json!(["keep"]),
+            ),
+            (
+                "last",
+                format!(r#"["keep","{TRUST_SUFFIX}"]"#),
+                serde_json::json!(["keep"]),
+            ),
+            (
+                "middle",
+                format!(r#"["a","{TRUST_SUFFIX}","b"]"#),
+                serde_json::json!(["a", "b"]),
+            ),
+            (
+                "duplicates",
+                format!(r#"["a","{TRUST_SUFFIX}","{TRUST_SUFFIX}","b"]"#),
+                serde_json::json!(["a", "b"]),
+            ),
+            (
+                "with-non-string",
+                format!(r#"[1,"{TRUST_SUFFIX}",true,null]"#),
+                serde_json::json!([1, true, null]),
+            ),
+        ] {
+            let p = dir.path.join(format!("{name}.json"));
+            let body = format!(r#"{{"customApiKeyResponses":{{"approved":[],"rejected":{rejected}}}}}"#);
+            fs::write(&p, body).unwrap();
+            assert_eq!(
+                approve_claude_api_key(&p, TRUST_KEY).unwrap(),
+                KeyTrustResult::Approved,
+                "{name}"
+            );
+            let v: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+            assert_eq!(v["customApiKeyResponses"]["rejected"], expected, "{name}");
+            assert_eq!(
+                v["customApiKeyResponses"]["approved"],
+                serde_json::json!([TRUST_SUFFIX]),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn approve_tolerates_malformed_and_invalid_shapes_without_touching_file() {
+        let dir = TestDir::new("trust-malformed");
+        let cases: Vec<(&str, &[u8])> = vec![
+            ("not-json", b"{\"secret\":\"MALFORMED-CONTENT\", not json"),
+            ("empty", b""),
+            ("root-array", b"[\"MALFORMED-CONTENT\"]"),
+            ("responses-not-object", b"{\"customApiKeyResponses\": []}"),
+            ("approved-not-array", b"{\"customApiKeyResponses\":{\"approved\":\"x\"}}"),
+            ("rejected-not-array", b"{\"customApiKeyResponses\":{\"approved\":[],\"rejected\":{}}}"),
+        ];
+        for (name, body) in cases {
+            let p = dir.path.join(format!("{name}.json"));
+            fs::write(&p, body).unwrap();
+            let err = approve_claude_api_key(&p, TRUST_KEY).unwrap_err();
+            assert!(!err.is_empty(), "{name}");
+            assert!(!err.contains(TRUST_KEY), "{name}: error leaked key");
+            assert!(!err.contains(TRUST_SUFFIX), "{name}: error leaked suffix");
+            assert!(!err.contains("MALFORMED-CONTENT"), "{name}: error leaked file content");
+            assert_eq!(fs::read(&p).unwrap(), body, "{name}: must not modify malformed file");
+        }
+    }
+
+    #[test]
+    fn approve_skips_short_key_without_touching_or_creating_file() {
+        let dir = TestDir::new("trust-short");
+        let missing = dir.path.join(".claude.json");
+        assert_eq!(
+            approve_claude_api_key(&missing, "short-key-123").unwrap(),
+            KeyTrustResult::SkippedShortKey
+        );
+        assert!(!missing.exists());
+        assert!(entries(&dir).is_empty());
+
+        let existing = dir.path.join(".claude.json");
+        fs::write(&existing, b"{\"keep\":1}").unwrap();
+        assert_eq!(
+            approve_claude_api_key(&existing, "short-key-123").unwrap(),
+            KeyTrustResult::SkippedShortKey
+        );
+        assert_eq!(fs::read(&existing).unwrap(), b"{\"keep\":1}");
+    }
+
+    #[test]
+    fn approve_preserves_bom_and_crlf_and_refuses_symlink() {
+        let dir = TestDir::new("trust-bom");
+        let path = dir.path.join(".claude.json");
+        let mut bytes = Vec::from(BOM);
+        bytes.extend_from_slice(b"{\r\n  \"other\": \"keep\",\r\n  \"customApiKeyResponses\": {\"approved\": []}\r\n}\r\n");
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            approve_claude_api_key(&path, TRUST_KEY).unwrap(),
+            KeyTrustResult::Approved
+        );
+        let after = fs::read(&path).unwrap();
+        assert!(after.starts_with(&BOM));
+        assert!(after.ends_with(b"\r\n"));
+        assert!(after.windows(4).any(|w| w == b"\r\n  "));
+        let v: serde_json::Value =
+            serde_json::from_slice(after.strip_prefix(&BOM).unwrap()).unwrap();
+        assert_eq!(v["other"], "keep");
+        assert_eq!(v["customApiKeyResponses"]["approved"], serde_json::json!([TRUST_SUFFIX]));
+
+        #[cfg(unix)]
+        {
+            let link = dir.path.join("link.json");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            let before = fs::read(&path).unwrap();
+            let err = approve_claude_api_key(&link, "another-key-0123456789abcdef").unwrap_err();
+            assert!(!err.is_empty());
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approve_preserves_existing_unix_permissions_and_refusal_keeps_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new("trust-perms");
+        let path = dir.path.join(".claude.json");
+        fs::write(&path, b"{\"other\":1}").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(
+            approve_claude_api_key(&path, TRUST_KEY).unwrap(),
+            KeyTrustResult::Approved
+        );
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "已有文件权限不得被放宽或改变");
+        assert_eq!(entries(&dir), vec![".claude.json".to_string()]);
+    }
+
+    #[test]
+    fn claude_config_path_resolution_prefers_config_dir_then_home() {
+        use std::ffi::OsStr;
+        let cfg = OsStr::new("/tmp/claude-switch-cfg-test");
+        let home = OsStr::new("/tmp/claude-switch-home-test");
+        assert_eq!(
+            resolve_claude_config_path(Some(cfg), Some(home)).unwrap(),
+            PathBuf::from("/tmp/claude-switch-cfg-test/.claude.json")
+        );
+        assert_eq!(
+            resolve_claude_config_path(Some(OsStr::new("")), Some(home)).unwrap(),
+            PathBuf::from("/tmp/claude-switch-home-test/.claude.json")
+        );
+        assert_eq!(
+            resolve_claude_config_path(None, Some(home)).unwrap(),
+            PathBuf::from("/tmp/claude-switch-home-test/.claude.json")
+        );
+        assert!(resolve_claude_config_path(None, None).is_none());
+        assert!(resolve_claude_config_path(Some(OsStr::new("")), Some(OsStr::new(""))).is_none());
+        #[cfg(windows)]
+        assert_eq!(
+            resolve_claude_config_path(
+                Some(OsStr::new(r"C:\Users\u\.claude")),
+                Some(OsStr::new(r"C:\Users\u"))
+            )
+            .unwrap(),
+            PathBuf::from(r"C:\Users\u\.claude").join(".claude.json")
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_default_claude_config_path_uses_config_dir_then_home() {
+        use std::ffi::OsStr;
+        let cfg = OsStr::new("/tmp/claude-switch-cfg-test");
+        let home = OsStr::new("/tmp/claude-switch-home-test");
+        assert_eq!(
+            unix_claude_config_path(Some(cfg), Some(home)).unwrap(),
+            PathBuf::from("/tmp/claude-switch-cfg-test/.claude.json")
+        );
+        assert_eq!(
+            unix_claude_config_path(Some(OsStr::new("")), Some(home)).unwrap(),
+            PathBuf::from("/tmp/claude-switch-home-test/.claude.json")
+        );
+        assert!(unix_claude_config_path(Some(OsStr::new("")), Some(OsStr::new(""))).is_none());
+        assert!(unix_claude_config_path(None, None).is_none());
+        if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+            let p = default_claude_config_path().unwrap();
+            assert_eq!(p, PathBuf::from(dir).join(".claude.json"));
+        } else if let Some(actual_home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let p = default_claude_config_path().unwrap();
+            assert_eq!(p, PathBuf::from(actual_home).join(".claude.json"));
+        } else {
+            assert!(default_claude_config_path().is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn default_claude_config_path_prefers_config_dir_then_userprofile() {
+        if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+            let p = default_claude_config_path().unwrap();
+            assert_eq!(p, PathBuf::from(dir).join(".claude.json"));
+        } else if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let p = default_claude_config_path().unwrap();
+            assert_eq!(p, PathBuf::from(profile).join(".claude.json"));
+        } else {
+            assert!(default_claude_config_path().is_err());
+        }
+        if let Ok(p) = default_claude_config_path() {
+            assert_eq!(p.file_name().unwrap(), ".claude.json");
+        }
+    }
+
 }

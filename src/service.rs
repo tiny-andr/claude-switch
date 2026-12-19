@@ -88,11 +88,39 @@ pub fn current_provider_id(
     pool.first().map(|p| p.id)
 }
 
+/// `apply` 时预批准 Claude Code API Key 的结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyTrustOutcome {
+    /// 已写入 approved（并确保不在 rejected 中）。
+    Approved,
+    /// 后缀本就在 approved 且不在 rejected 中，无需改写文件。
+    AlreadyApproved,
+    /// Key 少于 20 个字符，按 Claude Code 的规则无法计算后缀，已跳过。
+    SkippedShortKey,
+    /// best-effort 失败（文件缺失且无法创建、只读、格式异常等）；原因已脱敏并写入日志。
+    Failed(String),
+    /// 本次 apply 没有实际写入 settings.json（如已是目标配置）。
+    NotAttempted,
+}
+
+impl KeyTrustOutcome {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::AlreadyApproved => "already_approved",
+            Self::SkippedShortKey => "skipped_short_key",
+            Self::Failed(_) => "failed",
+            Self::NotAttempted => "not_attempted",
+        }
+    }
+}
+
 /// `apply` 的结果。
 #[derive(Clone, Debug)]
 pub struct ApplyOutcome {
     pub already_active: bool,
     pub record: Option<SwitchRecord>,
+    pub key_trust: KeyTrustOutcome,
 }
 
 /// 应用到 Claude 的可见阶段。后台线程用它驱动按钮内的进度条；它不是写入百分比的承诺，
@@ -186,6 +214,7 @@ impl std::ops::Deref for ApplyError {
 /// 集成层核心控制器。
 pub struct AppService {
     settings_path: PathBuf,
+    claude_config_path: PathBuf,
     vault_path: PathBuf,
     /// 业务日志与本地库放在同一目录：Windows 默认是 %LOCALAPPDATA%\ClaudeSwitch，
     /// Linux 默认是 $XDG_DATA_HOME/claude-switch 或 $HOME/.local/share/claude-switch；
@@ -202,11 +231,24 @@ impl AppService {
     pub fn new_default() -> Result<Self, String> {
         let settings_path = settings::default_settings_path()?;
         let vault_path = vault::default_vault_path()?;
-        Self::with_paths(settings_path, vault_path)
+        let claude_config_path = settings::default_claude_config_path()?;
+        Self::with_paths_and_claude_config(settings_path, vault_path, claude_config_path)
     }
 
-    /// 指定配置路径与本地加密库路径（测试 / 复用入口）。只读写传入的路径。
+    /// 指定配置路径与本地加密库路径（测试 / 复用入口）。只读写传入的路径；
+    /// Claude Code 信任文件按 settings.json 所在目录推导（`<root>/.claude/settings.json` → `<root>/.claude.json`，
+    /// 否则同目录 `.claude.json`），绝不回落到真实用户主目录。
     pub fn with_paths(settings_path: PathBuf, vault_path: PathBuf) -> Result<Self, String> {
+        let claude_config_path = derived_claude_config_path(&settings_path);
+        Self::with_paths_and_claude_config(settings_path, vault_path, claude_config_path)
+    }
+
+    /// 指定配置路径、本地库路径与 Claude Code 信任文件路径（测试 / 沙箱入口）。
+    pub fn with_paths_and_claude_config(
+        settings_path: PathBuf,
+        vault_path: PathBuf,
+        claude_config_path: PathBuf,
+    ) -> Result<Self, String> {
         let vault = Vault::new(vault_path.clone());
         let log_path = vault_path
             .parent()
@@ -252,6 +294,7 @@ impl AppService {
 
         Ok(Self {
             settings_path,
+            claude_config_path,
             vault_path,
             log_path,
             vault,
@@ -271,6 +314,10 @@ impl AppService {
 
     pub fn vault_path(&self) -> &Path {
         &self.vault_path
+    }
+
+    pub fn claude_config_path(&self) -> &Path {
+        &self.claude_config_path
     }
 
     /// 每次调用都重新读取磁盘上的 Claude 配置文件。
@@ -428,6 +475,7 @@ impl AppService {
             return Ok(ApplyOutcome {
                 already_active: true,
                 record: None,
+                key_trust: KeyTrustOutcome::NotAttempted,
             });
         }
 
@@ -484,6 +532,42 @@ impl AppService {
             return Err(join_cleanup_error(message, cleanup).into());
         }
 
+        // 成功写入 settings.json 后，best-effort 预批准 Claude Code 的 Key 信任；
+        // 任何失败都只记脱敏告警，不影响本次切换或回滚。
+        let key_trust = match settings::approve_claude_api_key(
+            &self.claude_config_path,
+            target.api_key.trim(),
+        ) {
+            Ok(settings::KeyTrustResult::Approved) => {
+                self.log_line(
+                    "INFO",
+                    &format!(
+                        "已预批准 Claude Code API Key（信任文件：{}）",
+                        self.claude_config_path.display()
+                    ),
+                );
+                KeyTrustOutcome::Approved
+            }
+            Ok(settings::KeyTrustResult::AlreadyApproved) => KeyTrustOutcome::AlreadyApproved,
+            Ok(settings::KeyTrustResult::SkippedShortKey) => {
+                self.log_line(
+                    "INFO",
+                    "API Key 少于 20 个字符，已跳过 Claude Code 信任预批准",
+                );
+                KeyTrustOutcome::SkippedShortKey
+            }
+            Err(reason) => {
+                self.log_line(
+                    "WARN",
+                    &format!(
+                        "apply 已写 Claude 配置，但预批准 Claude Code API Key 失败（信任文件：{}）：{reason}",
+                        self.claude_config_path.display()
+                    ),
+                );
+                KeyTrustOutcome::Failed(reason)
+            }
+        };
+
         // 成功：推进 history、清 pending，再保存本地库。
         observer(ApplyStage::Finalizing);
         let mut finalized = self.data.clone();
@@ -512,6 +596,7 @@ impl AppService {
         Ok(ApplyOutcome {
             already_active: false,
             record: Some(record),
+            key_trust,
         })
     }
 
@@ -625,6 +710,17 @@ impl AppService {
         self.data = cleared;
         Ok(())
     }
+}
+
+/// 注入路径时从 settings.json 推导信任文件位置，避免测试/复用入口触碰真实用户目录。
+fn derived_claude_config_path(settings_path: &Path) -> PathBuf {
+    let parent = settings_path.parent().unwrap_or_else(|| Path::new(""));
+    if parent.file_name() == Some(std::ffi::OsStr::new(".claude")) {
+        if let Some(root) = parent.parent() {
+            return root.join(".claude.json");
+        }
+    }
+    parent.join(".claude.json")
 }
 
 /// 真实环境的 guard 判断（生产入口使用）。
@@ -1995,4 +2091,203 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
     }
+
+    // ------------------------------------------------------------------
+    // Claude Code API Key 信任预批准（~/.claude.json）
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn derived_claude_config_path_maps_settings_locations() {
+        let home = std::env::temp_dir().join("claude-switch-derived-home");
+        let standard = home.join(".claude").join("settings.json");
+        assert_eq!(
+            derived_claude_config_path(&standard),
+            home.join(".claude.json")
+        );
+        let injected = home.join("custom").join("settings.json");
+        assert_eq!(
+            derived_claude_config_path(&injected),
+            home.join("custom").join(".claude.json")
+        );
+        assert_eq!(
+            derived_claude_config_path(Path::new("settings.json")),
+            PathBuf::from(".claude.json")
+        );
+    }
+
+    #[test]
+    fn apply_preapproves_key_and_undo_leaves_trust_file_untouched() {
+        let env = TempEnv::new("trust-apply");
+        env.write_settings(&initial_apply_json());
+        let suffix = settings::key_trust_suffix(TEST_KEY).unwrap();
+        let trust = env.dir.join(".claude.json");
+        let original = format!(
+            r#"{{"userID":"keep-me","customApiKeyResponses":{{"approved":["old-approval"],"rejected":["{suffix}","other-rej"]}},"flags":{{"a":true}}}}"#
+        );
+        fs::write(&trust, &original).unwrap();
+
+        let mut svc = env.service();
+        assert_eq!(svc.claude_config_path(), trust.as_path());
+        let id = add_test_provider(&mut svc);
+        let mut ok = || -> Result<(), String> { Ok(()) };
+        let outcome = svc.apply_with_guard(id, NEW_MODEL, &mut ok).unwrap();
+        assert_eq!(outcome.key_trust, KeyTrustOutcome::Approved);
+        assert!(!outcome.already_active);
+
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&trust).unwrap()).unwrap();
+        assert_eq!(value["userID"], "keep-me");
+        assert_eq!(value["flags"]["a"], true);
+        assert_eq!(
+            value["customApiKeyResponses"]["approved"],
+            serde_json::json!(["old-approval", suffix])
+        );
+        assert_eq!(
+            value["customApiKeyResponses"]["rejected"],
+            serde_json::json!(["other-rej"])
+        );
+        let after_apply = fs::read(&trust).unwrap();
+
+        let log = fs::read_to_string(env.dir.join("claude-switch.log")).unwrap();
+        assert!(log.contains("已预批准"), "log={log}");
+        assert!(!log.contains(TEST_KEY), "日志不得含 Key");
+        assert!(!log.contains(&suffix), "日志不得含 Key 后缀");
+
+        // 撤销只恢复 settings.json，不触碰信任文件，保留已有批准。
+        svc.undo_last_with_guard(&mut ok).unwrap();
+        assert_eq!(fs::read(&trust).unwrap(), after_apply);
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&trust).unwrap()).unwrap();
+        assert_eq!(
+            value["customApiKeyResponses"]["approved"],
+            serde_json::json!(["old-approval", suffix])
+        );
+    }
+
+    #[test]
+    fn apply_api_key_mode_preapproves_the_written_key_and_creates_missing_file() {
+        let env = TempEnv::new("trust-apikey");
+        env.write_settings(&bare_env_json());
+        let suffix = settings::key_trust_suffix(TEST_KEY_2).unwrap();
+        let trust = env.dir.join(".claude.json");
+        assert!(!trust.exists());
+        let mut svc = env.service();
+        let id = svc
+            .save_provider(
+                None,
+                draft(
+                    "API Key 供应商",
+                    "https://api.example.com",
+                    AuthMode::ApiKey,
+                    TEST_KEY_2,
+                    &[NEW_MODEL],
+                ),
+            )
+            .unwrap();
+        let mut ok = || -> Result<(), String> { Ok(()) };
+        let outcome = svc.apply_with_guard(id, NEW_MODEL, &mut ok).unwrap();
+        assert_eq!(outcome.key_trust, KeyTrustOutcome::Approved);
+        let detected = svc.inspect_claude().detected.expect("detected");
+        assert_eq!(detected.api_key.as_deref(), Some(TEST_KEY_2));
+        assert!(detected.auth_token.is_none());
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&trust).unwrap()).unwrap();
+        assert_eq!(
+            value["customApiKeyResponses"]["approved"],
+            serde_json::json!([suffix])
+        );
+    }
+
+    #[test]
+    fn apply_tolerates_malformed_or_unwritable_claude_json_and_still_switches() {
+        let env = TempEnv::new("trust-malformed");
+        env.write_settings(&initial_apply_json());
+        let suffix = settings::key_trust_suffix(TEST_KEY).unwrap();
+        let trust = env.dir.join(".claude.json");
+        let malformed = format!(r#"{{"secret":"MALFORMED-SECRET-CONTENT","customApiKeyResponses":"#);
+        fs::write(&trust, &malformed).unwrap();
+        let mut svc = env.service();
+        let id = add_test_provider(&mut svc);
+        let mut ok = || -> Result<(), String> { Ok(()) };
+        let outcome = svc.apply_with_guard(id, NEW_MODEL, &mut ok).unwrap();
+        assert!(!outcome.already_active);
+        assert!(matches!(outcome.key_trust, KeyTrustOutcome::Failed(_)));
+        assert_eq!(fs::read(&trust).unwrap(), malformed.as_bytes());
+        let detected = svc.inspect_claude().detected.expect("detected after apply");
+        assert_eq!(detected.primary_model.as_deref(), Some(NEW_MODEL));
+        assert!(svc.last_record().is_some());
+        assert!(!svc.pending());
+        let log = fs::read_to_string(env.dir.join("claude-switch.log")).unwrap();
+        assert!(log.contains("WARN") && log.contains("预批准"), "log={log}");
+        assert!(!log.contains(TEST_KEY));
+        assert!(!log.contains(&suffix));
+        assert!(!log.contains("MALFORMED-SECRET-CONTENT"));
+        let vault_bytes = fs::read(&env.vault).unwrap();
+        let vault_text = String::from_utf8_lossy(&vault_bytes);
+        assert!(!vault_text.contains("MALFORMED-SECRET-CONTENT"));
+
+        // 信任目标不可读（目录占位）：同样只告警，不阻止或回滚切换。
+        let env2 = TempEnv::new("trust-directory");
+        env2.write_settings(&bare_env_json());
+        let trust2 = env2.dir.join(".claude.json");
+        fs::create_dir(&trust2).unwrap();
+        let mut svc2 = env2.service();
+        let id2 = add_test_provider(&mut svc2);
+        let outcome2 = svc2.apply_with_guard(id2, NEW_MODEL, &mut ok).unwrap();
+        assert!(!outcome2.already_active);
+        assert!(matches!(outcome2.key_trust, KeyTrustOutcome::Failed(_)));
+        assert_eq!(
+            svc2.inspect_claude().detected.expect("detected").primary_model.as_deref(),
+            Some(NEW_MODEL)
+        );
+        assert!(!svc2.pending());
+        assert!(trust2.is_dir());
+    }
+
+    #[test]
+    fn apply_skips_trust_for_short_key_without_creating_file() {
+        let env = TempEnv::new("trust-short");
+        env.write_settings(&bare_env_json());
+        let trust = env.dir.join(".claude.json");
+        let mut svc = env.service();
+        let id = svc
+            .save_provider(
+                None,
+                draft(
+                    "短 Key 供应商",
+                    "https://api.example.com",
+                    AuthMode::Bearer,
+                    "short-key-123",
+                    &[NEW_MODEL],
+                ),
+            )
+            .unwrap();
+        let mut ok = || -> Result<(), String> { Ok(()) };
+        let outcome = svc.apply_with_guard(id, NEW_MODEL, &mut ok).unwrap();
+        assert_eq!(outcome.key_trust, KeyTrustOutcome::SkippedShortKey);
+        assert!(!outcome.already_active);
+        assert!(!trust.exists());
+        assert_eq!(
+            svc.inspect_claude().detected.expect("detected").primary_model.as_deref(),
+            Some(NEW_MODEL)
+        );
+        let log = fs::read_to_string(env.dir.join("claude-switch.log")).unwrap();
+        assert!(log.contains("跳过"), "log={log}");
+        assert!(!log.contains("short-key-123"));
+    }
+
+    #[test]
+    fn apply_already_active_reports_not_attempted_and_leaves_trust_file_alone() {
+        let env = TempEnv::new("trust-noop");
+        env.write_settings(
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://api.example.com","ANTHROPIC_AUTH_TOKEN":"test-token-not-real-0123456789abcdef","ANTHROPIC_MODEL":"claude-test-sonnet"}}"#,
+        );
+        let trust = env.dir.join(".claude.json");
+        let mut svc = env.service();
+        let provider = svc.providers()[0].clone();
+        let model = provider.models[0].clone();
+        let mut ok = || -> Result<(), String> { Ok(()) };
+        let outcome = svc.apply_with_guard(provider.id, &model, &mut ok).unwrap();
+        assert!(outcome.already_active);
+        assert_eq!(outcome.key_trust, KeyTrustOutcome::NotAttempted);
+        assert!(!trust.exists());
+    }
+
 }
