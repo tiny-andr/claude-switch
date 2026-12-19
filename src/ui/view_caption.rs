@@ -56,8 +56,9 @@ pub fn paint_caption(c: &mut Canvas, width: f32, hover: Option<Hit>, maximized: 
         let title_rect = Rect::new(title_left, 0.0, title_right - title_left, CAPTION_STRIP_H);
         if title_rect.w > 12.0 {
             let f = Font::new(Family::Body, TITLE_FONT, Weight::Medium);
+            let title = i18n::window_title();
             c.text_ellipsis(
-                i18n::t("app.title"),
+                &title,
                 title_rect,
                 f,
                 argb(0xD8, FG),

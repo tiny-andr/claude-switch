@@ -3681,7 +3681,7 @@ impl UiState {
     fn apply_ui_texts(&mut self) {
         unsafe {
             if !self.hwnd.is_null() {
-                let title = to_wide(t("app.title"));
+                let title = to_wide(&i18n::window_title());
                 SetWindowTextW(self.hwnd, title.as_ptr());
             }
             for (h, key) in [
@@ -4183,7 +4183,7 @@ pub fn run_ui() -> Result<(), String> {
                 wy = wa.top + (wh - oh) / 2;
             }
         }
-        let title = to_wide(t("app.title"));
+        let title = to_wide(&i18n::window_title());
         let class = to_wide(MAIN_WINDOW_CLASS);
         let hwnd = CreateWindowExW(
             WS_EX_APPWINDOW,

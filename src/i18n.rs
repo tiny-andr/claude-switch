@@ -236,6 +236,11 @@ pub fn tf_for(lang: Lang, key: &'static str, args: &[(&str, &str)]) -> String {
     interpolate(t_for(lang, key), args)
 }
 
+/// Localized window title including the crate version.
+pub fn window_title() -> String {
+    format!("{} v{}", t("app.title"), env!("CARGO_PKG_VERSION"))
+}
+
 pub fn tf(key: &'static str, args: &[(&str, &str)]) -> String {
     interpolate(t(key), args)
 }
