@@ -602,6 +602,29 @@ pub const TABLE_EN: &[(&str, &str)] = &[
         "editor.fetch_failed",
         "{summary} The list on the left was not changed; adjust and retry or continue editing manually.",
     ),
+    ("editor.template.placeholder", "Start from a template…"),
+    ("editor.template.group.vendor", "MODEL PROVIDERS"),
+    ("editor.template.group.plan", "CODING & TOKEN PLANS"),
+    ("editor.template.group.gateway", "CLOUD & GATEWAYS"),
+    ("editor.use_suggested_models", "Use {n} suggested models"),
+    (
+        "editor.suggested_applied",
+        "Filled {n} suggested models.",
+    ),
+    (
+        "editor.fetch_success_filtered",
+        "{summary} Kept {kept} of {total} models that this template confirms support Anthropic Messages; they replaced the list on the left. Review them, then click “Save provider”.",
+    ),
+    (
+        "editor.fetch_no_confirmed",
+        "{summary} None of the {total} fetched models is confirmed by this template to support Anthropic Messages, so the list on the left was not changed. Use the suggested models or edit manually.",
+    ),
+    ("modal.template_overwrite.title", "Use the “{name}” template?"),
+    (
+        "modal.template_overwrite.message",
+        "This form already has information. Applying the template will replace the provider name, Base URL, authentication mode and models URL, and clear the API Key, model list and fetch status.\n\nSaved providers are not changed.",
+    ),
+    ("btn.use_template", "Use template"),
     (
         "editor.save_missing_provider",
         "Save failed: this provider no longer exists.",
@@ -1027,6 +1050,29 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
         "editor.fetch_failed",
         "{summary} 左侧列表未改动；可修改后重试或继续手动填写。",
     ),
+    ("editor.template.placeholder", "从模板开始（可选）…"),
+    ("editor.template.group.vendor", "模型厂商"),
+    ("editor.template.group.plan", "编程与 Token 套餐"),
+    ("editor.template.group.gateway", "云平台与网关"),
+    ("editor.use_suggested_models", "填入 {n} 个推荐模型"),
+    (
+        "editor.suggested_applied",
+        "已填入 {n} 个推荐模型。",
+    ),
+    (
+        "editor.fetch_success_filtered",
+        "{summary} 已按模板筛选出 {kept}/{total} 个确认支持 Anthropic Messages 的模型，并替换左侧列表；请检查后点击“保存供应商”。",
+    ),
+    (
+        "editor.fetch_no_confirmed",
+        "{summary} 拉取到的 {total} 个模型中，没有模板确认支持 Anthropic Messages 的模型，左侧列表未改动；可填入下方推荐模型或手动填写。",
+    ),
+    ("modal.template_overwrite.title", "使用“{name}”模板？"),
+    (
+        "modal.template_overwrite.message",
+        "表单中已有内容。使用模板会替换供应商名称、Base URL、认证方式和模型列表地址，并清空 API Key、模型列表与拉取状态。\n\n已保存的供应商不受影响。",
+    ),
+    ("btn.use_template", "使用模板"),
     (
         "editor.save_missing_provider",
         "保存失败：该供应商已不存在。",

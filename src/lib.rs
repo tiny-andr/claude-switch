@@ -9,5 +9,6 @@ pub mod model;
 pub mod netcheck;
 pub mod service;
 pub mod settings;
+pub mod templates;
 pub mod vault;
 pub mod window_shape;

@@ -94,6 +94,12 @@ pub enum Hit {
     AuthSelect,
     CopyKey,
     FetchModels,
+    /// 拉取失败/被过滤为空后的一键填入模板推荐模型按钮。
+    UseSuggestedModels,
+    /// 新增页 Hero 右上角的模板选择触发器。
+    TemplateSelect,
+    /// 模板下拉弹层中的一项（下标对应 `templates::all()`）。
+    TemplateItem(usize),
     CancelEdit,
     Save,
     ToastClose,
@@ -132,7 +138,7 @@ impl Hit {
     pub fn is_content_button(self) -> bool {
         !self.is_row()
             && !self.is_caption()
-            && !matches!(self, Hit::ToastClose | Hit::LanguageItem(_))
+            && !matches!(self, Hit::ToastClose | Hit::LanguageItem(_) | Hit::TemplateItem(_))
     }
 }
 
@@ -147,6 +153,8 @@ pub enum Focus {
     Undo,
     Test,
     Apply,
+    /// 新增页 Hero 右上角的模板选择器（自绘）。
+    EditTemplate,
     EditName,
     EditUrl,
     EditModelsUrl,
@@ -155,6 +163,7 @@ pub enum Focus {
     CopyKey,
     EditModels,
     FetchModels,
+    UseSuggestedModels,
     CancelEdit,
     Save,
     ToastClose,
@@ -305,9 +314,18 @@ pub struct EditorVm {
     pub fetch_cancelling: bool,
     pub fetch_status: String,
     pub fetch_tone: Tone,
+    /// 拉取失败/过滤为空后可一键填入的模板推荐模型按钮文案；`None` 时不显示。
+    pub suggested_models_label: Option<String>,
     /// 右侧拉取卡片底部说明，由控制器按当前表单（模型列表地址 / 新增或编辑）生成。
     /// 为空（或仅空白）时几何按默认说明回退。
     pub fetch_caption: String,
+    /// 新增页已选模板展示名；空字符串时画占位文案。编辑已有供应商时不显示模板选择器。
+    pub template_label: String,
+    /// 当前已应用模板在 `templates::all()` 中的下标（仅用于菜单勾选展示，不持久化）。
+    pub template_selected: Option<usize>,
+    pub template_open: bool,
+    /// 仅新增页且无拉取/检测进行中时为 true。
+    pub template_enabled: bool,
     pub edit_error: Option<String>,
     /// 是否在编辑已有供应商（决定复制按钮是否显示等）。
     pub editing: bool,
@@ -1113,6 +1131,8 @@ pub struct EditorGeometry {
 
     pub card: Rect,
     pub hero: Rect,
+    /// 新增页 Hero 右上角的模板下拉触发器（编辑页为零矩形且不绘制）。
+    pub tpl_select: Rect,
     pub eyebrow_y: f32,
     /// 标题顶部 y 与字号。
     pub title_y: f32,
@@ -1154,6 +1174,8 @@ pub struct EditorGeometry {
     pub fetch_aside: Rect,
     pub fetch_btn: Rect,
     pub fetch_status: Option<Rect>,
+    /// 模板推荐模型兜底按钮：占用拉取卡片底部原说明位置，不额外撑高卡片。
+    pub suggested_btn: Option<Rect>,
     pub aside_caption: Rect,
 
     pub footer: Rect,
@@ -1370,13 +1392,22 @@ impl EditorGeometry {
         };
         let caption_lines = est_lines(caption_text, aside_w - aside_pad * 2.0, 11.5).clamp(1, limits.caption);
         let caption_text_h = caption_lines as f32 * 17.825;
+        // 模板兜底按钮复用底部说明槽位：有按钮时不画说明，槽位高度取两者较大值，
+        // 正常情况下（说明 2 行≈35.65px > 34px）不会增加卡片高度。
+        let has_suggested_btn = vm
+            .suggested_models_label
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let bottom_slot_h = if has_suggested_btn { caption_text_h.max(34.0) } else { caption_text_h };
         let aside_content =
-            aside_pad + 44.0 + status_block_h + aside_caption_gap + caption_text_h + aside_pad;
+            aside_pad + 44.0 + status_block_h + aside_caption_gap + bottom_slot_h + aside_pad;
         let textarea_min_h = mix_room(140.0, TEXTAREA_H);
         let models_layout_h = aside_content.max(textarea_min_h);
         let fetch_btn_rel = models_layout_top_rel + aside_pad;
         let fetch_status_rel = Some(fetch_btn_rel + 44.0 + aside_status_gap);
         let aside_caption_y = models_layout_top_rel + models_layout_h - aside_pad - caption_text_h;
+        let suggested_btn_rel = models_layout_top_rel + models_layout_h - aside_pad - bottom_slot_h
+            + (bottom_slot_h - 34.0) / 2.0;
         let s3_fields_h = models_label_rel + label_to_input + models_layout_h - s3_fields_top_rel;
         let s3_h = sec23_pad_top + s3_fields_h.max(s3_head_h) + sec23_pad_bottom;
 
@@ -1463,7 +1494,16 @@ impl EditorGeometry {
         g.fetch_aside = Rect::new(aside_x_rel, base + models_layout_top_rel, aside_w, models_layout_h);
         g.fetch_btn = Rect::new(g.fetch_aside.x + aside_pad, base + fetch_btn_rel, aside_w - aside_pad * 2.0, 44.0);
         g.fetch_status = fetch_status_rel.map(|y| Rect::new(g.fetch_aside.x + aside_pad + 2.0, base + y, aside_w - aside_pad * 2.0 - 4.0, status_text_h));
+        g.suggested_btn = has_suggested_btn.then(|| {
+            Rect::new(g.fetch_btn.x, base + suggested_btn_rel, g.fetch_btn.w, 34.0)
+        });
         g.aside_caption = Rect::new(g.fetch_aside.x + aside_pad, base + aside_caption_y, aside_w - aside_pad * 2.0, caption_text_h);
+
+        // 新增页 Hero 右上角的模板下拉触发器：宽 240–340，右缘与表单字段右缘对齐；
+        // 至少与左侧引导语保留 24px 间隔（最小窗口 1000 宽时为 260px）。
+        let tpl_w = (inner_w - EDITOR_LEAD_MAX_W - 24.0).clamp(240.0, 340.0);
+        let tpl_y_rel = hero_pad_top + mix_room(8.0, 12.0);
+        g.tpl_select = Rect::new(inner_x + inner_w - tpl_w, base + tpl_y_rel, tpl_w, 44.0);
 
         g.footer = Rect::new(card_x, base + footer_top_rel, app_w, footer_h);
         let content_top = base + footer_top_rel + 1.0 + footer_pad_y;
@@ -1502,6 +1542,14 @@ impl EditorGeometry {
         if self.fetch_btn.contains(x, y) && en.fetch {
             return Some(Hit::FetchModels);
         }
+        if let Some(r) = self.suggested_btn {
+            if r.contains(x, y) && en.fetch {
+                return Some(Hit::UseSuggestedModels);
+            }
+        }
+        if !vm.editing && vm.template_enabled && self.tpl_select.contains(x, y) {
+            return Some(Hit::TemplateSelect);
+        }
         if self.cancel_btn.contains(x, y) && en.cancel {
             return Some(Hit::CancelEdit);
         }
@@ -1513,9 +1561,11 @@ impl EditorGeometry {
 
     pub fn focus_rect(&self, f: Focus) -> Option<Rect> {
         Some(match f {
+            Focus::EditTemplate => self.tpl_select,
             Focus::EditAuth => self.auth,
             Focus::CopyKey => self.copy_btn,
             Focus::FetchModels => self.fetch_btn,
+            Focus::UseSuggestedModels => self.suggested_btn?,
             Focus::CancelEdit => self.cancel_btn,
             Focus::Save => self.save_btn,
             _ => return None,

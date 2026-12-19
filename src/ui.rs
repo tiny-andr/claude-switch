@@ -48,6 +48,7 @@ use claude_switch::service::{
     AppService,
 };
 use claude_switch::settings::{CheckLevel, ModelField, SettingsInspection};
+use claude_switch::templates::{self, ModelSupport};
 use zeroize::Zeroizing;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -281,6 +282,8 @@ struct Toast {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ModalAction {
     DeleteProvider(u64),
+    /// 表单已有内容时，确认用指定模板替换。下标对应 `templates::all()`。
+    TemplateConfirm(usize),
     Error,
 }
 
@@ -374,6 +377,17 @@ struct UiState {
     /// 标题条开机自启开关的当前状态。只缓存注册表读回的结果：启动校准/每次切换后刷新，
     /// 不在 prefs.json 另存，系统设置里改过也会被读回。
     autostart_on: bool,
+
+    /// 新增页 Hero 的模板下拉是否展开。展开时隐藏原生输入框子窗口，由父窗口自绘并接管键鼠。
+    tpl_menu_open: bool,
+    /// 下拉中键盘高亮的模板下标（对应 `templates::all()`，与分组标题行无关）。
+    tpl_menu_focus: usize,
+    /// 下拉首个可见条目的下标（含分组标题行），用于滚轮/键盘滚动。
+    tpl_menu_scroll: usize,
+    /// 当前表单最近一次套用的模板下标；只属于本次新增草稿的内存状态，不持久化。
+    tpl_applied: Option<usize>,
+    /// 最近一次拉取失败/空/全被过滤后，是否显示「填入推荐模型」兜底按钮。
+    tpl_fallback_available: bool,
 
     main_scroll: f32,
     edit_scroll: f32,
@@ -567,6 +581,11 @@ impl UiState {
             lang_menu_open: false,
             lang_menu_focus: 0,
             autostart_on: false,
+            tpl_menu_open: false,
+            tpl_menu_focus: 0,
+            tpl_menu_scroll: 0,
+            tpl_applied: None,
+            tpl_fallback_available: false,
             main_scroll: 0.0,
             edit_scroll: 0.0,
             prov_scroll: 0.0,
@@ -962,6 +981,22 @@ impl UiState {
             save: !busy,
             cancel: !fetching && !checking,
         };
+        // 模板只用于新增草稿；编辑已保存的供应商时不显示、也不沿用任何模板状态。
+        let selected_template = if editing {
+            None
+        } else {
+            self.tpl_applied.and_then(|i| templates::all().get(i))
+        };
+        let suggested_models_label = if self.tpl_fallback_available {
+            selected_template
+                .filter(|tpl| !tpl.fallback_models.is_empty())
+                .map(|tpl| {
+                    let n = tpl.fallback_models.len().to_string();
+                    tf("editor.use_suggested_models", &[("n", n.as_str())])
+                })
+        } else {
+            None
+        };
         EditorVm {
             title: self.edit_title.clone(),
             auth_index: self.auth_index,
@@ -977,7 +1012,14 @@ impl UiState {
                 &read_edit(self.h_models_url),
                 &read_edit(self.h_url),
             ),
+            suggested_models_label,
             edit_error: self.edit_error.clone(),
+            template_label: selected_template
+                .map(|tpl| tpl.name.to_string())
+                .unwrap_or_default(),
+            template_selected: self.tpl_applied.filter(|_| selected_template.is_some()),
+            template_open: self.tpl_menu_open && !editing && !busy,
+            template_enabled: !editing && !busy,
             editing,
             enabled: en,
             hover: if self.page == PAGE_EDIT { self.hover } else { None },
@@ -1042,6 +1084,7 @@ impl UiState {
         let show_page = self.page == PAGE_EDIT
             && self.modal.is_none()
             && !self.lang_menu_open
+            && !self.tpl_menu_open
             && self.edit_geo.is_some();
 
         let mut desired: Vec<(bool, i32, i32, i32, i32, bool)> = Vec::with_capacity(5);
@@ -1238,6 +1281,33 @@ impl UiState {
             let evm = self.make_editor_vm();
             let Some(eg) = self.edit_geo.clone() else { return };
             view_editor::paint_editor(c, &evm, &eg);
+            // 模板下拉画在自绘表单之上（打开期间原生 EDIT 由 sync_children 隐藏，
+            // 不会盖住弹层；toast/modal 随后绘制，仍在弹层之上）。
+            if self.tpl_menu_open {
+                let layout = view_editor::template_menu_layout(
+                    eg.tpl_select,
+                    w,
+                    h,
+                    self.tpl_menu_scroll,
+                );
+                self.tpl_menu_scroll = layout.scroll;
+                let hover = match self.hover {
+                    Some(Hit::TemplateItem(i)) => Some(i),
+                    _ => None,
+                };
+                let pressed = match self.pressed {
+                    Some(Hit::TemplateItem(i)) => Some(i),
+                    _ => None,
+                };
+                view_editor::paint_template_menu(
+                    c,
+                    &layout,
+                    hover,
+                    hover.or(Some(self.tpl_menu_focus)),
+                    pressed,
+                    evm.template_selected,
+                );
+            }
         }
 
         // toast（页面上方）
@@ -1341,6 +1411,8 @@ impl UiState {
     }
 
     fn open_lang_menu(&mut self) {
+        // 两个自绘弹层互斥：打开标题条语言菜单前先收起模板下拉。
+        self.close_template_menu();
         if i18n::language_selector_rect(self.client_w, i18n::current_lang()).is_none() {
             self.lang_menu_open = false;
             return;
@@ -1483,6 +1555,23 @@ impl UiState {
                 return if tc.contains(x, y) { Some(Hit::ToastClose) } else { None };
             }
         }
+        if self.tpl_menu_open {
+            let Some(g) = self.edit_geo.as_ref() else { return None };
+            let layout = view_editor::template_menu_layout(
+                g.tpl_select,
+                self.client_w,
+                self.client_h,
+                self.tpl_menu_scroll,
+            );
+            if let Some(i) = layout.item_at(x, y) {
+                return Some(Hit::TemplateItem(i));
+            }
+            if g.tpl_select.contains(x, y) {
+                return Some(Hit::TemplateSelect);
+            }
+            // 弹层打开时模态语义：其余底层表单控件不可命中。
+            return None;
+        }
         if self.page == PAGE_MAIN {
             let g = self.main_geo.as_ref()?;
             let vm = self.make_main_vm();
@@ -1504,6 +1593,7 @@ impl UiState {
     fn native_edit_at(&self, x: f32, y: f32) -> Option<HWND> {
         if self.page != PAGE_EDIT
             || self.modal.is_some()
+            || self.tpl_menu_open
             || self.check.is_some()
             || self.fetch.is_some()
             || y < CAPTION_STRIP_H
@@ -1596,6 +1686,12 @@ impl UiState {
             return;
         }
         let h = self.hit_at(x, y);
+        if self.tpl_menu_open {
+            if let Some(Hit::TemplateItem(i)) = h {
+                // 指针移到哪一行，键盘高亮就同步到哪一行，接着按方向键不会跳回旧位置。
+                self.tpl_menu_focus = i;
+            }
+        }
         let close_hover = matches!(h, Some(Hit::ToastClose));
         if self.hover != h || self.toast_hover_close != close_hover {
             self.hover = h;
@@ -1623,6 +1719,28 @@ impl UiState {
                 // 点击菜单外：关闭菜单并吞掉本次点击（与原生菜单一致）。
                 self.close_lang_menu();
                 self.hover = None;
+                return;
+            }
+        }
+        if self.tpl_menu_open {
+            if let Some(Hit::TemplateItem(i)) = self.hit_at(x, y) {
+                self.pressed = Some(Hit::TemplateItem(i));
+                self.hover = Some(Hit::TemplateItem(i));
+                self.toast_hover_close = false;
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+                self.invalidate();
+                return;
+            }
+            // 点击条目以外：收起菜单并吞掉本次点击；若点的是标题条按钮则继续走下面的
+            // 标题条处理，保证菜单展开时最小化/关闭等窗口操作不被阻塞。
+            let on_caption = self.caption_hit(x, y).is_some();
+            self.close_template_menu();
+            if !on_caption {
+                self.hover = None;
+                self.toast_hover_close = false;
+                self.invalidate();
                 return;
             }
         }
@@ -1723,6 +1841,23 @@ impl UiState {
             self.invalidate();
             return;
         }
+        // 模板下拉条目：松开时仍在同一条目上才触发（按住拖出可取消）。
+        if self.pressed.map_or(false, |h| matches!(h, Hit::TemplateItem(_))) {
+            let pressed = self.pressed.take().unwrap();
+            let ours = unsafe { GetCapture() } == self.hwnd;
+            if ours {
+                unsafe {
+                    ReleaseCapture();
+                }
+            }
+            let cur = self.hit_at(x, y);
+            self.hover = cur;
+            if cur == Some(pressed) {
+                self.perform_click(pressed);
+            }
+            self.invalidate();
+            return;
+        }
         // 模态按钮
         if self.modal.is_some() {
             let hover = self.modal_button_at(x, y);
@@ -1769,6 +1904,39 @@ impl UiState {
         }
         let steps = delta as f32 / 120.0;
         if steps == 0.0 {
+            return;
+        }
+        if self.tpl_menu_open {
+            if let Some(g) = self.edit_geo.as_ref() {
+                let layout = view_editor::template_menu_layout(
+                    g.tpl_select,
+                    self.client_w,
+                    self.client_h,
+                    self.tpl_menu_scroll,
+                );
+                if layout.panel.contains(x, y) {
+                    let rows = (steps.abs().ceil() as usize).max(1) * 3;
+                    let next = if steps > 0.0 {
+                        layout.scroll.saturating_sub(rows)
+                    } else {
+                        (layout.scroll + rows).min(layout.max_scroll)
+                    };
+                    if next != layout.scroll {
+                        self.tpl_menu_scroll = next;
+                        let updated = view_editor::template_menu_layout(
+                            g.tpl_select,
+                            self.client_w,
+                            self.client_h,
+                            next,
+                        );
+                        self.hover = updated.item_at(x, y).map(Hit::TemplateItem);
+                        if let Some(Hit::TemplateItem(i)) = self.hover {
+                            self.tpl_menu_focus = i;
+                        }
+                    }
+                }
+            }
+            self.invalidate();
             return;
         }
         if self.toast_rect.map_or(false, |(tr, _)| tr.contains(x, y)) {
@@ -1867,6 +2035,9 @@ impl UiState {
             Hit::AuthSelect => self.toggle_auth(),
             Hit::CopyKey => self.on_copy_key_clicked(),
             Hit::FetchModels => self.on_fetch_models_clicked(),
+            Hit::UseSuggestedModels => self.on_use_suggested_models(),
+            Hit::TemplateSelect => self.toggle_template_menu(),
+            Hit::TemplateItem(i) => self.choose_template(i),
             Hit::CancelEdit => self.on_cancel_edit(),
             Hit::Save => self.on_editor_save(),
             Hit::ToastClose => self.hide_toast(),
@@ -1957,6 +2128,238 @@ impl UiState {
     // 编辑页辅助
     // -----------------------------------------------------------------------
 
+    /// 打开模板下拉。仅新增草稿、且没有检测/拉取/模态时可用。
+    fn open_template_menu(&mut self) {
+        if self.page != PAGE_EDIT
+            || self.editing_id.is_some()
+            || self.tpl_menu_open
+            || self.modal.is_some()
+            || self.fetch.is_some()
+            || self.check.is_some()
+        {
+            return;
+        }
+        let n = templates::all().len();
+        if n == 0 {
+            return;
+        }
+        if self.lang_menu_open {
+            self.close_lang_menu();
+        }
+        self.tpl_menu_open = true;
+        self.tpl_menu_focus = self.tpl_applied.unwrap_or(0).min(n - 1);
+        self.tpl_menu_scroll = 0;
+        if let Some(g) = self.edit_geo.as_ref() {
+            self.tpl_menu_scroll = view_editor::template_scroll_for_focus(
+                g.tpl_select,
+                self.client_w,
+                self.client_h,
+                0,
+                self.tpl_menu_focus,
+            );
+        }
+        self.pressed = None;
+        if !matches!(self.hover, Some(Hit::TemplateSelect)) {
+            self.hover = None;
+        }
+        self.toast_hover_close = false;
+        // 父窗口成为键盘焦点并接管上下键/回车；原生子窗口在 sync_children 中隐藏，
+        // 让自绘弹层完整显示在表单之上。
+        self.focus = Some(Focus::EditTemplate);
+        unsafe {
+            SetFocus(self.hwnd);
+        }
+        self.sync_children();
+        self.invalidate();
+    }
+
+    fn close_template_menu(&mut self) {
+        if !self.tpl_menu_open {
+            return;
+        }
+        self.tpl_menu_open = false;
+        self.tpl_menu_scroll = 0;
+        if matches!(self.hover, Some(Hit::TemplateItem(_))) {
+            self.hover = None;
+        }
+        if matches!(self.pressed, Some(Hit::TemplateItem(_))) {
+            self.pressed = None;
+        }
+        self.sync_children();
+        self.invalidate();
+    }
+
+    fn toggle_template_menu(&mut self) {
+        if self.tpl_menu_open {
+            self.close_template_menu();
+        } else {
+            self.open_template_menu();
+        }
+    }
+
+    /// 表单里是否存在「用户自己的内容」——手填的字段，或在套用模板后对预填值的改动。
+    /// 仅套用过模板、字段仍是模板原样时不算用户内容，连续切换模板不弹确认。
+    fn editor_has_manual_content(&self) -> bool {
+        let applied = if self.editing_id.is_none() {
+            self.tpl_applied.and_then(|i| templates::all().get(i))
+        } else {
+            None
+        };
+        let auth = if self.auth_index == 1 {
+            AuthMode::ApiKey
+        } else {
+            AuthMode::Bearer
+        };
+        form_has_manual_content(
+            applied,
+            auth,
+            &read_edit(self.h_name),
+            &read_edit(self.h_url),
+            &read_edit(self.h_models_url),
+            &read_edit(self.h_key),
+            &read_edit(self.h_models),
+            self.key_is_masked,
+        )
+    }
+
+    /// 用户在下拉里选定模板：先收起菜单；空白表单直接填入，已有内容则先确认。
+    fn choose_template(&mut self, idx: usize) {
+        if self.page != PAGE_EDIT
+            || self.editing_id.is_some()
+            || self.fetch.is_some()
+            || self.check.is_some()
+            || idx >= templates::all().len()
+        {
+            return;
+        }
+        self.close_template_menu();
+        if self.editor_has_manual_content() {
+            self.show_template_confirm(idx);
+        } else {
+            self.apply_template(idx);
+        }
+    }
+
+    fn show_template_confirm(&mut self, idx: usize) {
+        let Some(tpl) = templates::all().get(idx) else {
+            return;
+        };
+        let title = tf("modal.template_overwrite.title", &[("name", tpl.name)]);
+        let vm = ModalVm {
+            icon: Icon::Refresh,
+            danger: false,
+            title,
+            message: t("modal.template_overwrite.message").to_string(),
+            buttons: vec![
+                ModalButtonVm {
+                    label: t("btn.cancel").to_string(),
+                    icon: None,
+                    style: ButtonStyle::Ghost,
+                    focused: true,
+                },
+                ModalButtonVm {
+                    label: t("btn.use_template").to_string(),
+                    icon: Some(Icon::Check),
+                    style: ButtonStyle::Primary,
+                    focused: false,
+                },
+            ],
+        };
+        self.modal = Some(ModalState {
+            vm,
+            action: ModalAction::TemplateConfirm(idx),
+            // 默认焦点放在「取消」，误按回车不会覆盖已有内容。
+            focus: 0,
+            hover: None,
+            pressed: None,
+        });
+        self.focus = None;
+        self.hover = None;
+        self.pressed = None;
+        self.compute_geometries();
+        self.sync_children();
+        self.invalidate();
+    }
+
+    /// 把模板预填进新增草稿：名称、Base URL、认证方式与可选列表地址。
+    /// 模板均使用服务默认的模型端点，因此清空 models_url；不写入任何模型 ID，
+    /// 不自动拉取、不自动保存。API Key 与模型列表清空后焦点交给 API Key 输入框。
+    fn apply_template(&mut self, idx: usize) {
+        if self.page != PAGE_EDIT || self.editing_id.is_some() {
+            return;
+        }
+        let Some(tpl) = templates::all().get(idx) else {
+            return;
+        };
+        self.tpl_applied = Some(idx);
+        self.tpl_fallback_available = false;
+        self.tpl_menu_open = false;
+        self.tpl_menu_scroll = 0;
+        self.tpl_menu_focus = idx;
+        self.hover = None;
+        self.pressed = None;
+        self.toast_hover_close = false;
+        self.auth_index = match tpl.auth {
+            AuthMode::Bearer => 0,
+            AuthMode::ApiKey => 1,
+        };
+        unsafe {
+            let name = to_wide(tpl.name);
+            SetWindowTextW(self.h_name, name.as_ptr());
+            let url = to_wide(tpl.base_url);
+            SetWindowTextW(self.h_url, url.as_ptr());
+            let empty = to_wide("");
+            SetWindowTextW(self.h_models_url, empty.as_ptr());
+            SetWindowTextW(self.h_models, empty.as_ptr());
+            KillTimer(self.hwnd, TIMER_COPY_ID);
+        }
+        self.reset_key_input();
+        self.copied = false;
+        self.fetch_status = t("editor.fetch_idle").to_string();
+        self.fetch_status_idle = true;
+        self.fetch_tone = Tone::Neutral;
+        self.edit_error = None;
+        self.compute_geometries();
+        self.sync_children();
+        unsafe {
+            SetFocus(self.h_key);
+        }
+        self.invalidate();
+    }
+
+    /// 拉取失败/空/过滤为空后，由用户主动点击把模板推荐模型写入左侧模型列表。
+    fn on_use_suggested_models(&mut self) {
+        if self.page != PAGE_EDIT
+            || self.editing_id.is_some()
+            || self.fetch.is_some()
+            || self.check.is_some()
+        {
+            return;
+        }
+        let Some(tpl) = self.tpl_applied.and_then(|i| templates::all().get(i)) else {
+            return;
+        };
+        if tpl.fallback_models.is_empty() {
+            return;
+        }
+        let joined = tpl.fallback_models.join("\r\n");
+        unsafe {
+            let text = to_wide(&joined);
+            SetWindowTextW(self.h_models, text.as_ptr());
+        }
+        self.tpl_fallback_available = false;
+        self.edit_error = None;
+        let n = tpl.fallback_models.len().to_string();
+        let msg = tf("editor.suggested_applied", &[("n", n.as_str())]);
+        self.set_fetch_status(Tone::Info, &msg);
+        self.compute_geometries();
+        self.sync_children();
+        unsafe {
+            SetFocus(self.h_models);
+        }
+        self.invalidate();
+    }
+
     fn on_key_edit_focused(&mut self) {
         if self.key_is_masked && !self.suppress_key_mask_focus {
             self.key_is_masked = false;
@@ -2003,6 +2406,12 @@ impl UiState {
         self.fetch_tone = Tone::Neutral;
         self.edit_error = None;
         self.key_hint.clear();
+        // 模板选择只属于本次新增草稿；离开页面或改为编辑已有供应商时全部清空。
+        self.tpl_menu_open = false;
+        self.tpl_menu_focus = 0;
+        self.tpl_menu_scroll = 0;
+        self.tpl_applied = None;
+        self.tpl_fallback_available = false;
     }
 
     fn open_editor_new(&mut self) {
@@ -2165,6 +2574,8 @@ impl UiState {
             self.invalidate();
             return;
         }
+        // 每次新的拉取尝试都先收起上一次的兜底按钮；只有本次失败/空/过滤为空时才重新提供。
+        self.tpl_fallback_available = false;
         let base_url = read_edit(self.h_url);
         let models_url = read_edit(self.h_models_url);
         let auth = if self.auth_index == 1 { AuthMode::ApiKey } else { AuthMode::Bearer };
@@ -2241,7 +2652,7 @@ impl UiState {
         }
     }
 
-    fn finish_fetch(&mut self, res: ModelListResult) {
+    fn finish_fetch(&mut self, mut res: ModelListResult) {
         let Some(inf) = self.fetch.take() else { return };
         unsafe {
             KillTimer(self.hwnd, TIMER_FETCH_ID);
@@ -2249,30 +2660,76 @@ impl UiState {
         if let Some(j) = inf.join {
             let _ = j.join();
         }
+        // 拉取期间表单被锁定，且模板下拉与拉取互斥；这里仍只认新增草稿当前套用的模板。
+        let applied_template = if self.editing_id.is_none() {
+            self.tpl_applied.and_then(|i| templates::all().get(i))
+        } else {
+            None
+        };
+        let has_fallback = applied_template.is_some_and(|tpl| !tpl.fallback_models.is_empty());
         match res.status {
             ModelListStatus::Success => {
-                unsafe {
-                    let text = to_wide(&res.models.join("\r\n"));
-                    SetWindowTextW(self.h_models, text.as_ptr());
+                let partial = applied_template.filter(|tpl| tpl.support == ModelSupport::Partial);
+                if let Some(tpl) = partial {
+                    let total = res.models.len();
+                    res.models.retain(|id| templates::is_known_messages_model(tpl, id));
+                    let kept = res.models.len();
+                    if kept == 0 {
+                        // 混合目录里一个已知支持 Messages 的模型都没有：保留左侧原内容，
+                        // 改为提示并提供用户主动点击的推荐模型兜底。
+                        self.tpl_fallback_available = has_fallback;
+                        let total_s = total.to_string();
+                        let msg = tf(
+                            "editor.fetch_no_confirmed",
+                            &[("summary", &res.summary), ("total", total_s.as_str())],
+                        );
+                        self.set_fetch_status(Tone::Warning, &msg);
+                    } else {
+                        unsafe {
+                            let text = to_wide(&res.models.join("\r\n"));
+                            SetWindowTextW(self.h_models, text.as_ptr());
+                        }
+                        self.tpl_fallback_available = false;
+                        let kept_s = kept.to_string();
+                        let total_s = total.to_string();
+                        let msg = tf(
+                            "editor.fetch_success_filtered",
+                            &[
+                                ("summary", &res.summary),
+                                ("kept", kept_s.as_str()),
+                                ("total", total_s.as_str()),
+                            ],
+                        );
+                        self.set_fetch_status(Tone::Success, &msg);
+                    }
+                } else {
+                    unsafe {
+                        let text = to_wide(&res.models.join("\r\n"));
+                        SetWindowTextW(self.h_models, text.as_ptr());
+                    }
+                    self.tpl_fallback_available = false;
+                    self.set_fetch_status(
+                        Tone::Success,
+                        &tf("editor.fetch_success", &[("summary", &res.summary)]),
+                    );
                 }
-                self.set_fetch_status(
-                    Tone::Success,
-                    &tf("editor.fetch_success", &[("summary", &res.summary)]),
-                );
             }
             ModelListStatus::Empty => {
+                self.tpl_fallback_available = has_fallback;
                 self.set_fetch_status(
                     Tone::Warning,
                     &tf("editor.fetch_empty", &[("summary", &res.summary)]),
                 );
             }
             ModelListStatus::Cancelled => {
+                self.tpl_fallback_available = false;
                 self.set_fetch_status(
                     Tone::Neutral,
                     &tf("editor.fetch_cancelled", &[("summary", &res.summary)]),
                 );
             }
             _ => {
+                self.tpl_fallback_available = has_fallback;
                 self.set_fetch_status(
                     Tone::Error,
                     &tf("editor.fetch_failed", &[("summary", &res.summary)]),
@@ -2854,6 +3311,12 @@ impl UiState {
                     self.delete_provider_now(id);
                 }
             }
+            ModalAction::TemplateConfirm(idx) => {
+                // 0 = 取消（默认焦点）；只有明确点击/激活「使用模板」才替换当前草稿。
+                if index == 1 {
+                    self.apply_template(idx);
+                }
+            }
             ModalAction::Error => {}
         }
         self.sync_children();
@@ -2886,9 +3349,56 @@ impl UiState {
     // 键盘
     // -----------------------------------------------------------------------
 
+    /// 模板下拉展开期间的键盘导航。菜单吞掉所有按键，避免把方向键/回车泄漏到表单。
+    fn handle_template_menu_key(&mut self, vk: u16) -> bool {
+        const PAGE_ROWS: usize = 8;
+        let n = templates::all().len();
+        if n == 0 {
+            self.close_template_menu();
+            return true;
+        }
+        let cur = self.tpl_menu_focus.min(n - 1);
+        let next = match vk {
+            VK_ESCAPE => {
+                self.close_template_menu();
+                return true;
+            }
+            VK_RETURN | VK_SPACE => {
+                self.choose_template(cur);
+                return true;
+            }
+            VK_UP => (cur + n - 1) % n,
+            VK_DOWN => (cur + 1) % n,
+            VK_HOME => 0,
+            VK_END => n - 1,
+            VK_PRIOR => cur.saturating_sub(PAGE_ROWS),
+            VK_NEXT => (cur + PAGE_ROWS).min(n - 1),
+            _ => return true,
+        };
+        self.tpl_menu_focus = next;
+        if let Some(g) = self.edit_geo.as_ref() {
+            self.tpl_menu_scroll = view_editor::template_scroll_for_focus(
+                g.tpl_select,
+                self.client_w,
+                self.client_h,
+                self.tpl_menu_scroll,
+                next,
+            );
+        }
+        // 键盘操作后高亮跟随键盘焦点，而不是停在鼠标先前悬停的行上。
+        self.hover = Some(Hit::TemplateItem(next));
+        self.toast_hover_close = false;
+        self.invalidate();
+        true
+    }
+
     fn handle_escape(&mut self) -> bool {
         if self.lang_menu_open {
             self.close_lang_menu();
+            return true;
+        }
+        if self.tpl_menu_open {
+            self.close_template_menu();
             return true;
         }
         if self.modal.is_some() {
@@ -2973,6 +3483,9 @@ impl UiState {
     fn editor_tab_list(&self) -> Vec<TabItem> {
         let evm = self.make_editor_vm();
         let mut list = Vec::new();
+        if !evm.editing && evm.template_enabled {
+            list.push(TabItem::SelfDrawn(Focus::EditTemplate));
+        }
         list.push(TabItem::Native(self.h_name));
         list.push(TabItem::Native(self.h_url));
         list.push(TabItem::Native(self.h_models_url));
@@ -2986,6 +3499,9 @@ impl UiState {
         list.push(TabItem::Native(self.h_models));
         if evm.enabled.fetch {
             list.push(TabItem::SelfDrawn(Focus::FetchModels));
+        }
+        if evm.enabled.fetch && evm.suggested_models_label.is_some() {
+            list.push(TabItem::SelfDrawn(Focus::UseSuggestedModels));
         }
         if evm.enabled.cancel {
             list.push(TabItem::SelfDrawn(Focus::CancelEdit));
@@ -3082,6 +3598,13 @@ impl UiState {
                 }
                 true
             }
+            Some(Focus::EditTemplate) => {
+                if matches!(vk, VK_DOWN | VK_UP | VK_LEFT | VK_RIGHT) {
+                    self.open_template_menu();
+                }
+                true
+            }
+            Some(Focus::UseSuggestedModels) => true,
             _ => false,
         }
     }
@@ -3111,6 +3634,8 @@ impl UiState {
             Focus::EditAuth => self.toggle_auth(),
             Focus::CopyKey => self.on_copy_key_clicked(),
             Focus::FetchModels => self.on_fetch_models_clicked(),
+            Focus::EditTemplate => self.open_template_menu(),
+            Focus::UseSuggestedModels => self.on_use_suggested_models(),
             Focus::CancelEdit => self.on_cancel_edit(),
             Focus::Save => self.on_editor_save(),
             Focus::EditName => unsafe {
@@ -3154,6 +3679,9 @@ impl UiState {
                 _ => {}
             }
             return true;
+        }
+        if self.tpl_menu_open {
+            return self.handle_template_menu_key(vk);
         }
         if self.modal.is_some() {
             match vk {
@@ -3485,6 +4013,42 @@ fn submitted_key_input(key_is_masked: bool, field_text: &str) -> &str {
 
 /// 编辑已有供应商时：只有用户真正输入了非空内容才替换；仅聚焦清掉掩码、或完全
 /// 没聚焦，都继续使用原 Key。新增供应商没有旧 Key，空输入仍保持为空。
+/// 选择另一个模板前，判断即将被替换的内容里是否包含用户自己的东西。
+///
+/// - 未套过模板：必须五项字段全空、认证保持默认 Bearer，才算空白草稿。
+/// - 已套过模板：只有当前字段与模板刚填入的状态完全一致时，才视为「仍是模板自动填充」；
+///   任意字段被手改、认证被手动切换、或已经输入 Key/写入模型（含拉取结果、主动点击的兜底）
+///   都会视为用户内容，切换前需要确认，避免静默丢失。模板名本身、推荐认证值、上一次
+///   拉取失败的状态与兜底按钮都不算用户输入。
+#[allow(clippy::too_many_arguments)]
+fn form_has_manual_content(
+    template: Option<&templates::ProviderTemplate>,
+    auth: AuthMode,
+    name: &str,
+    base_url: &str,
+    models_url: &str,
+    key_input: &str,
+    models_text: &str,
+    key_is_masked: bool,
+) -> bool {
+    let Some(tpl) = template else {
+        return key_is_masked
+            || auth != AuthMode::Bearer
+            || !name.is_empty()
+            || !base_url.is_empty()
+            || !models_url.is_empty()
+            || !key_input.is_empty()
+            || !models_text.is_empty();
+    };
+    key_is_masked
+        || auth != tpl.auth
+        || name != tpl.name
+        || base_url != tpl.base_url
+        || !models_url.is_empty()
+        || !key_input.is_empty()
+        || !models_text.is_empty()
+}
+
 fn resolve_saved_api_key(existing_key: Option<&str>, key_is_masked: bool, field_text: &str) -> String {
     let typed = submitted_key_input(key_is_masked, field_text).trim();
     if typed.is_empty() {
@@ -5037,5 +5601,91 @@ mod tests {
             t("editor.fetch_caption_custom")
         );
         assert!(!t("editor.fetch_idle").is_empty());
+    }
+
+    #[test]
+    fn template_autofill_alone_is_not_manual_content() {
+        // 空白新增草稿：默认 Bearer、五项全空，选第一个模板无需确认。
+        assert!(!form_has_manual_content(
+            None,
+            AuthMode::Bearer,
+            "",
+            "",
+            "",
+            "",
+            "",
+            false
+        ));
+
+        // 每个模板刚自动填充后的状态（ApiKey 与 Bearer 模板都覆盖）都不算用户内容，
+        // 因此不输入任何信息、直接点另一个模板不应弹确认。
+        for id in ["anthropic", "deepseek", "minimax", "openrouter", "digitalocean"] {
+            let tpl = templates::find(id).unwrap_or_else(|| panic!("missing template {id}"));
+            assert!(
+                !form_has_manual_content(
+                    Some(tpl),
+                    tpl.auth,
+                    tpl.name,
+                    tpl.base_url,
+                    "",
+                    "",
+                    "",
+                    false
+                ),
+                "模板 {id} 的自动填充被误判为用户输入"
+            );
+        }
+        let deepseek = templates::find("deepseek").unwrap();
+        let minimax = templates::find("minimax").unwrap();
+        assert_eq!(deepseek.auth, AuthMode::ApiKey);
+        assert_eq!(minimax.auth, AuthMode::Bearer);
+    }
+
+    #[test]
+    fn manual_edits_or_credentials_after_template_still_require_confirmation() {
+        let tpl = templates::find("deepseek").unwrap();
+        let clean = |auth: AuthMode,
+                     name: &str,
+                     base_url: &str,
+                     models_url: &str,
+                     key_input: &str,
+                     models_text: &str,
+                     key_is_masked: bool| {
+            form_has_manual_content(
+                Some(tpl),
+                auth,
+                name,
+                base_url,
+                models_url,
+                key_input,
+                models_text,
+                key_is_masked,
+            )
+        };
+        assert!(!clean(AuthMode::ApiKey, tpl.name, tpl.base_url, "", "", "", false));
+        // 任意手改预填字段、改认证、填 Key、填/拉取/兜底模型或额外列表地址 -> 有用户内容。
+        assert!(clean(AuthMode::ApiKey, "我的 DeepSeek", tpl.base_url, "", "", "", false));
+        assert!(clean(AuthMode::ApiKey, tpl.name, "https://example.com/anthropic", "", "", "", false));
+        assert!(clean(AuthMode::ApiKey, tpl.name, tpl.base_url, "https://api.deepseek.com", "", "", false));
+        assert!(clean(AuthMode::ApiKey, tpl.name, tpl.base_url, "", "sk-user-typed", "", false));
+        assert!(clean(AuthMode::ApiKey, tpl.name, tpl.base_url, "", "", "deepseek-chat", false));
+        assert!(clean(AuthMode::Bearer, tpl.name, tpl.base_url, "", "", "", false));
+        assert!(clean(AuthMode::ApiKey, tpl.name, tpl.base_url, "", "", "", true));
+        // 手改后恢复成模板原值：最终没有用户内容，无需确认。
+        assert!(!clean(AuthMode::ApiKey, tpl.name, tpl.base_url, "", "", "", false));
+
+        // 没套过模板时，任何手填字段或切到 API Key 都算已有内容。
+        assert!(!form_has_manual_content(None, AuthMode::Bearer, "", "", "", "", "", false));
+        for manual in [
+            form_has_manual_content(None, AuthMode::Bearer, "自定义", "", "", "", "", false),
+            form_has_manual_content(None, AuthMode::Bearer, "", "https://example.com", "", "", "", false),
+            form_has_manual_content(None, AuthMode::Bearer, "", "", "https://example.com/v1", "", "", false),
+            form_has_manual_content(None, AuthMode::Bearer, "", "", "", "sk-user-typed", "", false),
+            form_has_manual_content(None, AuthMode::Bearer, "", "", "", "", "model-a", false),
+            form_has_manual_content(None, AuthMode::ApiKey, "", "", "", "", "", false),
+            form_has_manual_content(None, AuthMode::Bearer, "", "", "", "", "", true),
+        ] {
+            assert!(manual);
+        }
     }
 }

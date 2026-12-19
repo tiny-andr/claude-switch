@@ -102,6 +102,7 @@ pub fn paint_editor(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
     // ---- Hero ----
     draw_hero_backdrop(c, g.hero, 0.0, true);
     paint_hero_copy(c, vm, g);
+    paint_template_trigger(c, vm, g);
 
     // ---- 表单主体 ----
     // 分隔线横跨表单内容宽：从首节左列起点到字段区右缘（全部由几何 rect 推导，
@@ -280,6 +281,365 @@ fn paint_hero_copy(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
         21.6,
         lead_lines,
     );
+}
+
+// ---------------------------------------------------------------------------
+// 供应商模板：Hero 右上角触发器 + 自绘下拉弹层
+// ---------------------------------------------------------------------------
+
+/// Hero 右上角模板触发器：深色 hero 上的半透明玻璃胶囊。只在新增页绘制。
+fn paint_template_trigger(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
+    if vm.editing {
+        return;
+    }
+    let r = g.tpl_select;
+    if r.w <= 2.0 || r.h <= 2.0 {
+        return;
+    }
+    let disabled = !vm.template_enabled;
+    let open = vm.template_open && !disabled;
+    let hovered = !disabled && vm.hover == Some(Hit::TemplateSelect);
+    let pressed = !disabled && vm.pressed == Some(Hit::TemplateSelect);
+    let focused = !disabled && (vm.focus == Some(Focus::EditTemplate) || open);
+    let bg = if pressed {
+        on_dark(56)
+    } else if hovered || open {
+        on_dark(40)
+    } else {
+        on_dark(26)
+    };
+    let border = if focused {
+        on_dark(170)
+    } else if hovered {
+        on_dark(92)
+    } else {
+        on_dark(62)
+    };
+    if focused {
+        let glow = Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0);
+        c.stroke_round_rect(glow, 15.0, on_dark(34), 3.0);
+    }
+    c.fill_round_rect(r, 13.0, if disabled { on_dark(16) } else { bg });
+    c.stroke_round_rect(r, 13.0, border, if focused { 1.5 } else { 1.0 });
+
+    let placeholder = vm.template_label.trim().is_empty();
+    let label = if placeholder {
+        t("editor.template.placeholder")
+    } else {
+        vm.template_label.as_str()
+    };
+    let fg = if disabled {
+        on_dark(130)
+    } else if placeholder {
+        on_dark(196)
+    } else {
+        HERO_TEXT
+    };
+    let text_x = r.x + 15.0;
+    let text_w = (r.w - 15.0 - 42.0).max(0.0);
+    if text_w > 0.0 {
+        let font = if placeholder {
+            body(13.5, Weight::Regular)
+        } else {
+            body(13.5, Weight::Medium)
+        };
+        c.text_ellipsis(
+            label,
+            Rect::new(text_x, r.y, text_w, r.h),
+            font,
+            fg,
+            HAlign::Left,
+            VAlign::Middle,
+        );
+    }
+    let chevron = if disabled { on_dark(110) } else { on_dark(210) };
+    icons::draw(
+        c,
+        Icon::ChevronDown,
+        Rect::new(r.right() - 15.0 - 16.0, r.cy() - 8.0, 16.0, 16.0),
+        chevron,
+        1.8,
+    );
+}
+
+pub const TEMPLATE_MENU_PAD: f32 = 6.0;
+pub const TEMPLATE_MENU_HEADER_H: f32 = 26.0;
+pub const TEMPLATE_MENU_ITEM_H: f32 = 36.0;
+pub const TEMPLATE_MENU_MAX_H: f32 = 432.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemplateMenuEntry {
+    Header(claude_switch::templates::TemplateGroup),
+    Item(usize),
+}
+
+/// 模板下拉的条目序列：每个分组前插一条不可选的标题行。顺序与 `templates::all()` 一致。
+pub fn template_menu_entries() -> Vec<TemplateMenuEntry> {
+    use claude_switch::templates::{TemplateGroup, all};
+    let mut out = Vec::with_capacity(all().len() + 3);
+    let mut last: Option<TemplateGroup> = None;
+    for (i, tpl) in all().iter().enumerate() {
+        if last != Some(tpl.group) {
+            out.push(TemplateMenuEntry::Header(tpl.group));
+            last = Some(tpl.group);
+        }
+        out.push(TemplateMenuEntry::Item(i));
+    }
+    out
+}
+
+fn template_entry_h(entry: TemplateMenuEntry) -> f32 {
+    match entry {
+        TemplateMenuEntry::Header(_) => TEMPLATE_MENU_HEADER_H,
+        TemplateMenuEntry::Item(_) => TEMPLATE_MENU_ITEM_H,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct VisibleTemplateMenuEntry {
+    pub rect: Rect,
+    pub entry: TemplateMenuEntry,
+}
+
+/// 模板下拉弹层的最终几何：面板 + 当前滚动位置下完整可见的行。绘制与命中测试共用。
+#[derive(Clone, Debug)]
+pub struct TemplateMenuLayout {
+    pub panel: Rect,
+    pub visible: Vec<VisibleTemplateMenuEntry>,
+    pub scroll: usize,
+    pub max_scroll: usize,
+    pub total_entries: usize,
+    pub content_h: f32,
+}
+
+impl TemplateMenuLayout {
+    /// 屏幕坐标命中的模板下标（仅可选条目）。
+    pub fn item_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.visible.iter().find_map(|v| match v.entry {
+            TemplateMenuEntry::Item(i) if v.rect.contains(x, y) => Some(i),
+            _ => None,
+        })
+    }
+}
+
+/// 锚定在 Hero 模板触发器下方、右缘对齐的弹层布局。`scroll` 是首个可见条目下标
+/// （可能指向标题行）；超出可容纳高度时自动钳制到 `max_scroll`。
+pub fn template_menu_layout(
+    trigger: Rect,
+    window_w: f32,
+    window_h: f32,
+    scroll: usize,
+) -> TemplateMenuLayout {
+    let entries = template_menu_entries();
+    let total_h: f32 = entries.iter().map(|e| template_entry_h(*e)).sum();
+    let content_h = total_h + TEMPLATE_MENU_PAD * 2.0;
+    let panel_w = trigger.w.max(380.0).min((window_w - 24.0).max(200.0));
+    let right = trigger.right().min(window_w - 12.0);
+    let x = (right - panel_w).clamp(12.0, (window_w - panel_w - 12.0).max(12.0));
+    let below = trigger.bottom() + 6.0;
+    let available = (window_h - below - 16.0).max(120.0);
+    let panel_h = content_h.min(available).min(TEMPLATE_MENU_MAX_H);
+    let inner_h = (panel_h - TEMPLATE_MENU_PAD * 2.0).max(0.0);
+    let panel = Rect::new(x, below, panel_w, panel_h);
+
+    // 反向累计，求能让后缀完整放进视口的最大起点。
+    let mut acc = 0.0f32;
+    let mut max_scroll = 0usize;
+    for i in (0..entries.len()).rev() {
+        let h = template_entry_h(entries[i]);
+        if acc + h > inner_h + 0.5 {
+            break;
+        }
+        acc += h;
+        max_scroll = i;
+    }
+    // 极端矮窗口连一行都放不下时，允许滚动到最后一条。
+    if acc == 0.0 && !entries.is_empty() {
+        max_scroll = entries.len() - 1;
+    }
+    let scroll = scroll.min(max_scroll);
+    let mut visible = Vec::new();
+    let mut y = panel.y + TEMPLATE_MENU_PAD;
+    for entry in entries.iter().skip(scroll) {
+        let h = template_entry_h(*entry);
+        if y + h > panel.bottom() - TEMPLATE_MENU_PAD + 0.5 {
+            break;
+        }
+        visible.push(VisibleTemplateMenuEntry {
+            rect: Rect::new(
+                panel.x + TEMPLATE_MENU_PAD,
+                y,
+                (panel.w - TEMPLATE_MENU_PAD * 2.0).max(0.0),
+                h,
+            ),
+            entry: *entry,
+        });
+        y += h;
+    }
+    TemplateMenuLayout {
+        panel,
+        visible,
+        scroll,
+        max_scroll,
+        total_entries: entries.len(),
+        content_h,
+    }
+}
+
+/// 把滚动位置调整到让 `focus` 对应的模板条目完整可见。
+pub fn template_scroll_for_focus(
+    trigger: Rect,
+    window_w: f32,
+    window_h: f32,
+    scroll: usize,
+    focus: usize,
+) -> usize {
+    let entries = template_menu_entries();
+    let Some(pos) = entries
+        .iter()
+        .position(|e| *e == TemplateMenuEntry::Item(focus))
+    else {
+        return scroll;
+    };
+    let mut layout = template_menu_layout(trigger, window_w, window_h, scroll);
+    let mut s = layout.scroll;
+    if pos < s {
+        // 向上跳回时若焦点是某组第一项，把紧跟其前的分组标题一起带上，
+        // 避免高亮行孤零零贴顶、丢失「模型厂商 / 套餐 / 云平台与网关」上下文。
+        return if pos > 0 && matches!(entries[pos - 1], TemplateMenuEntry::Header(_)) {
+            pos - 1
+        } else {
+            pos
+        };
+    }
+    loop {
+        let has = layout
+            .visible
+            .iter()
+            .any(|v| v.entry == TemplateMenuEntry::Item(focus));
+        if has || s >= layout.max_scroll {
+            return s;
+        }
+        s += 1;
+        layout = template_menu_layout(trigger, window_w, window_h, s);
+        if s >= layout.max_scroll {
+            return layout.scroll;
+        }
+    }
+}
+
+/// 绘制模板下拉弹层。必须画在父窗口自绘层的最上面；打开期间控制器的 `sync_children`
+/// 会隐藏全部原生 EDIT 子窗口，避免它们盖住弹层。
+pub fn paint_template_menu(
+    c: &mut Canvas,
+    layout: &TemplateMenuLayout,
+    hover: Option<usize>,
+    focused: Option<usize>,
+    pressed: Option<usize>,
+    selected: Option<usize>,
+) {
+    use claude_switch::templates::TemplateGroup;
+    let p = layout.panel;
+    if p.w <= 2.0 || p.h <= 2.0 {
+        return;
+    }
+    for i in 0..4 {
+        let off = 4.0 + i as f32 * 3.0;
+        let sh = Rect::new(p.x + 1.0, p.y + off, p.w - 2.0, p.h);
+        c.fill_round_rect(sh, 16.0, argb(16 - i as u8 * 3, FG));
+    }
+    c.fill_round_rect(p, 16.0, SURFACE);
+    c.stroke_round_rect(p, 16.0, BORDER, 1.0);
+
+    c.push_round_clip(p, 16.0);
+    let item_font = body(13.5, Weight::Regular);
+    let item_font_selected = body(13.5, Weight::Medium);
+    let header_font = body(11.0, Weight::Semibold);
+    for v in &layout.visible {
+        match v.entry {
+            TemplateMenuEntry::Header(group) => {
+                let label = match group {
+                    TemplateGroup::Vendor => t("editor.template.group.vendor"),
+                    TemplateGroup::Plan => t("editor.template.group.plan"),
+                    TemplateGroup::Gateway => t("editor.template.group.gateway"),
+                };
+                let r = v.rect;
+                let header_lh = c.line_height(header_font);
+                c.tracked_text(
+                    label,
+                    r.x + 12.0,
+                    r.y + (r.h - header_lh) / 2.0,
+                    header_font,
+                    MUTED,
+                    0.6,
+                );
+            }
+            TemplateMenuEntry::Item(idx) => {
+                let Some(tpl) = claude_switch::templates::all().get(idx) else {
+                    continue;
+                };
+                let r = Rect::new(
+                    v.rect.x + 4.0,
+                    v.rect.y + 1.0,
+                    (v.rect.w - 8.0).max(0.0),
+                    v.rect.h - 2.0,
+                );
+                let hovered = hover == Some(idx);
+                let is_focus = focused == Some(idx);
+                if pressed == Some(idx) {
+                    c.fill_round_rect(r, 9.0, WARM_ACTIVE);
+                } else if hovered || is_focus {
+                    c.fill_round_rect(r, 9.0, mix(SURFACE_WARM, SURFACE, 150));
+                }
+                let is_selected = selected == Some(idx);
+                let check_x = r.x + 11.0;
+                if is_selected {
+                    icons::draw(
+                        c,
+                        Icon::Check,
+                        Rect::new(check_x, r.cy() - 8.0, 16.0, 16.0),
+                        ACCENT,
+                        2.0,
+                    );
+                }
+                let text_x = check_x + 16.0 + 8.0;
+                let text_w = (r.right() - 12.0 - text_x).max(4.0);
+                c.text_ellipsis(
+                    tpl.name,
+                    Rect::new(text_x, r.y, text_w, r.h),
+                    if is_selected || is_focus {
+                        item_font_selected
+                    } else {
+                        item_font
+                    },
+                    if is_selected || is_focus { FG } else { FG2 },
+                    HAlign::Left,
+                    VAlign::Middle,
+                );
+            }
+        }
+    }
+    c.pop_clip();
+
+    // 滚动条：仅内容超出视口时显示，细圆角轨道 + 按比例定位的滑块。
+    let inner_h = (p.h - TEMPLATE_MENU_PAD * 2.0).max(0.0);
+    if layout.max_scroll > 0 && layout.content_h > inner_h + 0.5 {
+        let track = Rect::new(
+            p.right() - 10.0,
+            p.y + TEMPLATE_MENU_PAD + 4.0,
+            4.0,
+            (inner_h - 8.0).max(8.0),
+        );
+        c.fill_round_rect(track, 2.0, BORDER_SOFT);
+        let thumb_h = (track.h * inner_h / layout.content_h).clamp(24.0, track.h);
+        let frac = layout.scroll as f32 / layout.max_scroll as f32;
+        let thumb_y = track.y + (track.h - thumb_h) * frac;
+        c.fill_round_rect(
+            Rect::new(track.x, thumb_y, track.w, thumb_h),
+            2.0,
+            mix(MUTED, BORDER, 90),
+        );
+    }
 }
 
 /// 逐字符测量带字距单行文字的宽度（与 `Canvas::tracked_text` 的推进规则一致）。
@@ -695,6 +1055,31 @@ fn paint_models_aside(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
                     max_lines,
                 );
             }
+        }
+    }
+
+    // ---- 模板推荐模型兜底按钮（占据底部说明槽位；有按钮时不再画说明）----
+    if let (Some(label), Some(b)) = (vm.suggested_models_label.as_deref(), g.suggested_btn) {
+        if !label.trim().is_empty() && b.w > 2.0 && b.h > 2.0 {
+            let st = BtnState::under(aside_bg)
+                .disabled(!vm.enabled.fetch)
+                .hover(vm.hover == Some(Hit::UseSuggestedModels))
+                .pressed(vm.pressed == Some(Hit::UseSuggestedModels))
+                .focused(vm.focus == Some(Focus::UseSuggestedModels));
+            draw_button(
+                c,
+                b,
+                ButtonStyle::Outline,
+                Some(Icon::Check),
+                label,
+                13.0,
+                16.0,
+                7.0,
+                12.0,
+                12.0,
+                &st,
+            );
+            return;
         }
     }
 
@@ -1239,4 +1624,206 @@ mod tests {
         }
         assert!(issues.is_empty(), "真实 GDI 测量超出几何预留：\n{}", issues.join("\n"));
     }
+
+    // ---- 供应商模板：Hero 触发器的几何/命中、分组下拉布局与离屏绘制 ----
+
+    #[test]
+    fn template_menu_lists_three_groups_and_hit_tests_only_item_rows() {
+        use claude_switch::templates::{all, TemplateGroup};
+        let entries = template_menu_entries();
+        let headers: Vec<TemplateGroup> = entries
+            .iter()
+            .filter_map(|e| match *e {
+                TemplateMenuEntry::Header(g) => Some(g),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(headers, vec![TemplateGroup::Vendor, TemplateGroup::Plan, TemplateGroup::Gateway]);
+        let items: Vec<usize> = entries
+            .iter()
+            .filter_map(|e| match *e {
+                TemplateMenuEntry::Item(i) => Some(i),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(items, (0..all().len()).collect::<Vec<_>>());
+        assert_eq!(items.len(), 45);
+        assert!(all()
+            .iter()
+            .all(|tpl| tpl.fallback_models.iter().all(|id| !id.trim().is_empty())));
+
+        let trigger = Rect::new(888.0, 96.0, 300.0, 44.0);
+        let layout = template_menu_layout(trigger, 1252.0, 920.0, 0);
+        assert_eq!(layout.total_entries, entries.len());
+        assert!(layout.max_scroll > 0, "45 条带分组标题必须超出最大高度并可滚动");
+        assert!(layout.panel.x >= 12.0 && layout.panel.right() <= 1240.0 + 0.01);
+        assert!(layout.panel.y > trigger.bottom());
+        assert!(layout.panel.h <= TEMPLATE_MENU_MAX_H + 0.01);
+        assert!(layout.panel.right() <= trigger.right() + 0.01);
+        assert!(!layout.visible.is_empty());
+
+        let mut seen_items = Vec::new();
+        let mut seen_headers = 0;
+        for v in &layout.visible {
+            let r = v.rect;
+            assert!(r.x >= layout.panel.x - 0.01 && r.right() <= layout.panel.right() + 0.01);
+            assert!(r.y >= layout.panel.y - 0.01 && r.bottom() <= layout.panel.bottom() + 0.01);
+            let center = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+            match v.entry {
+                TemplateMenuEntry::Header(_) => {
+                    seen_headers += 1;
+                    assert_eq!(layout.item_at(center.0, center.1), None, "分组标题不可选");
+                }
+                TemplateMenuEntry::Item(i) => {
+                    seen_items.push(i);
+                    assert_eq!(layout.item_at(center.0, center.1), Some(i));
+                }
+            }
+        }
+        assert_eq!(seen_headers, 1, "首屏从第一组标题开始");
+        assert_eq!(seen_items.first().copied(), Some(0));
+        // 触发器本身、面板外沿都不命中任何模板条目。
+        assert_eq!(layout.item_at(trigger.x + trigger.w / 2.0, trigger.y + trigger.h / 2.0), None);
+        assert_eq!(layout.item_at(layout.panel.x - 2.0, layout.panel.y + 20.0), None);
+    }
+
+    #[test]
+    fn template_scroll_for_focus_keeps_every_keyboard_target_fully_visible() {
+        let n = claude_switch::templates::all().len();
+        for (w, h) in [(1252.0f32, 920.0f32), (1000.0, 720.0), (1252.0, 480.0)] {
+            let trigger = Rect::new((w - 32.0 - 300.0).max(0.0), 96.0, 300.0, 44.0);
+            // 逐项跳转（Home/End/PageDown）：从顶部开始。
+            for focus in 0..n {
+                let scroll = template_scroll_for_focus(trigger, w, h, 0, focus);
+                let layout = template_menu_layout(trigger, w, h, scroll);
+                assert_eq!(layout.scroll, scroll);
+                assert!(
+                    layout.visible.iter().any(|v| v.entry == TemplateMenuEntry::Item(focus)),
+                    "{w}×{h}: 焦点 {focus}（scroll={scroll}）未完整显示"
+                );
+                for v in &layout.visible {
+                    assert!(v.rect.y >= layout.panel.y - 0.01);
+                    assert!(v.rect.bottom() <= layout.panel.bottom() + 0.01);
+                }
+            }
+            // 连续方向键下移：沿用上一次滚动位置，不丢焦点、不无界增长。
+            let mut scroll = 0usize;
+            for focus in 0..n {
+                scroll = template_scroll_for_focus(trigger, w, h, scroll, focus);
+                let layout = template_menu_layout(trigger, w, h, scroll);
+                assert!(scroll <= layout.max_scroll);
+                assert!(
+                    layout.visible.iter().any(|v| v.entry == TemplateMenuEntry::Item(focus)),
+                    "{w}×{h}: 连续下移到 {focus} 时不可见"
+                );
+            }
+            let end_scroll = template_scroll_for_focus(trigger, w, h, 0, n - 1);
+            assert_eq!(end_scroll, template_menu_layout(trigger, w, h, end_scroll).max_scroll);
+            // 从底部回到第一项：必须回到首屏（可保留首组标题在其上方），而不是停在旧位置。
+            let top_scroll = template_scroll_for_focus(trigger, w, h, end_scroll, 0);
+            assert_eq!(top_scroll, 0, "{w}×{h}: 回到第一项应同时恢复其分组标题");
+            let top = template_menu_layout(trigger, w, h, top_scroll);
+            assert!(top.visible.iter().any(|v| v.entry == TemplateMenuEntry::Item(0)));
+            assert_eq!(top.visible.first().map(|v| v.entry), Some(TemplateMenuEntry::Header(claude_switch::templates::TemplateGroup::Vendor)));
+        }
+    }
+
+    #[test]
+    fn template_trigger_sits_in_hero_right_without_overlapping_lead() {
+        for (w, h) in [(1252.0f32, 920.0f32), (1920.0, 1040.0), (1000.0, 720.0)] {
+            let mut vm = sample_vm();
+            vm.editing = false;
+            vm.template_enabled = true;
+            vm.title = "新增供应商".into();
+            let g = EditorGeometry::new(w, h, &vm, 0.0);
+            let r = g.tpl_select;
+            assert!((240.0..=340.0).contains(&r.w));
+            assert!((r.h - 44.0).abs() < 0.01);
+            assert!(r.y >= g.hero.y && r.bottom() <= g.hero.bottom(), "{w}×{h}: 触发器超出 Hero");
+            assert!((r.right() - (g.card.right() - EDITOR_BODY_PAD_X)).abs() < 0.01, "{w}×{h}: 右缘未对齐输入区");
+            assert!(
+                r.x >= g.hero.x + EDITOR_HERO_PAD_X + hero_lead_width(g.hero) + 24.0 - 0.01,
+                "{w}×{h}: 触发器侵入左侧引导语区域"
+            );
+            assert_eq!(g.hit(r.x + r.w / 2.0, r.y + r.h / 2.0, &vm), Some(Hit::TemplateSelect));
+            // 编辑已有供应商：同一块 Hero 位置不再响应，也不绘制。
+            vm.editing = true;
+            assert_eq!(g.hit(r.x + r.w / 2.0, r.y + r.h / 2.0, &vm), None);
+            // 新增页但检测/拉取中：触发器禁用。
+            vm.editing = false;
+            vm.template_enabled = false;
+            assert_eq!(g.hit(r.x + r.w / 2.0, r.y + r.h / 2.0, &vm), None);
+        }
+    }
+
+    #[test]
+    fn suggested_models_button_uses_aside_bottom_slot_and_respects_enabled_state() {
+        for (w, h) in [(1252.0f32, 920.0f32), (1920.0, 1040.0), (1000.0, 720.0)] {
+            let mut vm = sample_vm();
+            vm.editing = false;
+            vm.template_enabled = true;
+            vm.template_label = "DeepSeek".into();
+            vm.enabled = EnabledVm::all_enabled();
+            let plain = EditorGeometry::new(w, h, &vm, 0.0);
+            assert_eq!(plain.suggested_btn, None, "未显示兜底按钮时不分配命中区域");
+            vm.suggested_models_label = Some("填入 68 个推荐模型".into());
+            let g = EditorGeometry::new(w, h, &vm, 0.0);
+            let b = g.suggested_btn.expect("兜底按钮应有几何");
+            assert!(b.x >= g.fetch_aside.x && b.right() <= g.fetch_aside.right() + 0.01);
+            assert!(b.y >= g.fetch_aside.y && b.bottom() <= g.fetch_aside.bottom() + 0.01);
+            assert!(b.y >= g.fetch_btn.bottom() - 0.01, "{w}×{h}: 兜底按钮压住拉取按钮");
+            if let Some(sr) = g.fetch_status {
+                assert!(b.y >= sr.bottom() - 0.01, "{w}×{h}: 兜底按钮压住状态文案");
+            }
+            assert!(
+                (g.fetch_aside.h - plain.fetch_aside.h).abs() < 0.01,
+                "{w}×{h}: 底部说明槽位的常规高度应可容纳 34px 按钮，不额外撑高卡片"
+            );
+            let mid = (b.x + b.w / 2.0, b.y + b.h / 2.0);
+            assert_eq!(g.hit(mid.0, mid.1, &vm), Some(Hit::UseSuggestedModels));
+            vm.enabled.fetch = false;
+            assert_eq!(g.hit(mid.0, mid.1, &vm), None, "检测/拉取忙碌时兜底按钮不可点");
+        }
+    }
+
+    #[test]
+    fn template_trigger_fallback_button_and_open_menu_paint_offscreen() {
+        use claude_switch::templates;
+        for (w, h, scale) in [(1252.0f32, 920.0f32, 1.5f32), (1920.0, 1040.0, 1.0), (1000.0, 720.0, 2.0)] {
+            let tpl = templates::find("deepseek").expect("DeepSeek 模板");
+            let mut vm = sample_vm();
+            vm.editing = false;
+            vm.template_enabled = true;
+            vm.template_open = true;
+            vm.template_label = tpl.name.into();
+            vm.template_selected = Some(templates::all().iter().position(|x| x.id == tpl.id).unwrap());
+            vm.focus = Some(Focus::EditTemplate);
+            vm.hover = Some(Hit::TemplateItem(2));
+            vm.pressed = Some(Hit::TemplateItem(2));
+            vm.enabled = EnabledVm::all_enabled();
+            let g = EditorGeometry::new(w, h, &vm, 0.0);
+            let layout = template_menu_layout(g.tpl_select, w, h, 0);
+            let mut c = Canvas::new((w * scale).round() as i32, (h * scale).round() as i32, scale);
+            c.clear(BG);
+            paint_editor(&mut c, &vm, &g);
+            paint_template_menu(
+                &mut c,
+                &layout,
+                Some(2),
+                Some(2),
+                Some(2),
+                vm.template_selected,
+            );
+            // 滚到最底部再画一次，覆盖分组标题/选中勾/滚动条缩略块等分支。
+            let bottom = template_menu_layout(g.tpl_select, w, h, layout.max_scroll);
+            paint_template_menu(&mut c, &bottom, Some(44), Some(44), None, Some(44));
+            // 兜底按钮（Outline + Check 图标）也走一遍真实绘制。
+            vm.suggested_models_label = Some(t("editor.use_suggested_models").replace("{n}", "68"));
+            vm.hover = Some(Hit::UseSuggestedModels);
+            vm.pressed = None;
+            let g2 = EditorGeometry::new(w, h, &vm, 0.0);
+            paint_editor(&mut c, &vm, &g2);
+        }
+    }
+
 }
