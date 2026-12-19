@@ -1,4 +1,5 @@
-//! 脱敏业务日志：best-effort 写入 `%LOCALAPPDATA%\ClaudeSwitch\claude-switch.log`。
+//! 脱敏业务日志：best-effort 写入应用数据目录下的 `claude-switch.log`
+//! （Windows `%LOCALAPPDATA%\ClaudeSwitch`，Linux `$XDG_DATA_HOME/claude-switch` 或 `$HOME/.local/share/claude-switch`）。
 //!
 //! 日志只记录日志级别、本地时间和消息。任何写入前都会经过 [`redact`] 的
 //! 最后防线脱敏：即使调用方误传了 Key，也不会以明文落盘。
@@ -27,12 +28,7 @@ pub fn log_to_file(path: &Path, level: &str, message: &str) -> Result<(), String
 }
 
 fn default_log_path() -> Result<PathBuf, String> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| "无法确定本地日志目录".to_string())?;
-    Ok(PathBuf::from(base)
-        .join("ClaudeSwitch")
-        .join("claude-switch.log"))
+    Ok(crate::vault::default_data_dir()?.join("claude-switch.log"))
 }
 
 fn log_to_file_with_limit(
@@ -113,11 +109,46 @@ pub(crate) fn local_timestamp() -> String {
 #[cfg(not(windows))]
 pub(crate) fn local_timestamp() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    // Linux/Unix 上没有 windows-sys，用 libc 的 localtime_r 取本地时间；
+    // x86_64 glibc/musl 的 struct tm 布局一致（9 个 int + tm_gmtoff + tm_zone）。
+    #[repr(C)]
+    struct Tm {
+        tm_sec: i32,
+        tm_min: i32,
+        tm_hour: i32,
+        tm_mday: i32,
+        tm_mon: i32,
+        tm_year: i32,
+        tm_wday: i32,
+        tm_yday: i32,
+        tm_isdst: i32,
+        tm_gmtoff: core::ffi::c_long,
+        tm_zone: *const core::ffi::c_char,
+    }
+    unsafe extern "C" {
+        fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+    }
+
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    format!("{secs}")
+    let mut tm: Tm = unsafe { std::mem::zeroed() };
+    let result = unsafe { localtime_r(&secs, &mut tm) };
+    if result.is_null() {
+        // 极端情况下仍返回固定长度的合法时间格式，避免日志测试/写入 panic。
+        return "1970-01-01 00:00:00".to_string();
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
 }
 
 // ---------------------------------------------------------------------------

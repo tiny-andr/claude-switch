@@ -1,14 +1,15 @@
 # Claude 模型切换器
 
-一个面向 Windows 的原生小工具，用来查看 Claude Code 当前的模型配置、拉取并整理供应商的模型列表、检测 Key 是否可用，并把选定的「供应商 / 模型」一键应用到 Claude Code。
+一个面向 Windows 的原生小工具，用来查看 Claude Code 当前的模型配置、拉取并整理供应商的模型列表、检测 Key 是否可用，并把选定的「供应商 / 模型」一键应用到 Claude Code；附带可在 Windows 与 Linux 上运行的无窗口控制台 CLI。
 
-- 原生 Win32 图形界面（「咖啡工坊」暖色主题，自绘 GDI+/ClearType 双缓冲渲染 + 原生 EDIT 输入控件），GUI 主程序约 0.81 MiB；另带无窗口的控制台伙伴 `ClaudeSwitchCli.exe`（约 0.55 MiB），供 agent/脚本读取已保存的供应商并一键应用或撤销。两者共用同一核心与数据，无安装器、无 WebView、无常驻后台服务
+- 原生 Win32 图形界面（「咖啡工坊」暖色主题，自绘 GDI+/ClearType 双缓冲渲染 + 原生 EDIT 输入控件），GUI 主程序约 0.81 MiB；另带无窗口的控制台伙伴 `ClaudeSwitchCli.exe`（约 0.55 MiB；Linux 上为 `ClaudeSwitchCli`），供 agent/脚本读取已保存的供应商并一键应用、撤销、导出/导入。两者共用同一核心与数据，无安装器、无 WebView、无常驻后台服务
+- CLI 支持 `export --out <FILE> [--force]` / `import --in <FILE>`：把可见供应商（不含隐藏自动导入快照）导出为明文 JSON，并在同一单写者锁下合并回供应商库；导入去重（相同 `name+base_url+auth+key` 跳过，同名同地址但 Key/认证不同自动改名 `name (2)`、`(3)`…），不读写 Claude `settings.json`，不运行会话 guard。导出文件本身含明文 Key（Unix 权限 0600），stdout/stderr/日志仍不回显 Key
 - 窗口支持拖动标题条、从四边/四角缩放与最大化；用户缩放的逻辑下限为 **1000×720**（按有效 DPI 缩放换算成物理像素），默认逻辑尺寸 1252×920，Hero、输入框、列表、工作台和底部操作区随窗口大小自适应
 - 应用空闲时工作集约 12 MB（私有内存约 2 MB），无常驻后台服务或高频轮询
 - 只在 Claude 的 `settings.json` 里改动白名单字段，不生成长期备份文件，不改任何其他文件
-- 同一 Windows 登录会话内 GUI 与 `ClaudeSwitchCli.exe` 共用一个单写者互斥体：GUI 已运行时再次启动 GUI 会唤起已有窗口；GUI 占用时 CLI 立即返回结构化 `APP_BUSY`，不会让两个进程用各自的内存快照互相覆盖供应商库
+- 同一 Windows 登录会话内 GUI 与 `ClaudeSwitchCli.exe` 共用一个单写者互斥体：GUI 已运行时再次启动 GUI 会唤起已有窗口；GUI 占用时 CLI 立即返回结构化 `APP_BUSY`，不会让两个进程用各自的内存快照互相覆盖供应商库。Linux 上 CLI 使用数据目录锁文件上的非阻塞 `flock`，占用时同样返回 `APP_BUSY`（退出码 3）
 
-> 当前版本 **v1.1.0** 适用于 **Windows 10/11 x64**，目标配置文件固定为 `%USERPROFILE%\.claude\settings.json`。
+> 当前版本 **v1.1.0** 适用于 **Windows 10/11 x64**，目标配置文件固定为 `%USERPROFILE%\.claude\settings.json`；Linux（x86_64）上只提供控制台 CLI，目标配置文件为 `$HOME/.claude/settings.json`（见下方「Linux（仅 CLI）」）。
 
 ## 快速开始
 
@@ -29,9 +30,24 @@
 ClaudeSwitchCli.exe providers --json
 ClaudeSwitchCli.exe apply --provider 2 --model claude-opus-5-5 --json
 ClaudeSwitchCli.exe undo --json
+ClaudeSwitchCli.exe export --out providers.json --json
+ClaudeSwitchCli.exe import --in providers.json --json
 ```
 
 命令、错误码和稳定 JSON 字段见 [`docs/cli.md`](docs/cli.md)；`ClaudeSwitchCli.exe --help` 只有十几行速查。
+
+CLI 退出码：`0` 成功；`2` 用法/不存在/导入输入错误（`USAGE` / `PROVIDER_NOT_FOUND` / `MODEL_NOT_FOUND` / `INPUT_NOT_FOUND` / `INVALID_JSON`）；`3` 可重试占用（`APP_BUSY` / `CLAUDE_BUSY`）；`4` 被阻止（`PENDING_WRITE` / `NOTHING_TO_UNDO` / `UNDO_BLOCKED` / `EXPORT_EXISTS`）；`5` 执行失败（`APPLY_FAILED` / `STATE_ERROR` / `LOCK_FAILED` / `EXPORT_FAILED` / `IMPORT_FAILED` / `PARTIAL_WRITE` / `PARTIAL_UNDO`）。新增的 export/import 错误：导出目标已存在且无 `--force` → `EXPORT_EXISTS`（4）；导入文件缺失 → `INPUT_NOT_FOUND`（2）；JSON 非法、schema 不支持或字段无效 → `INVALID_JSON`（2）。
+
+## Linux（仅 CLI）
+
+Linux 上不需要也不构建 Win32 GUI、剪贴板、WinHTTP `netcheck` 与 Win32 guard：`cargo build --release --locked` 生成库与控制台 `target/release/ClaudeSwitchCli`（另有一个在 Linux 上仅打印提示并退出 1 的 `ClaudeSwitch` 占位可执行文件）；也可只构建 `cargo build --release --locked --bin ClaudeSwitchCli`。`build.rs` 在非 Windows 上自动跳过 rc 图标/清单嵌入。Windows 上原有 GUI + CLI 构建方式不变。
+
+- **路径**：Claude 配置为 `$HOME/.claude/settings.json`（镜像 Windows `%USERPROFILE%\.claude\settings.json`；`HOME` 未设置会给出明确错误）。本工具数据目录为 `$XDG_DATA_HOME/claude-switch`（`XDG_DATA_HOME` 已设置且非空时），否则 `$HOME/.local/share/claude-switch`，其中保存 `state.dat`、`claude-switch.log` 与锁文件 `claude-switch.lock`。
+- **供应商库**：Linux 没有 DPAPI，`state.dat` 按约定保存 `AppData` 的明文 JSON，文件权限固定 `0600`，临时文件 + 原子替换，读取/保存执行同样的完整性校验；Windows 上仍走 DPAPI 加密路径。导出文件在 Unix 上也固定 `0600`。请注意 `state.dat` 与导出 JSON 都含明文 Key/Token，需限制访问权限与备份范围。
+- **单写者锁**：在数据目录 `claude-switch.lock` 上做非阻塞 `flock(LOCK_EX | LOCK_NB)`，被占用时与 Windows 一样返回 `APP_BUSY` 退出码 3；Linux 无 GUI 进程。
+- **会话 guard**：扫描 `/proc` 识别 Claude Code CLI（`claude`，以及命令行含 `@anthropic-ai/claude-code` 的 `node`/`bun`；排除 Claude Desktop 路径/名称），发现进程后运行 `claude agents --json`，沿用与 Windows 相同的判定：每个检测到的 PID 都必须为 `idle`，否则（忙碌、缺少 PID、探测拒绝/超时/输出异常）CLI 返回 `CLAUDE_BUSY`（退出码 3）。`import`/`export` 不运行 guard、不读写 Claude 配置。
+- **日志本地时间**：Linux 上使用 `localtime_r` 输出 `YYYY-MM-DD HH:MM:SS` 本地时间。
+- **测试**：`cargo test --locked` 在 Linux 上编译并运行全部非 Windows 测试（含 Linux 默认路径、明文 vault 0600、flock 占用/释放、伪 `/proc` guard 扫描、export/import 往返与真实进程验收）；Windows 专用测试（GUI、Win32 guard/vault 密文等）仅 Windows 编译。
 
 ## 界面结构
 
@@ -119,25 +135,37 @@ ClaudeSwitchCli.exe undo --json
 
 ## 本工具自己的数据
 
-工具只额外在 `%LOCALAPPDATA%\ClaudeSwitch\` 写入自己的数据：
+Windows 上工具只额外在 `%LOCALAPPDATA%\ClaudeSwitch\` 写入自己的数据；Linux 上在 `$XDG_DATA_HOME/claude-switch` 或 `$HOME/.local/share/claude-switch` 写入同样的文件：
 
-- `state.dat`：供应商、模型列表、Key、切换记录和写前日志，整体用 Windows DPAPI（CurrentUser 作用域）加密；磁盘上没有明文 Key 或明文 JSON。换 Windows 用户或换机器后无法解密。
+- `state.dat`：供应商、模型列表、Key、切换记录和写前日志。Windows 上整体用 DPAPI（CurrentUser 作用域）加密，磁盘上没有明文 Key 或明文 JSON，换 Windows 用户或换机器后无法解密；Linux 上无 DPAPI，按约定保存明文 JSON，文件权限固定 `0600`，原子替换并在加载/保存时执行相同的完整性校验。
 - `claude-switch.log`：脱敏操作日志；超过 1 MiB 自动轮转为 `claude-switch.log.old`，只保留一份旧日志。日志不记录 Key、请求头或响应正文。
+- `claude-switch.lock`（仅 Linux）：单写者 flock 锁文件。
+- `export --out <FILE>` 生成的导出的文件是明文 JSON，包含所有可见供应商的完整 Key/Token（Unix 权限 0600）；该文件由用户自行保管，CLI 不会把它打印到 stdout/stderr/日志。
 
-DPAPI 可以降低误拷库/扫盘造成的泄露风险，但**不能防御以同一 Windows 用户身份运行的恶意程序**，也不能替代系统账户安全。删除整个 `%LOCALAPPDATA%\ClaudeSwitch\` 等于丢弃供应商库和撤销历史，不会改动 Claude 配置。
+Windows DPAPI 可以降低误拷库/扫盘造成的泄露风险，但**不能防御以同一 Windows 用户身份运行的恶意程序**，也不能替代系统账户安全；Linux 明文 `state.dat` 更应依赖文件系统权限与目录隔离。删除整个应用数据目录等于丢弃供应商库和撤销历史，不会改动 Claude 配置。
 
 **复制 Key** 成功后，Key 会以明文留在 Windows 系统剪贴板中，直到被覆盖或清空；Windows 剪贴板历史、云同步或其他读取剪贴板的程序可能接触该明文。请只在你信任的桌面会话中使用，粘贴后及时清空或覆盖剪贴板。
 
 ## 从源码构建与测试
 
-环境要求：Windows x64、Rust 工具链（edition 2024，已在 Rust 1.99.1 MSVC 验证）。运行时不需要安装 .NET/Node/Python。
+Windows：环境要求为 Windows x64、Rust 工具链（edition 2024，已在 Rust 1.99.1 MSVC 验证）。运行时不需要安装 .NET/Node/Python。
 
 ```powershell
 cargo build --release --locked
 cargo test --locked
 ```
 
-产物为 `target\release\ClaudeSwitch.exe` 与控制台伙伴 `target\release\ClaudeSwitchCli.exe`。测试只使用临时目录、合成 settings/vault 与本地回环 mock 服务，不读写真实 Claude 配置或供应商库、不访问真实模型服务（CLI 的生产 guard 路径只会在没有活动 Claude 时写测试沙箱，否则断言返回 `CLAUDE_BUSY` 且沙箱未变）。
+产物为 `target\release\ClaudeSwitch.exe` 与控制台伙伴 `target\release\ClaudeSwitchCli.exe`。
+
+Linux（如 N6005 x86_64）：只需 Rust 工具链（edition 2024；已在 Rust 1.100.1 验证），`cargo build --release --locked` 不会编译任何 Windows-only 代码（Cargo.toml 中 `windows-sys` 为 Windows 目标专属依赖，`src/main.rs` GUI 仅在 Windows 编译，`netcheck`/`clipboard`/`ui` 仅在 Windows 编译，`build.rs` 跳过 rc）：
+
+```bash
+cargo build --release --locked                      # 库 + ClaudeSwitchCli（及 Linux 占位 ClaudeSwitch）
+cargo build --release --locked --bin ClaudeSwitchCli
+cargo test --locked
+```
+
+Linux 产物为 `target/release/ClaudeSwitchCli`。测试只使用临时目录、合成 settings/vault 与本地回环 mock 服务，不读写真实 Claude 配置或供应商库、不访问真实模型服务（CLI 的生产 guard 路径只会在没有活动 Claude 时写测试沙箱，否则断言返回 `CLAUDE_BUSY` 且沙箱未变）。Linux 上的 guard 测试使用伪 `/proc` 根目录与注入探测函数，不依赖机器上存在真实 Claude 进程。
 
 界面与交互验收（同样在隔离沙箱与本机回环 mock 中运行，不触碰真实 Claude 配置）：
 
@@ -171,13 +199,13 @@ python scripts\ui_closure_verify.py --out target\ui-closure
 项目结构：
 
 - `src/settings.rs`：严格读取、保留原始字节的字段级修改与回滚计划
-- `src/vault.rs`：DPAPI 加密本地库
+- `src/vault.rs`：本地供应商库（Windows DPAPI 加密；Linux 明文 JSON 0600 + 原子替换 + 完整性校验）与数据目录默认路径
 - `src/netcheck.rs`：WinHTTP Key 检测与供应商模型列表拉取
-- `src/guard.rs`：运行中 Claude Code 进程识别与官方空闲会话状态判定
+- `src/guard.rs`：运行中 Claude Code 进程识别与官方空闲会话状态判定（Windows Toolhelp32；Linux `/proc` 扫描；共用 `claude agents --json` 解析与严格空闲判定）
 - `src/clipboard.rs`：用户点击「复制 Key」时的 Windows 剪贴板写入
-- `src/instance.rs`：库级共享的会话单写者互斥体，以及 GUI 唤回已有窗口
+- `src/instance.rs`：库级共享的单写者锁（Windows 命名互斥体；Linux 数据目录 flock），以及 Windows GUI 唤回已有窗口
 - `src/service.rs`：供应商管理、应用/撤销、崩溃恢复与审计日志；`apply_observed` 提供阶段回调，`ApplyErrorKind` 区分会话保护拒绝与其他失败；`visible_providers` / `current_provider_id` 为 GUI 与 CLI 共用
-- `src/cli.rs`、`src/bin/ClaudeSwitchCli.rs`：无窗口控制台的参数解析、单写者后端、guard 错误映射、结构化 JSON/短文本输出；控制台子系统由独立 bin 默认提供
+- `src/cli.rs`、`src/bin/ClaudeSwitchCli.rs`：无窗口控制台的参数解析、单写者后端、guard 错误映射、export/import（明文 JSON、去重/改名、不触碰 Claude 配置与 guard）、结构化 JSON/短文本输出；控制台子系统由独立 bin 默认提供
 - `src/ui.rs`：Win32 原生界面控制器（窗口过程、可缩放布局与几何计算、命中测试、焦点/键盘/滚动、原生 EDIT 对齐与占位符覆盖层、已有 Key 的掩码显示与聚焦清空、后台检测/拉取/应用线程与结果回收、进度动画和成功态定时器、真实配置→当前供应商匹配、Toast）
 - `src/ui/theme.rs`：设计 token（咖啡工坊色板、圆角、字号）与颜色混合工具
 - `src/ui/glass.rs`：无边框圆角玻璃外壳（锚定窗口的霜面纹理、分层亮沿/柔影、外轮廓圆角区域、移动只平移表面、交互式缩放延迟重建）
@@ -188,15 +216,16 @@ python scripts\ui_closure_verify.py --out target\ui-closure
 - `docs/ui-design-spec.md`：按设计稿量化出的设计规范（色值、逐区盒坐标、字体、全部状态与文案）
 - `scripts/`：设计原型基准截图（`capture-prototype-shots.py`）、成品窗口截图（`ui-shot.ps1`、`test-ui-shot.ps1`）与真实鼠标/键盘/滚轮驱动的交互验收脚本（`ui_interaction_acceptance.py`、`ui_round3_verify.py`、`ui_closure_verify.py`）
 - `resources/app.ico`、`resources/app.rc`：由 `docs/cli-256.png` 生成并内嵌的窗口/可执行文件图标与清单
-- `tests/lead_acceptance.rs`：跨模块验收测试；`tests/cli_acceptance.rs`：真实 `ClaudeSwitchCli.exe` 进程的沙箱契约验收
-- `docs/cli.md`：CLI 快速流程、JSON 形状、退出/错误码、并发与会话保护限制
+- `tests/lead_acceptance.rs`：跨模块验收测试；`tests/cli_acceptance.rs`：真实 `ClaudeSwitchCli` 进程的沙箱契约验收（含 Linux 路径与 export/import 往返）
+- `docs/cli.md`：CLI 快速流程、export/import 契约、JSON 形状、退出/错误码、Linux 路径/明文 vault/flock/proc guard、并发与会话保护限制
 - `docs/v1-internal-contract.md`：第一版内部接口与行为契约
 
 ## 已知限制
 
-- 当前版本范围：不支持多套 Claude 配置/多 Profile 共存，不支持自定义 `CLAUDE_CONFIG_DIR`，不管理系统策略级 settings，也不适配会绕过这些变量的第三方路由工具。单实例锁只在同一 Windows 登录会话内生效，不同 Windows 用户/会话仍各自独立运行。
+- 当前版本范围：不支持多套 Claude 配置/多 Profile 共存，不支持自定义 `CLAUDE_CONFIG_DIR`，不管理系统策略级 settings，也不适配会绕过这些变量的第三方路由工具。Windows 单实例锁只在同一登录会话内生效，不同 Windows 用户/会话仍各自独立运行；Linux 锁按数据目录（`XDG_DATA_HOME`/`HOME`）生效。
+- Linux 仅支持 CLI：无 GUI、无剪贴板集成、无网络 Key 检测/模型列表拉取；Windows GUI 仍保持原有功能。Linux 的 `state.dat` 与 export 文件为明文（0600），无 DPAPI 保护。
 - 模型列表拉取默认只认 `GET {Base URL}/v1/models` 以及 `data[].id` 结构，分页按 Anthropic 的 `has_more` + `last_id`（请求参数 `after_id`）处理；若填写了可选的 OpenAI 兼容模型列表地址，则只对该地址做一次带 Bearer 的 `GET {基址}/models`，也不翻页。两种方式都不支持 GraphQL、其他认证头（如 `x-api-key` 的独立 OpenAI 兼容列表）或需要额外权限的目录接口。若供应商返回 404、403、畸形数据或空列表，仍可手动填写模型 ID。
-- 只识别 `claude.exe` 和命令行中包含 `@anthropic-ai/claude-code` 的 `node.exe` / `bun.exe`；其他启动方式可能检测不到，因此运行前请自行结束相关 Claude 会话。检测到进程后依赖 PATH 中可用的 `claude` 执行 `claude agents --json`（单次查询限时 2.5 秒、输出上限 2 MiB）；官方状态不是 `idle`、查询失败或缺少对应 PID 都会阻止写入并给出原因。
-- CLI 当前不新增/编辑供应商、不接收 Key、不拉取模型、不检测 Key；先在 GUI 保存。GUI 运行期间 CLI 不提供只读旁路，统一返回 `APP_BUSY`，第一版不做本地 IPC；其他 Windows 用户或会话的进程不能共享本用户的 DPAPI 库。
+- Windows 只识别 `claude.exe` 和命令行中包含 `@anthropic-ai/claude-code` 的 `node.exe` / `bun.exe`；Linux 扫描 `/proc` 识别 `claude` 以及命令行含 `@anthropic-ai/claude-code` 的 `node`/`bun`，并排除 Claude Desktop。其他启动方式可能检测不到，因此运行前请自行结束相关 Claude 会话。检测到进程后依赖 PATH 中可用的 `claude` 执行 `claude agents --json`（单次查询限时 2.5 秒、输出上限 2 MiB）；官方状态不是 `idle`、查询失败或缺少对应 PID 都会阻止写入并给出原因。
+- CLI 不提供交互式新增/编辑/删除供应商，不通过命令行参数接收 Key，不拉取模型、不检测 Key；供应商先在 GUI 保存，或由 `import --in <FILE>` 从导出的 JSON 合并。Windows GUI 运行期间 CLI 不提供只读旁路，统一返回 `APP_BUSY`，第一版不做本地 IPC；其他 Windows 用户或会话的进程不能共享本用户的 DPAPI 库。
 - 应用成功只改配置，不会重启或刷新现有 Claude Code 会话。
 - 若第三方中转站不完全兼容 Anthropic Messages 协议（例如需要非标准认证头或响应结构），Key 检测可能失败；界面会显示脱敏原因，但不会显示服务端原文。

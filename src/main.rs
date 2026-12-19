@@ -1,10 +1,14 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(windows)]
 mod clipboard;
+#[cfg(windows)]
 mod ui;
 
+#[cfg(windows)]
 use claude_switch::instance;
 
+#[cfg(windows)]
 fn main() {
     // 锁必须覆盖整个 UI 生命周期，且在其他初始化之前获取。
     let _instance = match instance::InstanceGuard::acquire() {
@@ -40,6 +44,7 @@ fn main() {
     }
 }
 
+#[cfg(windows)]
 fn show_message(text: &str, caption: &str, flags: u32) {
     let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let caption: Vec<u16> = caption.encode_utf16().chain(std::iter::once(0)).collect();
@@ -51,4 +56,10 @@ fn show_message(text: &str, caption: &str, flags: u32) {
             flags,
         );
     }
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("ClaudeSwitch GUI is Windows-only; use ClaudeSwitchCli on this platform.");
+    std::process::exit(1);
 }

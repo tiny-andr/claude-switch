@@ -203,6 +203,7 @@ fn settings_apply_then_rollback_is_byte_exact_outside_model_fields() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn vault_roundtrip_is_encrypted_and_tamper_is_rejected() {
     let dir = TempDir::new("vault");
@@ -247,6 +248,57 @@ fn vault_roundtrip_is_encrypted_and_tamper_is_rejected() {
     assert!(!error.contains(secret));
 }
 
+#[cfg(not(windows))]
+#[test]
+fn vault_roundtrip_is_plaintext_mode_0600_and_tamper_is_rejected() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("vault-unix");
+    let path = dir.path.join("nested").join("state.dat");
+    let vault = Vault::new(&path);
+    let empty = vault.load().expect("missing vault is default");
+    assert!(empty.providers.is_empty());
+
+    let mut data = AppData::default();
+    let secret = "sk-vault-fixture-0123456789abcdefghij";
+    let id = data
+        .add_provider(ProviderDraft {
+            name: "验收明文供应商".to_string(),
+            base_url: "https://vault.example.invalid/api/".to_string(),
+            models_url: "https://models.vault.example.invalid/v1/".to_string(),
+            auth: AuthMode::ApiKey,
+            api_key: secret.to_string(),
+            models: vec!["vault-model-a".to_string(), "vault-model-b".to_string()],
+        })
+        .expect("valid provider");
+    assert_eq!(id, 1);
+    vault.save(&data).expect("save plaintext vault");
+    assert_eq!(
+        fs::metadata(&path).expect("metadata").permissions().mode() & 0o777,
+        0o600
+    );
+    let on_disk = fs::read(&path).expect("read vault bytes");
+    assert!(
+        on_disk.windows(secret.len()).any(|w| w == secret.as_bytes()),
+        "Linux vault is documented plaintext JSON"
+    );
+    let loaded = vault.load().expect("load plaintext vault");
+    assert_eq!(loaded.providers, data.providers);
+
+    let mut corrupted = on_disk.clone();
+    corrupted.truncate(corrupted.len() / 2);
+    fs::write(&path, corrupted).expect("write corrupted vault");
+    let error = vault.load().expect_err("truncated JSON must fail");
+    assert!(!error.contains(secret));
+
+    let mut tampered: serde_json::Value = serde_json::from_slice(&on_disk).expect("json");
+    tampered["version"] = serde_json::json!(99);
+    fs::write(&path, serde_json::to_vec(&tampered).unwrap()).expect("write tampered vault");
+    let error = vault.load().expect_err("unsupported version must fail");
+    assert!(error.contains("版本"));
+    assert!(!error.contains(secret));
+}
+
 #[test]
 fn service_auto_import_crud_roundtrips_through_encrypted_vault() {
     let dir = TempDir::new("service");
@@ -277,8 +329,18 @@ fn service_auto_import_crud_roundtrips_through_encrypted_vault() {
     assert!(vault_path.is_file());
     assert_eq!(fs::read(&settings).expect("read settings"), initial.as_bytes());
     let stored = fs::read(&vault_path).expect("read vault");
+    #[cfg(windows)]
     for forbidden in ["sk-current-fixture-token-0123456789", "current-model"] {
         assert!(!stored.windows(forbidden.len()).any(|w| w == forbidden.as_bytes()));
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&vault_path).expect("metadata").permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(stored.windows("current-model".len()).any(|w| w == b"current-model"));
     }
 
     let new_secret = "sk-second-fixture-token-zyxwvutsrqponmlk";
@@ -324,7 +386,10 @@ fn service_auto_import_crud_roundtrips_through_encrypted_vault() {
     let mut reopened = reopened;
     reopened.save_provider(Some(second_id), updated).expect("update provider");
     let persisted = fs::read(&vault_path).expect("read vault");
+    #[cfg(windows)]
     assert!(!persisted.windows(new_secret.len()).any(|w| w == new_secret.as_bytes()));
+    #[cfg(not(windows))]
+    assert!(persisted.windows(new_secret.len()).any(|w| w == new_secret.as_bytes()));
     drop(reopened);
 
     let mut reopened = AppService::with_paths(settings.clone(), vault_path.clone())

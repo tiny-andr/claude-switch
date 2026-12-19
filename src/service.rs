@@ -187,7 +187,8 @@ impl std::ops::Deref for ApplyError {
 pub struct AppService {
     settings_path: PathBuf,
     vault_path: PathBuf,
-    /// 业务日志与本地库放在同一目录：默认是 %LOCALAPPDATA%\ClaudeSwitch，
+    /// 业务日志与本地库放在同一目录：Windows 默认是 %LOCALAPPDATA%\ClaudeSwitch，
+    /// Linux 默认是 $XDG_DATA_HOME/claude-switch 或 $HOME/.local/share/claude-switch；
     /// 注入路径（测试/复用）时跟随传入的库目录，绝不回落到真实用户目录。
     log_path: Option<PathBuf>,
     vault: Vault,
@@ -196,7 +197,8 @@ pub struct AppService {
 }
 
 impl AppService {
-    /// 使用默认的 `~/.claude/settings.json` 与 `%LOCALAPPDATA%\ClaudeSwitch\state.dat`。
+    /// 使用默认的 Claude 配置（Windows `%USERPROFILE%\.claude\settings.json`，
+    /// Linux `$HOME/.claude/settings.json`）与默认数据目录下的 `state.dat`。
     pub fn new_default() -> Result<Self, String> {
         let settings_path = settings::default_settings_path()?;
         let vault_path = vault::default_vault_path()?;

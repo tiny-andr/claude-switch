@@ -9,13 +9,21 @@
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::instance::{InstanceError, InstanceGuard};
-use crate::model::SwitchRecord;
+use crate::model::{
+    validate_provider_draft, AppData, AuthMode, ProviderDraft, SwitchRecord,
+};
 use crate::service::{self, AppService, ApplyError, ApplyErrorKind, ApplyOutcome};
+use crate::vault::{self, Vault};
 
 pub const SCHEMA: u32 = 1;
 pub const EXIT_OK: i32 = 0;
@@ -27,6 +35,8 @@ pub const EXIT_FAILURE: i32 = 5;
 const APPLY_PARTIAL_PREFIX: &str = "Claude 配置已更新，但本地历史保存失败";
 const UNDO_PARTIAL_RESTORED: &str = "Claude 配置已恢复，但本地历史保存失败";
 const UNDO_PARTIAL_HISTORY: &str = "Claude 配置已恢复，但无法确认本地历史记录";
+const EXPORT_SCHEMA: u32 = 1;
+const MAX_IMPORT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Command {
@@ -35,11 +45,20 @@ enum Command {
     Providers { json: bool },
     Apply { provider: u64, model: String, json: bool },
     Undo { json: bool },
+    Export { out: PathBuf, force: bool, json: bool },
+    Import { input: PathBuf, json: bool },
 }
 
 impl Command {
     fn wants_json(&self) -> bool {
-        matches!(self, Self::Providers { json: true } | Self::Apply { json: true, .. } | Self::Undo { json: true })
+        matches!(
+            self,
+            Self::Providers { json: true }
+                | Self::Apply { json: true, .. }
+                | Self::Undo { json: true }
+                | Self::Export { json: true, .. }
+                | Self::Import { json: true, .. }
+        )
     }
 
     fn name(&self) -> Option<&'static str> {
@@ -48,6 +67,8 @@ impl Command {
             Self::Providers { .. } => Some("providers"),
             Self::Apply { .. } => Some("apply"),
             Self::Undo { .. } => Some("undo"),
+            Self::Export { .. } => Some("export"),
+            Self::Import { .. } => Some("import"),
         }
     }
 }
@@ -102,11 +123,83 @@ impl CliFailure {
             retryable: true,
         }
     }
+
+    fn lock_failed(detail: String) -> Self {
+        Self {
+            exit: EXIT_FAILURE,
+            code: "LOCK_FAILED",
+            message: format!("Unable to acquire the single-writer lock ({detail})."),
+            hint: "Close ClaudeSwitch.exe and retry; report the system error code if it persists.",
+            retryable: true,
+        }
+    }
+
+    fn state_error(prefix: &str, detail: &str) -> Self {
+        Self {
+            exit: EXIT_FAILURE,
+            code: "STATE_ERROR",
+            message: clip(&format!("{prefix}: {detail}"), 320),
+            hint: "Check Claude settings and local app data, or open ClaudeSwitch.exe for details.",
+            retryable: false,
+        }
+    }
+
+    fn export_exists() -> Self {
+        Self {
+            exit: EXIT_BLOCKED,
+            code: "EXPORT_EXISTS",
+            message: "Export target already exists; nothing was overwritten.".into(),
+            hint: "Pass --force to overwrite the existing file.",
+            retryable: false,
+        }
+    }
+
+    fn input_not_found() -> Self {
+        Self {
+            exit: EXIT_USAGE,
+            code: "INPUT_NOT_FOUND",
+            message: "Import file was not found.".into(),
+            hint: "Check the path passed to --in and retry.",
+            retryable: false,
+        }
+    }
+
+    fn invalid_json(message: impl Into<String>) -> Self {
+        Self {
+            exit: EXIT_USAGE,
+            code: "INVALID_JSON",
+            message: message.into(),
+            hint: "Use plain JSON produced by `ClaudeSwitchCli export` (schema 1).",
+            retryable: false,
+        }
+    }
+
+    fn export_failed(message: impl Into<String>) -> Self {
+        Self {
+            exit: EXIT_FAILURE,
+            code: "EXPORT_FAILED",
+            message: message.into(),
+            hint: "Check that the export directory is writable and retry.",
+            retryable: false,
+        }
+    }
+
+    fn import_failed(message: impl Into<String>) -> Self {
+        Self {
+            exit: EXIT_FAILURE,
+            code: "IMPORT_FAILED",
+            message: message.into(),
+            hint: "Check that the import file is readable and the local data directory is writable.",
+            retryable: false,
+        }
+    }
 }
 
-/// 运行期后端。真实实现持有 GUI 的单实例锁；单测可替换为带注入 guard 的隔离服务。
+/// 运行期后端。真实实现持有单写者锁；单测可替换为带注入 guard 的隔离服务。
 trait Backend {
     fn open(&mut self) -> Result<AppService, CliFailure>;
+    /// 只取本地供应商库路径（export/import 不打开 Claude 配置、不运行会话 guard）。
+    fn vault_path(&mut self) -> Result<PathBuf, CliFailure>;
     fn apply(&mut self, service: &mut AppService, provider_id: u64, model: &str) -> Result<ApplyOutcome, ApplyError>;
     fn undo(&mut self, service: &mut AppService) -> Result<SwitchRecord, String>;
 }
@@ -119,32 +212,40 @@ impl RealBackend {
     fn new() -> Self {
         Self { _guard: None }
     }
-}
 
-impl Backend for RealBackend {
-    fn open(&mut self) -> Result<AppService, CliFailure> {
+    fn ensure_guard(&mut self) -> Result<(), CliFailure> {
         if self._guard.is_none() {
             match InstanceGuard::acquire() {
                 Ok(guard) => self._guard = Some(guard),
                 Err(InstanceError::AlreadyRunning) => return Err(CliFailure::app_busy()),
+                #[cfg(windows)]
                 Err(InstanceError::Win32(code)) => {
-                    return Err(CliFailure {
-                        exit: EXIT_FAILURE,
-                        code: "LOCK_FAILED",
-                        message: format!("Unable to acquire the single-writer lock (Win32 error {code})."),
-                        hint: "Close ClaudeSwitch.exe and retry; report the Win32 code if it persists.",
-                        retryable: true,
-                    });
+                    return Err(CliFailure::lock_failed(format!("Win32 error {code}")));
+                }
+                #[cfg(not(windows))]
+                Err(InstanceError::Io(code)) => {
+                    return Err(CliFailure::lock_failed(format!("system error {code}")));
+                }
+                #[cfg(not(windows))]
+                Err(InstanceError::Unavailable(message)) => {
+                    return Err(CliFailure::lock_failed(clip(&message, 160)));
                 }
             }
         }
-        AppService::new_default().map_err(|message| CliFailure {
-            exit: EXIT_FAILURE,
-            code: "STATE_ERROR",
-            message: clip(&message, 320),
-            hint: "Check Claude settings and local app data, or open ClaudeSwitch.exe for details.",
-            retryable: false,
-        })
+        Ok(())
+    }
+}
+
+impl Backend for RealBackend {
+    fn open(&mut self) -> Result<AppService, CliFailure> {
+        self.ensure_guard()?;
+        AppService::new_default().map_err(|message| CliFailure::state_error("Unable to open local state", &message))
+    }
+
+    fn vault_path(&mut self) -> Result<PathBuf, CliFailure> {
+        self.ensure_guard()?;
+        vault::default_vault_path()
+            .map_err(|message| CliFailure::state_error("Unable to determine local data path", &message))
     }
 
     fn apply(&mut self, service: &mut AppService, provider_id: u64, model: &str) -> Result<ApplyOutcome, ApplyError> {
@@ -220,6 +321,8 @@ fn execute_args(args: &[OsString], backend: &mut dyn Backend) -> Rendered {
                 Some("providers") => Some("providers"),
                 Some("apply") => Some("apply"),
                 Some("undo") => Some("undo"),
+                Some("export") => Some("export"),
+                Some("import") => Some("import"),
                 _ => None,
             });
             return Rendered::failure(name, &failure, json_hint);
@@ -232,6 +335,8 @@ fn execute_args(args: &[OsString], backend: &mut dyn Backend) -> Rendered {
         Command::Providers { .. } => command_providers(backend, json),
         Command::Apply { provider, model, .. } => command_apply(backend, *provider, model, json),
         Command::Undo { .. } => command_undo(backend, json),
+        Command::Export { out, force, .. } => command_export(backend, out, *force, json),
+        Command::Import { input, .. } => command_import(backend, input, json),
     };
     match result {
         Ok(stdout) => Rendered::ok(stdout),
@@ -284,8 +389,90 @@ fn parse_args(args: &[OsString]) -> Result<Command, CliFailure> {
             }
         }
         "apply" => parse_apply(&rest[1..], json),
+        "export" => parse_export(&rest[1..], json),
+        "import" => parse_import(&rest[1..], json),
         _ => Err(CliFailure::usage("Unknown command or option.")),
     }
+}
+
+fn parse_export(args: &[&str], json: bool) -> Result<Command, CliFailure> {
+    let mut out: Option<PathBuf> = None;
+    let mut force = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--out" {
+            if out.is_some() {
+                return Err(CliFailure::usage("Duplicate --out."));
+            }
+            let Some(value) = args.get(i + 1) else {
+                return Err(CliFailure::usage("--out requires a file path."));
+            };
+            out = Some(parse_path_option(value, "--out")?);
+            i += 2;
+        } else if let Some(value) = arg.strip_prefix("--out=") {
+            if out.is_some() {
+                return Err(CliFailure::usage("Duplicate --out."));
+            }
+            out = Some(parse_path_option(value, "--out")?);
+            i += 1;
+        } else if arg == "--force" {
+            if force {
+                return Err(CliFailure::usage("Duplicate --force."));
+            }
+            force = true;
+            i += 1;
+        } else {
+            return Err(CliFailure::usage("Invalid option for export."));
+        }
+    }
+    match out {
+        Some(out) => Ok(Command::Export { out, force, json }),
+        None => Err(CliFailure::usage("export requires --out <FILE>.")),
+    }
+}
+
+fn parse_import(args: &[&str], json: bool) -> Result<Command, CliFailure> {
+    let mut input: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--in" {
+            if input.is_some() {
+                return Err(CliFailure::usage("Duplicate --in."));
+            }
+            let Some(value) = args.get(i + 1) else {
+                return Err(CliFailure::usage("--in requires a file path."));
+            };
+            input = Some(parse_path_option(value, "--in")?);
+            i += 2;
+        } else if let Some(value) = arg.strip_prefix("--in=") {
+            if input.is_some() {
+                return Err(CliFailure::usage("Duplicate --in."));
+            }
+            input = Some(parse_path_option(value, "--in")?);
+            i += 1;
+        } else {
+            return Err(CliFailure::usage("Invalid option for import."));
+        }
+    }
+    match input {
+        Some(input) => Ok(Command::Import { input, json }),
+        None => Err(CliFailure::usage("import requires --in <FILE>.")),
+    }
+}
+
+fn parse_path_option(raw: &str, option: &str) -> Result<PathBuf, CliFailure> {
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return Err(CliFailure::usage(format!(
+            "{option} must be a non-empty path without control characters."
+        )));
+    }
+    let path = PathBuf::from(raw);
+    if path.file_name().is_none() {
+        return Err(CliFailure::usage(format!("{option} must name a file.")));
+    }
+    Ok(path)
 }
 
 fn parse_apply(args: &[&str], json: bool) -> Result<Command, CliFailure> {
@@ -365,18 +552,22 @@ USAGE\n\
   ClaudeSwitchCli providers [--json]\n\
   ClaudeSwitchCli apply --provider <ID> --model <MODEL> [--json]\n\
   ClaudeSwitchCli undo [--json]\n\
+  ClaudeSwitchCli export --out <FILE> [--force] [--json]\n\
+  ClaudeSwitchCli import --in <FILE> [--json]\n\
   ClaudeSwitchCli --version | --help\n\
 \n\
 COMMANDS\n\
   providers  List saved providers/models; current=yes marks the on-disk config.\n\
   apply      Switch Claude to a saved provider and model.\n\
   undo       Restore fields changed by the last successful apply.\n\
+  export     Write visible providers to a plaintext JSON file (contains keys; 0600 on Unix).\n\
+  import     Merge providers from an export file into the vault; never touches Claude config.\n\
 \n\
 CONTRACT\n\
   Manage providers in ClaudeSwitch.exe. Close the GUI before running any command.\n\
   apply/undo keep session guards: wait for Claude sessions to be idle, then start a new session.\n\
   --json prints one compact object on stdout, including errors. Keys are never printed.\n\
-  Exit: 0 ok (already active counts), 2 usage/not found, 3 busy/retry, 4 blocked, 5 failure.\n",
+  Exit: 0 ok (already active counts), 2 usage/not found/invalid import, 3 busy/retry, 4 blocked, 5 failure.\n",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -439,6 +630,64 @@ struct UndoDto {
     undone_model: String,
     changed_fields: Vec<String>,
     next_action: &'static str,
+}
+
+#[derive(Serialize)]
+struct ExportProviderDto<'a> {
+    name: &'a str,
+    base_url: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    models_url: Option<&'a str>,
+    auth: AuthMode,
+    api_key: &'a str,
+    models: &'a [String],
+    default_model: &'a str,
+}
+
+#[derive(Serialize)]
+struct ExportFileDto<'a> {
+    schema: u32,
+    providers: Vec<ExportProviderDto<'a>>,
+}
+
+#[derive(Serialize)]
+struct ExportDto {
+    ok: bool,
+    schema: u32,
+    command: &'static str,
+    path: String,
+    providers: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportFile {
+    schema: u32,
+    providers: Vec<ImportProvider>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportProvider {
+    name: String,
+    base_url: String,
+    #[serde(default)]
+    models_url: Option<String>,
+    auth: AuthMode,
+    api_key: String,
+    models: Vec<String>,
+    #[serde(default)]
+    default_model: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ImportDto {
+    ok: bool,
+    schema: u32,
+    command: &'static str,
+    imported: usize,
+    skipped: usize,
+    renamed: usize,
 }
 
 fn command_providers(backend: &mut dyn Backend, json: bool) -> Result<String, CliFailure> {
@@ -606,6 +855,335 @@ fn command_undo(backend: &mut dyn Backend, json: bool) -> Result<String, CliFail
     }
 }
 
+fn command_export(
+    backend: &mut dyn Backend,
+    out: &Path,
+    force: bool,
+    json: bool,
+) -> Result<String, CliFailure> {
+    let vault_path = backend.vault_path()?;
+    if !force {
+        match fs::symlink_metadata(out) {
+            Ok(_) => return Err(CliFailure::export_exists()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(CliFailure::export_failed("Unable to inspect the export target.")),
+        }
+    }
+
+    let data = Vault::new(vault_path)
+        .load()
+        .map_err(|err| CliFailure::state_error("Unable to load local provider vault", &err))?;
+    let visible = service::visible_providers(&data.providers);
+    let providers: Vec<ExportProviderDto<'_>> = visible
+        .into_iter()
+        .map(|provider| ExportProviderDto {
+            name: &provider.name,
+            base_url: &provider.base_url,
+            models_url: provider.models_url.as_deref(),
+            auth: provider.auth,
+            api_key: &provider.api_key,
+            models: &provider.models,
+            default_model: provider.models.first().map(String::as_str).unwrap_or(""),
+        })
+        .collect();
+    let count = providers.len();
+    let file = ExportFileDto {
+        schema: EXPORT_SCHEMA,
+        providers,
+    };
+    let mut encoded = serde_json::to_vec_pretty(&file)
+        .map_err(|_| CliFailure::export_failed("Unable to encode the export file."))?;
+    encoded.push(b'\n');
+    let encoded = Zeroizing::new(encoded);
+    write_export_atomic(out, &encoded, force)?;
+
+    let path_text = out.to_string_lossy().into_owned();
+    if json {
+        Ok(compact_json(&ExportDto {
+            ok: true,
+            schema: SCHEMA,
+            command: "export",
+            path: path_text,
+            providers: count,
+        }))
+    } else {
+        Ok(format!(
+            "Exported {count} provider(s) to {path_text}.\nWarning: the export file is plaintext JSON and contains API keys/tokens; keep it private (mode 0600 on Unix).\n"
+        ))
+    }
+}
+
+fn command_import(
+    backend: &mut dyn Backend,
+    input: &Path,
+    json: bool,
+) -> Result<String, CliFailure> {
+    let raw = Zeroizing::new(read_import_file(input)?);
+    let file: ImportFile = serde_json::from_slice(&raw).map_err(|err| {
+        CliFailure::invalid_json(format!(
+            "Import file is not valid JSON or does not match schema 1 (line {}, column {}).",
+            err.line(),
+            err.column()
+        ))
+    })?;
+    if file.schema != EXPORT_SCHEMA {
+        return Err(CliFailure::invalid_json(format!(
+            "Unsupported import schema version {}; expected {}.",
+            file.schema, EXPORT_SCHEMA
+        )));
+    }
+
+    let vault_path = backend.vault_path()?;
+    let mut data = Vault::new(vault_path.clone())
+        .load()
+        .map_err(|err| CliFailure::state_error("Unable to load local provider vault", &err))?;
+    let counts = merge_imported(&mut data, file.providers)?;
+    Vault::new(vault_path)
+        .save(&data)
+        .map_err(|err| CliFailure::state_error("Unable to save local provider vault", &err))?;
+
+    if json {
+        Ok(compact_json(&ImportDto {
+            ok: true,
+            schema: SCHEMA,
+            command: "import",
+            imported: counts.imported,
+            skipped: counts.skipped,
+            renamed: counts.renamed,
+        }))
+    } else {
+        Ok(format!(
+            "Imported {}, skipped {}, renamed {}.\n",
+            counts.imported, counts.skipped, counts.renamed
+        ))
+    }
+}
+
+fn read_import_file(path: &Path) -> Result<Vec<u8>, CliFailure> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(CliFailure::input_not_found()),
+        Err(_) => return Err(CliFailure::import_failed("Unable to inspect the import file.")),
+    };
+    if !metadata.is_file() {
+        return Err(CliFailure::import_failed("Import path is not a regular file."));
+    }
+    if metadata.len() > MAX_IMPORT_BYTES as u64 {
+        return Err(CliFailure::invalid_json("Import file is too large."));
+    }
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(CliFailure::input_not_found()),
+        Err(_) => return Err(CliFailure::import_failed("Unable to read the import file.")),
+    };
+    if bytes.len() > MAX_IMPORT_BYTES {
+        return Err(CliFailure::invalid_json("Import file is too large."));
+    }
+    Ok(bytes)
+}
+
+#[derive(Default)]
+struct ImportCounts {
+    imported: usize,
+    skipped: usize,
+    renamed: usize,
+}
+
+fn merge_imported(
+    data: &mut AppData,
+    entries: Vec<ImportProvider>,
+) -> Result<ImportCounts, CliFailure> {
+    let mut counts = ImportCounts::default();
+    for (index, entry) in entries.into_iter().enumerate() {
+        let position = index + 1;
+        let ImportProvider {
+            name,
+            base_url,
+            models_url,
+            auth,
+            api_key,
+            models,
+            default_model,
+        } = entry;
+        let draft = ProviderDraft {
+            name,
+            base_url,
+            models_url: models_url.unwrap_or_default(),
+            auth,
+            api_key,
+            models,
+        };
+        let mut normalized = validate_provider_draft(&draft).map_err(|err| {
+            CliFailure::invalid_json(format!(
+                "Provider entry {position} is invalid: {}",
+                clip(&err, 200)
+            ))
+        })?;
+        if let Some(default) = default_model {
+            let default = default.trim();
+            if default.is_empty() || default.chars().any(char::is_control) {
+                return Err(CliFailure::invalid_json(format!(
+                    "Provider entry {position} has an invalid default_model."
+                )));
+            }
+            let Some(found) = normalized.models.iter().position(|model| model == default) else {
+                return Err(CliFailure::invalid_json(format!(
+                    "Provider entry {position} default_model is not listed in models."
+                )));
+            };
+            if found > 0 {
+                let value = normalized.models.remove(found);
+                normalized.models.insert(0, value);
+            }
+        }
+
+        let identical = data.providers.iter().any(|existing| {
+            existing.name == normalized.name
+                && existing.base_url == normalized.base_url
+                && existing.auth == normalized.auth
+                && existing.api_key == normalized.api_key
+        });
+        if identical {
+            counts.skipped += 1;
+            continue;
+        }
+
+        let same_name_base = data
+            .providers
+            .iter()
+            .any(|existing| existing.name == normalized.name && existing.base_url == normalized.base_url);
+        let final_name = if same_name_base {
+            counts.renamed += 1;
+            unique_renamed_name(data, &normalized.name)
+        } else {
+            normalized.name.clone()
+        };
+        let draft = ProviderDraft {
+            name: final_name,
+            base_url: normalized.base_url.clone(),
+            models_url: normalized.models_url.clone().unwrap_or_default(),
+            auth: normalized.auth,
+            api_key: normalized.api_key.clone(),
+            models: normalized.models.clone(),
+        };
+        data.add_provider(draft).map_err(|err| {
+            CliFailure::import_failed(format!(
+                "Unable to add provider entry {position}: {}",
+                clip(&err, 200)
+            ))
+        })?;
+        counts.imported += 1;
+    }
+    Ok(counts)
+}
+
+fn unique_renamed_name(data: &AppData, base_name: &str) -> String {
+    const MAX_NAME_CHARS: usize = 80;
+    let mut n: u64 = 2;
+    loop {
+        let suffix = format!(" ({n})");
+        let keep = MAX_NAME_CHARS.saturating_sub(suffix.chars().count());
+        let mut candidate: String = base_name.chars().take(keep).collect();
+        candidate.push_str(&suffix);
+        if !data
+            .providers
+            .iter()
+            .any(|existing| existing.name == candidate)
+        {
+            return candidate;
+        }
+        n = n.saturating_add(1);
+    }
+}
+
+static EXPORT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn export_temp_path(path: &Path) -> PathBuf {
+    let seq = EXPORT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let name = format!(".claude-switch-export-{}-{nanos:x}-{seq:x}.tmp", std::process::id());
+    path.with_file_name(name)
+}
+
+fn write_export_atomic(path: &Path, bytes: &[u8], force: bool) -> Result<(), CliFailure> {
+    if path.file_name().is_none() {
+        return Err(CliFailure::export_failed("Export path must name a file."));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|_| CliFailure::export_failed("Unable to create the export directory."))?;
+        }
+    }
+
+    let mut temp: Option<PathBuf> = None;
+    for _ in 0..8 {
+        let candidate = export_temp_path(path);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(mut file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if fs::set_permissions(&candidate, fs::Permissions::from_mode(0o600)).is_err() {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(CliFailure::export_failed(
+                            "Unable to set permissions on the export file.",
+                        ));
+                    }
+                }
+                let write_result = file.write_all(bytes).and_then(|_| file.sync_all());
+                drop(file);
+                if write_result.is_err() {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(CliFailure::export_failed("Unable to write the export file."));
+                }
+                temp = Some(candidate);
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                return Err(CliFailure::export_failed(
+                    "Unable to create a temporary export file.",
+                ))
+            }
+        }
+    }
+    let Some(temp) = temp else {
+        return Err(CliFailure::export_failed(
+            "Unable to create a temporary export file after retries.",
+        ));
+    };
+    if !force {
+        match fs::symlink_metadata(path) {
+            Ok(_) => {
+                let _ = fs::remove_file(&temp);
+                return Err(CliFailure::export_exists());
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {
+                let _ = fs::remove_file(&temp);
+                return Err(CliFailure::export_failed("Unable to inspect the export target."));
+            }
+        }
+    }
+    if fs::rename(&temp, path).is_err() {
+        let _ = fs::remove_file(&temp);
+        return Err(CliFailure::export_failed("Unable to replace the export file."));
+    }
+    Ok(())
+}
+
 fn human_providers(dto: &ProvidersDto) -> String {
     if dto.providers.is_empty() {
         return "No saved providers. Add one in ClaudeSwitch.exe.\n".to_string();
@@ -763,19 +1341,29 @@ mod tests {
 
     /// 隔离后端：用注入 guard 的库入口跑完整的 CLI 分发/输出/写盘，而不访问真实配置或进程。
     struct TestBackend {
-        service: Option<AppService>,
+        settings: PathBuf,
         guard_error: Option<String>,
+        vault: PathBuf,
     }
 
     impl TestBackend {
         fn new(env: &CliEnv, guard_error: Option<&str>) -> Self {
-            Self { service: Some(env.service()), guard_error: guard_error.map(str::to_string) }
+            Self {
+                settings: env.settings.clone(),
+                guard_error: guard_error.map(str::to_string),
+                vault: env.vault.clone(),
+            }
         }
     }
 
     impl Backend for TestBackend {
         fn open(&mut self) -> Result<AppService, CliFailure> {
-            Ok(self.service.take().expect("single open per test invocation"))
+            AppService::with_paths(self.settings.clone(), self.vault.clone())
+                .map_err(|message| CliFailure::state_error("Unable to open local state", &message))
+        }
+
+        fn vault_path(&mut self) -> Result<PathBuf, CliFailure> {
+            Ok(self.vault.clone())
         }
 
         fn apply(&mut self, service: &mut AppService, provider_id: u64, model: &str) -> Result<ApplyOutcome, ApplyError> {
@@ -800,6 +1388,9 @@ mod tests {
     struct UnusedBackend;
     impl Backend for UnusedBackend {
         fn open(&mut self) -> Result<AppService, CliFailure> {
+            panic!("help/version/parse errors must not open state")
+        }
+        fn vault_path(&mut self) -> Result<PathBuf, CliFailure> {
             panic!("help/version/parse errors must not open state")
         }
         fn apply(&mut self, _: &mut AppService, _: u64, _: &str) -> Result<ApplyOutcome, ApplyError> {
@@ -829,8 +1420,16 @@ mod tests {
         let help = execute_args(&[], &mut backend);
         assert_eq!(help.exit, EXIT_OK);
         assert!(help.stderr.is_empty());
-        assert!(help.stdout.lines().count() <= 22, "help must stay compact");
-        for needle in ["providers [--json]", "apply --provider <ID> --model <MODEL>", "undo [--json]", "Exit: 0", "Start a new session"] {
+        assert!(help.stdout.lines().count() <= 32, "help must stay compact");
+        for needle in [
+            "providers [--json]",
+            "apply --provider <ID> --model <MODEL>",
+            "undo [--json]",
+            "export --out <FILE> [--force]",
+            "import --in <FILE>",
+            "Exit: 0",
+            "Start a new session",
+        ] {
             assert!(help.stdout.contains(needle) || (needle == "Start a new session" && help.stdout.contains("start a new session")), "help missing {needle}: {}", help.stdout);
         }
         let version = execute_args(&os_args(&["--version"]), &mut backend);
@@ -1058,5 +1657,355 @@ mod tests {
         let empty = CliEnv::new("empty");
         let listed = invoke(&empty, &["providers"], None);
         assert_eq!(listed.stdout.trim(), "No saved providers. Add one in ClaudeSwitch.exe.");
+    }
+
+    struct VaultOnlyBackend {
+        vault: PathBuf,
+    }
+
+    impl Backend for VaultOnlyBackend {
+        fn open(&mut self) -> Result<AppService, CliFailure> {
+            panic!("export/import must not open Claude settings or the app service")
+        }
+        fn vault_path(&mut self) -> Result<PathBuf, CliFailure> {
+            Ok(self.vault.clone())
+        }
+        fn apply(&mut self, _: &mut AppService, _: u64, _: &str) -> Result<ApplyOutcome, ApplyError> {
+            panic!("export/import must not run the apply guard")
+        }
+        fn undo(&mut self, _: &mut AppService) -> Result<SwitchRecord, String> {
+            panic!("export/import must not run the undo guard")
+        }
+    }
+
+    #[test]
+    fn export_import_roundtrip_preserves_visible_providers_without_internal_state() {
+        let env = CliEnv::new("export-roundtrip");
+        env.add_provider();
+        let mut service = env.service();
+        service
+            .save_provider(
+                None,
+                ProviderDraft {
+                    name: service::AUTO_IMPORT_NAME.into(),
+                    base_url: "https://hidden.example.test".into(),
+                    models_url: "https://hidden.example.test/v1".into(),
+                    auth: AuthMode::ApiKey,
+                    api_key: OLD_KEY.into(),
+                    models: vec![OLD_MODEL.into()],
+                },
+            )
+            .unwrap();
+        service
+            .save_provider(
+                None,
+                ProviderDraft {
+                    name: "With Models URL".into(),
+                    base_url: "https://models.example.test".into(),
+                    models_url: "https://models.example.test/v1".into(),
+                    auth: AuthMode::ApiKey,
+                    api_key: OLD_KEY.into(),
+                    models: vec!["claude-cli-models-model".into()],
+                },
+            )
+            .unwrap();
+        drop(service);
+
+        let out = env.dir.join("export.json");
+        let out_text = out.to_str().unwrap().to_string();
+        let rendered = invoke(&env, &["export", "--out", &out_text, "--json"], None);
+        assert_eq!(rendered.exit, 0, "stdout={} stderr={}", rendered.stdout, rendered.stderr);
+        assert!(rendered.stderr.is_empty());
+        assert_eq!(rendered.stdout.lines().count(), 1);
+        let value = json(&rendered.stdout);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["schema"], 1);
+        assert_eq!(value["command"], "export");
+        assert_eq!(value["path"], out_text);
+        assert_eq!(value["providers"], 2, "hidden auto-import snapshot must be excluded");
+        for secret in [KEY, OLD_KEY, "api_key"] {
+            assert!(!rendered.stdout.contains(secret), "export stdout leaked {secret}");
+        }
+
+        let export_text = fs::read_to_string(&out).unwrap();
+        let export_value: Value = serde_json::from_str(&export_text).unwrap();
+        assert_eq!(export_value["schema"], 1);
+        let entries = export_value["providers"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        let first = &entries[0];
+        assert_eq!(first["name"], "Fixture Provider");
+        assert_eq!(first["base_url"], "https://new.example.test");
+        assert_eq!(first["auth"], "bearer");
+        assert_eq!(first["api_key"], KEY);
+        assert_eq!(first["models"], serde_json::json!([NEW_MODEL, SECOND_MODEL]));
+        assert_eq!(first["default_model"], NEW_MODEL);
+        assert!(first.get("id").is_none());
+        assert!(first.get("models_url").is_none());
+        let second = &entries[1];
+        assert_eq!(second["name"], "With Models URL");
+        assert_eq!(second["models_url"], "https://models.example.test/v1");
+        for absent in ["history", "pending", "settings", "next_id", "version", "id"] {
+            assert!(export_value.get(absent).is_none(), "export leaked internal field {absent}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        // 导出到已存在路径但无 --force：拒绝且不改原文件。
+        let existing = env.dir.join("keep.json");
+        fs::write(&existing, b"do-not-overwrite").unwrap();
+        let keep_text = existing.to_str().unwrap().to_string();
+        let refused = invoke(&env, &["export", "--out", &keep_text, "--json"], None);
+        assert_eq!(refused.exit, EXIT_BLOCKED);
+        assert!(refused.stderr.is_empty());
+        assert_eq!(json(&refused.stdout)["error"]["code"], "EXPORT_EXISTS");
+        assert_eq!(fs::read(&existing).unwrap(), b"do-not-overwrite");
+        let forced = invoke(&env, &["export", "--out", &keep_text, "--force", "--json"], None);
+        assert_eq!(forced.exit, 0, "stdout={} stderr={}", forced.stdout, forced.stderr);
+        assert_eq!(json(&forced.stdout)["providers"], 2);
+        assert_eq!(fs::read_to_string(&existing).unwrap().lines().count() > 1, true);
+
+        // 导入到一个全新的沙箱（空库、自己的 settings.json），不读取 Claude 设置。
+        let fresh = CliEnv::new("export-fresh");
+        let settings_before = fs::read(&fresh.settings).unwrap();
+        let imported = invoke(&fresh, &["import", "--in", &out_text, "--json"], None);
+        assert_eq!(imported.exit, 0, "stdout={} stderr={}", imported.stdout, imported.stderr);
+        assert!(imported.stderr.is_empty());
+        assert_eq!(imported.stdout.lines().count(), 1);
+        let iv = json(&imported.stdout);
+        assert_eq!(iv["ok"], true);
+        assert_eq!(iv["schema"], 1);
+        assert_eq!(iv["command"], "import");
+        assert_eq!(iv["imported"], 2);
+        assert_eq!(iv["skipped"], 0);
+        assert_eq!(iv["renamed"], 0);
+        assert!(!imported.stdout.contains(KEY) && !imported.stdout.contains(OLD_KEY));
+        assert_eq!(fs::read(&fresh.settings).unwrap(), settings_before);
+
+        let data = Vault::new(fresh.vault.clone()).load().unwrap();
+        assert_eq!(data.providers.len(), 2);
+        assert_eq!(data.providers[0].name, "Fixture Provider");
+        assert_eq!(data.providers[0].base_url, "https://new.example.test");
+        assert_eq!(data.providers[0].auth, AuthMode::Bearer);
+        assert_eq!(data.providers[0].api_key, KEY);
+        assert_eq!(
+            data.providers[0].models,
+            vec![NEW_MODEL.to_string(), SECOND_MODEL.to_string()]
+        );
+        assert!(data.providers[0].models_url.is_none());
+        assert_eq!(
+            data.providers[1].models_url.as_deref(),
+            Some("https://models.example.test/v1")
+        );
+        assert!(data.providers[1].models.first().unwrap() == "claude-cli-models-model");
+
+        // 同一份导出再次导入：全部按 name+base_url+auth+key 判定重复并跳过。
+        let again = invoke(&fresh, &["import", "--in", &out_text, "--json"], None);
+        assert_eq!(again.exit, 0);
+        let av = json(&again.stdout);
+        assert_eq!(av["imported"], 0);
+        assert_eq!(av["skipped"], 2);
+        assert_eq!(av["renamed"], 0);
+
+        // providers --json 显示同一组可见供应商。
+        let old_list = json(&invoke(&env, &["providers", "--json"], None).stdout);
+        let new_list = json(&invoke(&fresh, &["providers", "--json"], None).stdout);
+        let old_providers = old_list["providers"].as_array().unwrap();
+        let new_providers = new_list["providers"].as_array().unwrap();
+        assert_eq!(old_providers.len(), 2);
+        assert_eq!(new_providers.len(), 2);
+        for i in 0..2 {
+            assert_eq!(old_providers[i]["name"], new_providers[i]["name"]);
+            assert_eq!(old_providers[i]["default_model"], new_providers[i]["default_model"]);
+            assert_eq!(old_providers[i]["models"], new_providers[i]["models"]);
+        }
+        assert!(!old_list.to_string().contains(KEY));
+    }
+
+    #[test]
+    fn import_dedupes_identical_and_renames_same_name_base_with_different_credentials() {
+        let env = CliEnv::new("import-rename");
+        let mut service = env.service();
+        service
+            .save_provider(
+                None,
+                ProviderDraft {
+                    name: "Work".into(),
+                    base_url: "https://work.example.test".into(),
+                    models_url: String::new(),
+                    auth: AuthMode::Bearer,
+                    api_key: KEY.into(),
+                    models: vec![NEW_MODEL.into()],
+                },
+            )
+            .unwrap();
+        drop(service);
+
+        let file = env.dir.join("rename.json");
+        let body = serde_json::json!({
+            "schema": 1,
+            "providers": [
+                {"name": "Work", "base_url": "https://work.example.test", "auth": "bearer", "api_key": KEY, "models": [NEW_MODEL]},
+                {"name": "Work", "base_url": "https://work.example.test", "auth": "bearer", "api_key": OLD_KEY, "models": [NEW_MODEL]},
+                {"name": "Work", "base_url": "https://work.example.test", "auth": "api_key", "api_key": OLD_KEY, "models": [NEW_MODEL]},
+                {"name": "Other", "base_url": "https://other.example.test", "auth": "bearer", "api_key": KEY, "models": [NEW_MODEL]}
+            ]
+        });
+        fs::write(&file, serde_json::to_vec(&body).unwrap()).unwrap();
+        let rendered = invoke(&env, &["import", "--in", file.to_str().unwrap(), "--json"], None);
+        assert_eq!(rendered.exit, 0, "stdout={} stderr={}", rendered.stdout, rendered.stderr);
+        let value = json(&rendered.stdout);
+        assert_eq!(value["imported"], 3);
+        assert_eq!(value["skipped"], 1);
+        assert_eq!(value["renamed"], 2);
+        assert!(!rendered.stdout.contains(KEY) && !rendered.stdout.contains(OLD_KEY));
+
+        let data = Vault::new(env.vault.clone()).load().unwrap();
+        let rows: Vec<(String, String, AuthMode, String)> = service::visible_providers(&data.providers)
+            .into_iter()
+            .map(|p| (p.name.clone(), p.api_key.clone(), p.auth, p.base_url.clone()))
+            .collect();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].0, "Work");
+        assert_eq!(rows[0].1, KEY);
+        assert_eq!(rows[0].3, "https://work.example.test");
+        assert_eq!(rows[1].0, "Work (2)");
+        assert_eq!(rows[1].1, OLD_KEY);
+        assert_eq!(rows[1].2, AuthMode::Bearer);
+        assert_eq!(rows[2].0, "Work (3)");
+        assert_eq!(rows[2].2, AuthMode::ApiKey);
+        assert_eq!(rows[3].0, "Other");
+        assert_eq!(rows[3].3, "https://other.example.test");
+    }
+
+    #[test]
+    fn import_rejects_missing_invalid_and_unsupported_files_without_changing_vault() {
+        let env = CliEnv::new("import-invalid");
+        env.add_provider();
+        let before = fs::read(&env.vault).unwrap();
+
+        let missing = env.dir.join("missing.json");
+        let rendered = invoke(&env, &["import", "--in", missing.to_str().unwrap(), "--json"], None);
+        assert_eq!(rendered.exit, EXIT_USAGE);
+        assert!(rendered.stderr.is_empty());
+        assert_eq!(json(&rendered.stdout)["error"]["code"], "INPUT_NOT_FOUND");
+
+        let secret = "sk-import-secret-must-not-leak-0123456789";
+        let malformed = env.dir.join("malformed.json");
+        fs::write(
+            &malformed,
+            format!("{{\"schema\":1,\"providers\":[{{\"api_key\":\"{secret}\""),
+        )
+        .unwrap();
+        let rendered = invoke(&env, &["import", "--in", malformed.to_str().unwrap(), "--json"], None);
+        assert_eq!(rendered.exit, EXIT_USAGE);
+        assert!(rendered.stderr.is_empty());
+        assert_eq!(json(&rendered.stdout)["error"]["code"], "INVALID_JSON");
+        assert!(!rendered.stdout.contains(secret) && !rendered.stderr.contains(secret));
+
+        let unsupported = env.dir.join("unsupported.json");
+        fs::write(&unsupported, r#"{"schema":2,"providers":[]}"#).unwrap();
+        let rendered = invoke(&env, &["import", "--in", unsupported.to_str().unwrap(), "--json"], None);
+        assert_eq!(rendered.exit, EXIT_USAGE);
+        assert_eq!(json(&rendered.stdout)["error"]["code"], "INVALID_JSON");
+
+        let invalid_provider = env.dir.join("invalid-provider.json");
+        let body = serde_json::json!({
+            "schema": 1,
+            "providers": [{
+                "name": "Bad",
+                "base_url": "http://example.com",
+                "auth": "bearer",
+                "api_key": secret,
+                "models": [NEW_MODEL]
+            }]
+        });
+        fs::write(&invalid_provider, serde_json::to_vec(&body).unwrap()).unwrap();
+        let rendered = invoke(&env, &["import", "--in", invalid_provider.to_str().unwrap(), "--json"], None);
+        assert_eq!(rendered.exit, EXIT_USAGE);
+        assert_eq!(json(&rendered.stdout)["error"]["code"], "INVALID_JSON");
+        assert!(!rendered.stdout.contains(secret));
+
+        let bad_default = env.dir.join("bad-default.json");
+        let body = serde_json::json!({
+            "schema": 1,
+            "providers": [{
+                "name": "BadDefault",
+                "base_url": "https://bad-default.example.test",
+                "auth": "bearer",
+                "api_key": secret,
+                "models": [NEW_MODEL],
+                "default_model": "not-listed"
+            }]
+        });
+        fs::write(&bad_default, serde_json::to_vec(&body).unwrap()).unwrap();
+        let rendered = invoke(&env, &["import", "--in", bad_default.to_str().unwrap(), "--json"], None);
+        assert_eq!(rendered.exit, EXIT_USAGE);
+        assert_eq!(json(&rendered.stdout)["error"]["code"], "INVALID_JSON");
+
+        let unknown_field = env.dir.join("unknown-field.json");
+        fs::write(&unknown_field, r#"{"schema":1,"providers":[],"extra":true}"#).unwrap();
+        let rendered = invoke(&env, &["import", "--in", unknown_field.to_str().unwrap(), "--json"], None);
+        assert_eq!(rendered.exit, EXIT_USAGE);
+        assert_eq!(json(&rendered.stdout)["error"]["code"], "INVALID_JSON");
+
+        assert_eq!(fs::read(&env.vault).unwrap(), before);
+    }
+
+    #[test]
+    fn export_and_import_never_open_claude_settings_or_run_the_guard() {
+        let env = CliEnv::new("import-no-service");
+        let sentinel = b"SENTINEL settings file that is not valid JSON";
+        fs::write(&env.settings, sentinel).unwrap();
+
+        let input = env.dir.join("input.json");
+        let body = serde_json::json!({
+            "schema": 1,
+            "providers": [{
+                "name": "Sandboxed",
+                "base_url": "https://sandboxed.example.test",
+                "auth": "api_key",
+                "api_key": KEY,
+                "models": [NEW_MODEL]
+            }]
+        });
+        fs::write(&input, serde_json::to_vec(&body).unwrap()).unwrap();
+
+        let mut backend = VaultOnlyBackend {
+            vault: env.vault.clone(),
+        };
+        let imported = execute_args(
+            &os_args(&["import", "--in", input.to_str().unwrap(), "--json"]),
+            &mut backend,
+        );
+        assert_eq!(imported.exit, 0, "stdout={} stderr={}", imported.stdout, imported.stderr);
+        assert_eq!(json(&imported.stdout)["imported"], 1);
+        assert_eq!(fs::read(&env.settings).unwrap(), sentinel);
+
+        let output = env.dir.join("output.json");
+        let exported = execute_args(
+            &os_args(&["export", "--out", output.to_str().unwrap(), "--json"]),
+            &mut backend,
+        );
+        assert_eq!(exported.exit, 0, "stdout={} stderr={}", exported.stdout, exported.stderr);
+        assert_eq!(json(&exported.stdout)["providers"], 1);
+        assert_eq!(fs::read(&env.settings).unwrap(), sentinel);
+
+        // 人类可读输出同样不含 Key。
+        let human = execute_args(
+            &os_args(&["import", "--in", input.to_str().unwrap()]),
+            &mut backend,
+        );
+        assert_eq!(human.exit, 0);
+        assert!(!human.stdout.contains(KEY));
+        let human_export = execute_args(
+            &os_args(&["export", "--out", output.to_str().unwrap(), "--force"]),
+            &mut backend,
+        );
+        assert_eq!(human_export.exit, 0);
+        assert!(human_export.stdout.contains("Exported 1 provider(s)"));
+        assert!(!human_export.stdout.contains(KEY));
     }
 }

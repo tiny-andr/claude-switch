@@ -1,7 +1,9 @@
-//! 本地加密数据仓库。
+//! 本地数据仓库。
 //!
-//! 整个 `AppData` 经 Windows DPAPI（CurrentUser 作用域）加密后落盘：磁盘上只有
+//! Windows：整个 `AppData` 经 Windows DPAPI（CurrentUser 作用域）加密后落盘，磁盘上只有
 //! 固定头部（magic + version）与 DPAPI 密文，不出现明文 JSON、Key 或模型名。
+//! Linux/Unix（无 DPAPI）：`state.dat` 直接保存 `AppData` 的明文 JSON，文件权限固定 0600，
+//! 原子替换，并在读取和保存时执行同样的完整性校验。
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -9,28 +11,43 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use zeroize::Zeroizing;
+#[cfg(windows)]
+use zeroize::Zeroize;
+
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::LocalFree;
+#[cfg(windows)]
 use windows_sys::Win32::Security::Cryptography::{
     CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB, CryptProtectData, CryptUnprotectData,
 };
-use zeroize::{Zeroize, Zeroizing};
 
 use crate::model::AppData;
 
+/// 明文 JSON 的尺寸上限。
+const MAX_PLAINTEXT_BYTES: usize = 16 * 1024 * 1024;
+
 /// 文件头固定 magic，用于快速拒绝非本工具数据。
+#[cfg(windows)]
 const FILE_MAGIC: [u8; 8] = *b"CLSWVLT1";
 /// 当前密文文件格式版本。
+#[cfg(windows)]
 const FILE_VERSION: u32 = 1;
+#[cfg(windows)]
 const HEADER_LEN: usize = FILE_MAGIC.len() + 4;
 
 /// 固定应用 entropy（不是秘密）：同一 Windows 用户下的其他程序不知道它就无法直接解密。
+#[cfg(windows)]
 const DPAPI_ENTROPY: &[u8] = b"claude-switch.vault.dpapi.v1";
 
-/// 明文 JSON 的尺寸上限。
-const MAX_PLAINTEXT_BYTES: usize = 16 * 1024 * 1024;
 /// DPAPI 密文的尺寸上限（相对明文有少量头部开销）。
+#[cfg(windows)]
 const MAX_CIPHERTEXT_BYTES: usize = MAX_PLAINTEXT_BYTES + 64 * 1024;
+#[cfg(windows)]
 const MAX_FILE_BYTES: usize = HEADER_LEN + MAX_CIPHERTEXT_BYTES;
+/// Unix 明文文件上限。
+#[cfg(not(windows))]
+const MAX_FILE_BYTES: usize = MAX_PLAINTEXT_BYTES;
 
 pub struct Vault {
     path: PathBuf,
@@ -51,15 +68,13 @@ impl Vault {
         let Some(bytes) = read_vault_file(&self.path)? else {
             return Ok(AppData::default());
         };
-        let ciphertext = split_envelope(&bytes)?;
-        let plaintext = Zeroizing::new(dpapi_unprotect(ciphertext)?);
-        let data: AppData = serde_json::from_slice(&plaintext)
-            .map_err(|_| "本地数据损坏：解密后的内容无法解析".to_string())?;
+        let data = decode_payload(&bytes)?;
         data.validate_integrity()?;
         Ok(data)
     }
 
-    /// 校验完整性 → JSON → DPAPI 加密 → 同目录临时文件（仅密文）→ 原子替换。
+    /// 校验完整性 → 序列化 → （Windows 上 DPAPI 加密）→ 同目录临时文件 → 原子替换。
+    /// 临时文件在 Unix 上一创建就是 0600，最终文件权限固定 0600。
     pub fn save(&self, data: &AppData) -> Result<(), String> {
         data.validate_integrity()
             .map_err(|err| format!("拒绝保存无效的本地数据：{err}"))?;
@@ -73,12 +88,7 @@ impl Vault {
         if plaintext.len() > MAX_PLAINTEXT_BYTES {
             return Err("本地数据过大，无法保存".to_string());
         }
-        let ciphertext = dpapi_protect(&plaintext)?;
-
-        let mut envelope = Vec::with_capacity(HEADER_LEN + ciphertext.len());
-        envelope.extend_from_slice(&FILE_MAGIC);
-        envelope.extend_from_slice(&FILE_VERSION.to_le_bytes());
-        envelope.extend_from_slice(&ciphertext);
+        let payload = Zeroizing::new(encode_payload(&plaintext)?);
 
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -87,22 +97,88 @@ impl Vault {
                 })?;
             }
         }
-        write_atomic(&self.path, &envelope)
+        write_atomic(&self.path, &payload)
     }
 }
 
-/// 默认路径：`%LOCALAPPDATA%\ClaudeSwitch\state.dat`（不创建目录）。
-pub fn default_vault_path() -> Result<PathBuf, String> {
+#[cfg(windows)]
+fn decode_payload(bytes: &[u8]) -> Result<AppData, String> {
+    let ciphertext = split_envelope(bytes)?;
+    let plaintext = Zeroizing::new(dpapi_unprotect(ciphertext)?);
+    serde_json::from_slice(&plaintext)
+        .map_err(|_| "本地数据损坏：解密后的内容无法解析".to_string())
+}
+
+#[cfg(not(windows))]
+fn decode_payload(bytes: &[u8]) -> Result<AppData, String> {
+    if bytes.is_empty() {
+        return Err("本地数据损坏：文件为空".to_string());
+    }
+    serde_json::from_slice(bytes).map_err(|_| "本地数据损坏：内容无法解析".to_string())
+}
+
+#[cfg(windows)]
+fn encode_payload(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    let ciphertext = dpapi_protect(plaintext)?;
+    let mut envelope = Vec::with_capacity(HEADER_LEN + ciphertext.len());
+    envelope.extend_from_slice(&FILE_MAGIC);
+    envelope.extend_from_slice(&FILE_VERSION.to_le_bytes());
+    envelope.extend_from_slice(&ciphertext);
+    Ok(envelope)
+}
+
+#[cfg(not(windows))]
+fn encode_payload(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    Ok(plaintext.to_vec())
+}
+
+/// 默认数据目录（不创建目录）。
+///
+/// Windows：`%LOCALAPPDATA%\ClaudeSwitch`。
+/// Linux：`$XDG_DATA_HOME/claude-switch`（非空时），否则 `$HOME/.local/share/claude-switch`。
+#[cfg(windows)]
+pub(crate) fn default_data_dir() -> Result<PathBuf, String> {
     let base = std::env::var_os("LOCALAPPDATA")
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "无法确定本地应用数据目录：未设置 LOCALAPPDATA".to_string())?;
-    Ok(PathBuf::from(base).join("ClaudeSwitch").join("state.dat"))
+    Ok(PathBuf::from(base).join("ClaudeSwitch"))
+}
+
+#[cfg(not(windows))]
+fn unix_data_dir(
+    xdg_data_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, String> {
+    if let Some(base) = xdg_data_home.filter(|value| !value.is_empty()) {
+        return Ok(PathBuf::from(base).join("claude-switch"));
+    }
+    let home = home
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "无法确定本地应用数据目录：未设置 XDG_DATA_HOME 或 HOME".to_string())?;
+    Ok(PathBuf::from(home)
+        .join(".local")
+        .join("share")
+        .join("claude-switch"))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn default_data_dir() -> Result<PathBuf, String> {
+    let xdg = std::env::var_os("XDG_DATA_HOME");
+    let home = std::env::var_os("HOME");
+    unix_data_dir(xdg.as_deref(), home.as_deref())
+}
+
+/// 默认路径：Windows `%LOCALAPPDATA%\ClaudeSwitch\state.dat`；
+/// Linux `<data dir>/state.dat`（不创建目录）。
+pub fn default_vault_path() -> Result<PathBuf, String> {
+    Ok(default_data_dir()?.join("state.dat"))
 }
 
 fn os_error_code(err: &std::io::Error) -> i32 {
     err.raw_os_error().unwrap_or(0)
 }
 
+#[cfg(windows)]
 fn last_error_code() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
@@ -140,6 +216,7 @@ fn read_vault_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 /// 校验固定头部并返回密文切片。
+#[cfg(windows)]
 fn split_envelope(bytes: &[u8]) -> Result<&[u8], String> {
     if bytes.len() < HEADER_LEN || &bytes[..FILE_MAGIC.len()] != FILE_MAGIC.as_slice() {
         return Err("本地数据格式无效或已损坏".to_string());
@@ -158,6 +235,7 @@ fn split_envelope(bytes: &[u8]) -> Result<&[u8], String> {
     Ok(ciphertext)
 }
 
+#[cfg(windows)]
 fn dpapi_blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
     CRYPT_INTEGER_BLOB {
         cbData: data.len() as u32,
@@ -166,6 +244,7 @@ fn dpapi_blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
 }
 
 /// DPAPI CurrentUser 加密（`CRYPTPROTECT_UI_FORBIDDEN`，带固定应用 entropy）。
+#[cfg(windows)]
 fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
     if plaintext.len() > MAX_PLAINTEXT_BYTES || plaintext.len() > u32::MAX as usize {
         return Err("本地数据过大，无法保存".to_string());
@@ -201,6 +280,7 @@ fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// DPAPI 解密。返回的明文 Vec 由调用方用 `Zeroizing` 包住。
+#[cfg(windows)]
 fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
     if ciphertext.is_empty() || ciphertext.len() > MAX_CIPHERTEXT_BYTES {
         return Err("本地数据损坏：密文长度无效".to_string());
@@ -237,6 +317,7 @@ fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// 复制 DPAPI 输出 blob 的内容，随后清零并 `LocalFree` 原缓冲。
+#[cfg(windows)]
 fn dpapi_take_output(output: &mut CRYPT_INTEGER_BLOB) -> Result<Vec<u8>, String> {
     let ptr = output.pbData;
     let len = output.cbData as usize;
@@ -268,17 +349,39 @@ fn temp_path_for(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// 同目录临时文件（`create_new`，仅密文）→ `sync_all` → 原子替换；任何失败清理临时文件。
+fn create_temp_file(candidate: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(candidate)
+}
+
+/// 同目录临时文件（`create_new`，Unix 0600）→ `sync_all` → 原子替换；任何失败清理临时文件。
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut temp: Option<PathBuf> = None;
     for _ in 0..8 {
         let candidate = temp_path_for(path);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        match create_temp_file(&candidate) {
             Ok(mut file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Err(err) = fs::set_permissions(
+                        &candidate,
+                        fs::Permissions::from_mode(0o600),
+                    ) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(format!(
+                            "无法设置本地数据文件权限（错误码 {}）",
+                            os_error_code(&err)
+                        ));
+                    }
+                }
                 let write_result = file.write_all(bytes).and_then(|_| file.sync_all());
                 drop(file);
                 if let Err(err) = write_result {
@@ -448,6 +551,7 @@ mod tests {
         assert_same(&undo, &loaded);
     }
 
+    #[cfg(windows)]
     #[test]
     fn disk_bytes_contain_no_plaintext_and_no_temp_files() {
         let dir = TestDir::new("bytes");
@@ -499,6 +603,7 @@ mod tests {
         assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 0);
     }
 
+    #[cfg(windows)]
     #[test]
     fn corrupt_truncated_tampered_data_errors() {
         let dir = TestDir::new("corrupt");
@@ -619,6 +724,7 @@ mod tests {
         assert_same(&sample_data(false), &vault.load().unwrap());
     }
 
+    #[cfg(windows)]
     #[test]
     fn oversized_plaintext_is_rejected() {
         let huge = vec![0u8; MAX_PLAINTEXT_BYTES + 1];
@@ -626,12 +732,103 @@ mod tests {
         assert!(err.contains("过大"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn default_path_is_below_localappdata() {
         if let Some(base) = std::env::var_os("LOCALAPPDATA") {
             assert_eq!(
                 default_vault_path().unwrap(),
                 PathBuf::from(base).join("ClaudeSwitch").join("state.dat")
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_vault_is_plaintext_0600_validated_and_has_no_temp_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TestDir::new("unix-plain");
+        let path = dir.path.join("state.dat");
+        let vault = Vault::new(path.clone());
+        let data = sample_data(true);
+        vault.save(&data).unwrap();
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "state.dat 必须是 0600");
+        let raw = fs::read(&path).unwrap();
+        assert!(contains_bytes(&raw, TEST_KEY.as_bytes()), "Linux 库按约定为明文 JSON");
+        assert!(contains_bytes(&raw, b"\"providers\""));
+        assert_same(&data, &vault.load().unwrap());
+
+        let entries: Vec<_> = fs::read_dir(&dir.path)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(entries, vec![path.clone()], "不得遗留临时文件");
+
+        // 损坏的 JSON、篡改后的版本号都必须被拒绝，且错误不泄漏 Key。
+        fs::write(&path, b"not a claude-switch vault").unwrap();
+        let err = vault.load().unwrap_err();
+        assert!(err.contains("本地数据"));
+        assert!(!err.contains(TEST_KEY));
+
+        let mut bad_version = data.clone();
+        bad_version.version = 99;
+        fs::write(&path, serde_json::to_vec(&bad_version).unwrap()).unwrap();
+        let err = vault.load().unwrap_err();
+        assert!(err.contains("版本"));
+        assert!(!err.contains(TEST_KEY));
+
+        // 保存时同样执行完整性校验，拒绝损坏数据且不覆盖原文件。
+        let good_raw = serde_json::to_vec(&data).unwrap();
+        fs::write(&path, &good_raw).unwrap();
+        let mut bad_next_id = data.clone();
+        bad_next_id.next_id = 0;
+        let err = vault.save(&bad_next_id).unwrap_err();
+        assert!(err.contains("本地数据"));
+        assert_eq!(fs::read(&path).unwrap(), good_raw);
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // 再次保存后权限保持 0600，旧文件被原子替换。
+        vault.save(&data).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_data_dir_prefers_xdg_then_home_and_errors_without_both() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            unix_data_dir(Some(OsStr::new("/srv/xdg")), Some(OsStr::new("/home/u"))).unwrap(),
+            PathBuf::from("/srv/xdg/claude-switch")
+        );
+        assert_eq!(
+            unix_data_dir(Some(OsStr::new("")), Some(OsStr::new("/home/u"))).unwrap(),
+            PathBuf::from("/home/u/.local/share/claude-switch")
+        );
+        assert_eq!(
+            unix_data_dir(None, Some(OsStr::new("/home/u"))).unwrap(),
+            PathBuf::from("/home/u/.local/share/claude-switch")
+        );
+        let err = unix_data_dir(None, None).unwrap_err();
+        assert!(err.contains("XDG_DATA_HOME") && err.contains("HOME"));
+        let err = unix_data_dir(Some(OsStr::new("")), Some(OsStr::new(""))).unwrap_err();
+        assert!(err.contains("HOME"));
+
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            assert_eq!(
+                default_vault_path().unwrap(),
+                PathBuf::from(xdg).join("claude-switch").join("state.dat")
+            );
+        } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            assert_eq!(
+                default_vault_path().unwrap(),
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("claude-switch")
+                    .join("state.dat")
             );
         }
     }

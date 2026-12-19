@@ -129,11 +129,26 @@ pub enum ChangePosition {
 // 默认路径
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
 pub fn default_settings_path() -> Result<PathBuf, String> {
     match std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
         Some(profile) => Ok(PathBuf::from(profile).join(".claude").join("settings.json")),
         None => Err("无法确定用户主目录：环境变量 USERPROFILE 未设置".to_string()),
     }
+}
+
+#[cfg(not(windows))]
+pub fn default_settings_path() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
+    unix_settings_path(home.as_deref()).ok_or_else(|| {
+        "无法确定用户主目录：环境变量 HOME 未设置".to_string()
+    })
+}
+
+#[cfg(not(windows))]
+fn unix_settings_path(home: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let home = home.filter(|v| !v.is_empty())?;
+    Some(PathBuf::from(home).join(".claude").join("settings.json"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1596,6 +1611,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn default_settings_path_points_to_userprofile() {
         if let Some(profile) = std::env::var_os("USERPROFILE") {
@@ -1605,6 +1621,25 @@ mod tests {
         if let Ok(p) = default_settings_path() {
             assert_eq!(p.file_name().unwrap(), "settings.json");
             assert_eq!(p.parent().unwrap().file_name().unwrap(), ".claude");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_default_settings_path_uses_home_and_requires_it() {
+        let home = std::ffi::OsStr::new("/tmp/claude-switch-home-test");
+        assert_eq!(
+            unix_settings_path(Some(home)).unwrap(),
+            PathBuf::from("/tmp/claude-switch-home-test/.claude/settings.json")
+        );
+        assert!(unix_settings_path(Some(std::ffi::OsStr::new(""))).is_none());
+        assert!(unix_settings_path(None).is_none());
+        if let Some(actual_home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let p = default_settings_path().unwrap();
+            assert_eq!(p, PathBuf::from(actual_home).join(".claude").join("settings.json"));
+        } else {
+            let err = default_settings_path().unwrap_err();
+            assert!(err.contains("HOME"));
         }
     }
 
