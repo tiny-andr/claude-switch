@@ -13,7 +13,11 @@
 //! - 响应体最多读取 1 MiB（超出返回 ProtocolError）。
 
 use std::collections::HashSet;
+#[cfg(windows)]
 use std::ffi::c_void;
+#[cfg(not(windows))]
+use std::io::Read as _;
+#[cfg(windows)]
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -618,25 +622,27 @@ fn timeout_result(started: Instant) -> KeyCheckResult {
 // 请求构造与输入校验
 // ---------------------------------------------------------------------------
 
+/// 平台无关的已校验请求。请求头含明文 Key，Drop 时清零。
 struct PreparedRequest {
-    method_wide: Vec<u16>,
+    method: &'static str,
     https: bool,
     direct: bool,
-    host_wide: Vec<u16>,
-    path_wide: Vec<u16>,
+    host: String,
+    path: String,
     port: u16,
-    headers_wide: Vec<u16>,
+    headers: String,
     body: Vec<u8>,
 }
 
 impl Drop for PreparedRequest {
     fn drop(&mut self) {
-        // 请求头里有明文 Key（宽字符），用完清零。
-        self.headers_wide.zeroize();
+        // 请求头里有明文 Key，用完清零。
+        self.headers.zeroize();
         self.body.zeroize();
     }
 }
 
+#[cfg(windows)]
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -728,17 +734,14 @@ fn prepare_request(provider: &Provider, model: &str) -> Result<PreparedRequest, 
         }
     }
 
-    let headers_wide = to_wide(&headers);
-    headers.zeroize();
-
     Ok(PreparedRequest {
-        method_wide: to_wide("POST"),
+        method: "POST",
         https: parsed.https,
         direct: parsed.direct,
-        host_wide: to_wide(&parsed.host),
-        path_wide: to_wide(&parsed.path),
+        host: parsed.host,
+        path: parsed.path,
         port: parsed.port,
-        headers_wide,
+        headers,
         body,
     })
 }
@@ -781,17 +784,14 @@ fn prepare_models_get(provider: &Provider, path_and_query: &str) -> Result<Prepa
             }
         }
     }
-    let headers_wide = to_wide(&headers);
-    headers.zeroize();
-
     Ok(PreparedRequest {
-        method_wide: to_wide("GET"),
+        method: "GET",
         https: parsed.https,
         direct: parsed.direct,
-        host_wide: to_wide(&parsed.host),
-        path_wide: to_wide(&parsed.path),
+        host: parsed.host,
+        path: parsed.path,
         port: parsed.port,
-        headers_wide,
+        headers,
         body: Vec::new(),
     })
 }
@@ -853,12 +853,23 @@ fn parse_endpoint(url: &str) -> Option<EndpointParts> {
 }
 
 // ---------------------------------------------------------------------------
-// WinHTTP 传输
+// 传输：Windows WinHTTP；Linux/Unix ureq + rustls（正常证书校验）
 // ---------------------------------------------------------------------------
 
+enum AttemptResult {
+    Response { status: u16, body: Vec<u8> },
+    Timeout,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Cancelled,
+    Network,
+    TooLarge,
+}
+
+#[cfg(windows)]
 /// RAII 包装 WinHTTP 句柄，Drop 时 WinHttpCloseHandle。
 struct WinHttpHandle(*mut c_void);
 
+#[cfg(windows)]
 impl Drop for WinHttpHandle {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -869,14 +880,18 @@ impl Drop for WinHttpHandle {
     }
 }
 
-enum AttemptResult {
-    Response { status: u16, body: Vec<u8> },
-    Timeout,
-    Cancelled,
-    Network,
-    TooLarge,
+/// 宽字符请求头的 RAII 清零包装（含明文 Key）。
+#[cfg(windows)]
+struct ZeroizingWide(Vec<u16>);
+
+#[cfg(windows)]
+impl Drop for ZeroizingWide {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
 }
 
+#[cfg(windows)]
 fn clamp_timeout_ms(timeout: Duration) -> i32 {
     let ms = timeout.as_millis();
     if ms == 0 {
@@ -888,6 +903,7 @@ fn clamp_timeout_ms(timeout: Duration) -> i32 {
     }
 }
 
+#[cfg(windows)]
 fn classify_winhttp_error(code: u32) -> AttemptResult {
     use windows_sys::Win32::Networking::WinHttp::{
         ERROR_WINHTTP_OPERATION_CANCELLED, ERROR_WINHTTP_TIMEOUT,
@@ -901,6 +917,7 @@ fn classify_winhttp_error(code: u32) -> AttemptResult {
     }
 }
 
+#[cfg(windows)]
 fn run_attempt(prepared: PreparedRequest, timeout: Duration) -> AttemptResult {
     use windows_sys::Win32::Networking::WinHttp::{
         WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
@@ -946,17 +963,20 @@ fn run_attempt(prepared: PreparedRequest, timeout: Duration) -> AttemptResult {
             4,
         );
 
-        let connect = WinHttpConnect(session.0, prepared.host_wide.as_ptr(), prepared.port, 0);
+        let host_wide = to_wide(&prepared.host);
+        let connect = WinHttpConnect(session.0, host_wide.as_ptr(), prepared.port, 0);
         if connect.is_null() {
             return classify_winhttp_error(windows_sys::Win32::Foundation::GetLastError());
         }
         let connect = WinHttpHandle(connect);
 
         let flags = if prepared.https { WINHTTP_FLAG_SECURE } else { 0 };
+        let method_wide = to_wide(prepared.method);
+        let path_wide = to_wide(&prepared.path);
         let request = WinHttpOpenRequest(
             connect.0,
-            prepared.method_wide.as_ptr(),
-            prepared.path_wide.as_ptr(),
+            method_wide.as_ptr(),
+            path_wide.as_ptr(),
             ptr::null(),
             ptr::null(),
             ptr::null(),
@@ -976,6 +996,7 @@ fn run_attempt(prepared: PreparedRequest, timeout: Duration) -> AttemptResult {
             4,
         );
 
+        let headers_wide = ZeroizingWide(to_wide(&prepared.headers));
         let body_len = prepared.body.len() as u32;
         let body_ptr = if prepared.body.is_empty() {
             ptr::null()
@@ -984,8 +1005,8 @@ fn run_attempt(prepared: PreparedRequest, timeout: Duration) -> AttemptResult {
         };
         let sent = WinHttpSendRequest(
             request.0,
-            prepared.headers_wide.as_ptr(),
-            (prepared.headers_wide.len().saturating_sub(1)) as u32,
+            headers_wide.0.as_ptr(),
+            (headers_wide.0.len().saturating_sub(1)) as u32,
             body_ptr,
             body_len,
             body_len,
@@ -1050,6 +1071,131 @@ fn run_attempt(prepared: PreparedRequest, timeout: Duration) -> AttemptResult {
         }
         AttemptResult::Response { status, body }
     }
+}
+
+/// 把底层 I/O 错误归类为超时或一般网络错误（不携带任何服务端/请求内容）。
+#[cfg(not(windows))]
+fn classify_io_error(err: &std::io::Error) -> AttemptResult {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) {
+        return AttemptResult::Timeout;
+    }
+    let text = err.to_string().to_ascii_lowercase();
+    if text.contains("timed out") || text.contains("timeout") {
+        return AttemptResult::Timeout;
+    }
+    AttemptResult::Network
+}
+
+#[cfg(not(windows))]
+fn classify_transport_error(err: &ureq::Transport) -> AttemptResult {
+    use std::error::Error as _;
+    if let Some(mut source) = err.source() {
+        loop {
+            if let Some(io_err) = source.downcast_ref::<std::io::Error>() {
+                return classify_io_error(io_err);
+            }
+            match source.source() {
+                Some(next) => source = next,
+                None => break,
+            }
+        }
+    }
+    let message = err.message().unwrap_or("");
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return AttemptResult::Timeout;
+    }
+    if let Some(io_err) = err
+        .source()
+        .and_then(|source| source.downcast_ref::<std::io::Error>())
+    {
+        return classify_io_error(io_err);
+    }
+    AttemptResult::Network
+}
+
+#[cfg(not(windows))]
+fn run_attempt(prepared: PreparedRequest, timeout: Duration) -> AttemptResult {
+    // 回环与局域网私有地址禁用环境代理，避免 Key 经过代理；其余地址沿用环境代理设置。
+    // 不跟随重定向（redirects(0)），避免把认证头带到别的站点。
+    let agent = ureq::AgentBuilder::new()
+        .user_agent(concat!("ClaudeSwitch/", env!("CARGO_PKG_VERSION"), " netcheck"))
+        .redirects(0)
+        .try_proxy_from_env(!prepared.direct)
+        .timeout_connect(timeout)
+        .timeout(timeout)
+        .build();
+
+    let host = if prepared.host.contains(':') && !prepared.host.starts_with('[') {
+        format!("[{}]", prepared.host)
+    } else {
+        prepared.host.clone()
+    };
+    let url = format!(
+        "{}://{}:{}{}",
+        if prepared.https { "https" } else { "http" },
+        host,
+        prepared.port,
+        prepared.path
+    );
+
+    let mut request = agent.request(prepared.method, &url);
+    for line in prepared.headers.split("\r\n") {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            request = request.set(name.trim(), value.trim());
+        }
+    }
+
+    let response = if prepared.method == "POST" {
+        request.send_bytes(&prepared.body)
+    } else {
+        request.call()
+    };
+
+    let response = match response {
+        Ok(response) => response,
+        Err(ureq::Error::Status(status, _response)) => {
+            // 非 200 不读取正文，与 Windows 路径一致。
+            return AttemptResult::Response {
+                status,
+                body: Vec::new(),
+            };
+        }
+        Err(ureq::Error::Transport(transport)) => {
+            return classify_transport_error(&transport);
+        }
+    };
+
+    let status = response.status();
+    if status != 200 {
+        return AttemptResult::Response {
+            status,
+            body: Vec::new(),
+        };
+    }
+
+    let mut body: Vec<u8> = Vec::new();
+    let mut reader = response.into_reader().take((MAX_BODY_BYTES + 1) as u64);
+    let mut chunk = [0u8; READ_CHUNK];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(got) => {
+                if body.len().saturating_add(got) > MAX_BODY_BYTES {
+                    return AttemptResult::TooLarge;
+                }
+                body.extend_from_slice(&chunk[..got]);
+            }
+            Err(err) => return classify_io_error(&err),
+        }
+    }
+    AttemptResult::Response { status, body }
 }
 
 // ---------------------------------------------------------------------------

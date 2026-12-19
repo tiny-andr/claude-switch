@@ -10,9 +10,9 @@
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::{self, IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -20,8 +20,10 @@ use zeroize::Zeroizing;
 
 use crate::instance::{InstanceError, InstanceGuard};
 use crate::model::{
-    validate_provider_draft, AppData, AuthMode, ProviderDraft, SwitchRecord,
+    apply_default_model, validate_provider_draft, AppData, AuthMode, Provider, ProviderDraft,
+    SwitchRecord,
 };
+use crate::netcheck::{self, KeyCheckResult, KeyCheckStatus, ModelListResult, ModelListStatus};
 use crate::service::{self, AppService, ApplyError, ApplyErrorKind, ApplyOutcome};
 use crate::vault::{self, Vault};
 
@@ -37,12 +39,48 @@ const UNDO_PARTIAL_RESTORED: &str = "Claude 配置已恢复，但本地历史保
 const UNDO_PARTIAL_HISTORY: &str = "Claude 配置已恢复，但无法确认本地历史记录";
 const EXPORT_SCHEMA: u32 = 1;
 const MAX_IMPORT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_KEY_INPUT_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum KeySource {
+    Argument(String),
+    File(PathBuf),
+    Stdin,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ProviderFields {
+    name: Option<String>,
+    base_url: Option<String>,
+    models_url: Option<String>,
+    auth: Option<AuthMode>,
+    key: Option<KeySource>,
+    models: Option<Vec<String>>,
+    default_model: Option<String>,
+}
+
+impl ProviderFields {
+    fn has_any(&self) -> bool {
+        self.name.is_some()
+            || self.base_url.is_some()
+            || self.models_url.is_some()
+            || self.auth.is_some()
+            || self.key.is_some()
+            || self.models.is_some()
+            || self.default_model.is_some()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Command {
     Help,
     Version,
     Providers { json: bool },
+    Add { fields: ProviderFields, json: bool },
+    Edit { provider: u64, fields: ProviderFields, json: bool },
+    Remove { provider: u64, json: bool },
+    Models { provider: u64, json: bool },
+    Check { provider: u64, model: Option<String>, json: bool },
     Apply { provider: u64, model: String, json: bool },
     Undo { json: bool },
     Export { out: PathBuf, force: bool, json: bool },
@@ -54,6 +92,11 @@ impl Command {
         matches!(
             self,
             Self::Providers { json: true }
+                | Self::Add { json: true, .. }
+                | Self::Edit { json: true, .. }
+                | Self::Remove { json: true, .. }
+                | Self::Models { json: true, .. }
+                | Self::Check { json: true, .. }
                 | Self::Apply { json: true, .. }
                 | Self::Undo { json: true }
                 | Self::Export { json: true, .. }
@@ -65,6 +108,11 @@ impl Command {
         match self {
             Self::Help | Self::Version => None,
             Self::Providers { .. } => Some("providers"),
+            Self::Add { .. } => Some("add"),
+            Self::Edit { .. } => Some("edit"),
+            Self::Remove { .. } => Some("remove"),
+            Self::Models { .. } => Some("models"),
+            Self::Check { .. } => Some("check"),
             Self::Apply { .. } => Some("apply"),
             Self::Undo { .. } => Some("undo"),
             Self::Export { .. } => Some("export"),
@@ -161,6 +209,101 @@ impl CliFailure {
             message: "Import file was not found.".into(),
             hint: "Check the path passed to --in and retry.",
             retryable: false,
+        }
+    }
+
+    fn provider_not_found(provider_id: u64) -> Self {
+        Self {
+            exit: EXIT_USAGE,
+            code: "PROVIDER_NOT_FOUND",
+            message: format!("No saved provider has ID {provider_id}."),
+            hint: "Run providers --json to see saved provider IDs and models.",
+            retryable: false,
+        }
+    }
+
+    fn invalid_provider(message: impl Into<String>) -> Self {
+        Self {
+            exit: EXIT_USAGE,
+            code: "INVALID_PROVIDER",
+            message: clip(&message.into(), 320),
+            hint: "Check the provider fields (name, base URL, auth, key, models, default model) and retry.",
+            retryable: false,
+        }
+    }
+
+    fn key_input_error(message: impl Into<String>) -> Self {
+        Self {
+            exit: EXIT_USAGE,
+            code: "KEY_INPUT_ERROR",
+            message: message.into(),
+            hint: "Provide the key via --key-file <FILE>, piped stdin with --key-stdin, or --key-file -.",
+            retryable: false,
+        }
+    }
+
+    fn key_input_not_found() -> Self {
+        Self {
+            exit: EXIT_USAGE,
+            code: "INPUT_NOT_FOUND",
+            message: "Key file was not found.".into(),
+            hint: "Check the path passed to --key-file and retry.",
+            retryable: false,
+        }
+    }
+
+    fn auth_failed(message: impl Into<String>) -> Self {
+        Self {
+            exit: EXIT_FAILURE,
+            code: "AUTH_FAILED",
+            message: clip(&message.into(), 320),
+            hint: "Check the provider API key/token and auth mode, then retry.",
+            retryable: false,
+        }
+    }
+
+    fn network_error(message: impl Into<String>) -> Self {
+        Self {
+            exit: EXIT_FAILURE,
+            code: "NETWORK_ERROR",
+            message: clip(&message.into(), 320),
+            hint: "Check network connectivity, DNS, the Base URL and TLS certificate, then retry.",
+            retryable: true,
+        }
+    }
+
+    fn timeout_error(message: impl Into<String>) -> Self {
+        Self {
+            exit: EXIT_FAILURE,
+            code: "TIMEOUT",
+            message: clip(&message.into(), 320),
+            hint: "Check network connectivity and the provider endpoint, then retry.",
+            retryable: true,
+        }
+    }
+
+    fn protocol_error(message: impl Into<String>) -> Self {
+        Self {
+            exit: EXIT_FAILURE,
+            code: "PROTOCOL_ERROR",
+            message: clip(&message.into(), 320),
+            hint: "Check that the Base URL / models URL points to a compatible API endpoint.",
+            retryable: false,
+        }
+    }
+
+    fn http_error(message: impl Into<String>, http_status: Option<u16>) -> Self {
+        let retryable = matches!(http_status, Some(429) | Some(500..=599));
+        Self {
+            exit: EXIT_FAILURE,
+            code: "HTTP_ERROR",
+            message: clip(&message.into(), 320),
+            hint: if retryable {
+                "The provider service is busy or unavailable; retry later."
+            } else {
+                "Check the provider endpoint and saved provider settings (base URL, models URL, model)."
+            },
+            retryable,
         }
     }
 
@@ -319,6 +462,11 @@ fn execute_args(args: &[OsString], backend: &mut dyn Backend) -> Rendered {
         Err(failure) => {
             let name = args.iter().find_map(|arg| match arg.to_str() {
                 Some("providers") => Some("providers"),
+                Some("add") => Some("add"),
+                Some("edit") => Some("edit"),
+                Some("remove") => Some("remove"),
+                Some("models") => Some("models"),
+                Some("check") => Some("check"),
                 Some("apply") => Some("apply"),
                 Some("undo") => Some("undo"),
                 Some("export") => Some("export"),
@@ -333,6 +481,11 @@ fn execute_args(args: &[OsString], backend: &mut dyn Backend) -> Rendered {
         Command::Help => return Rendered::ok(format!("{}\n", help_text())),
         Command::Version => return Rendered::ok(format!("ClaudeSwitchCli {}\n", env!("CARGO_PKG_VERSION"))),
         Command::Providers { .. } => command_providers(backend, json),
+        Command::Add { fields, .. } => command_add(backend, fields, json),
+        Command::Edit { provider, fields, .. } => command_edit(backend, *provider, fields, json),
+        Command::Remove { provider, .. } => command_remove(backend, *provider, json),
+        Command::Models { provider, .. } => command_models(backend, *provider, json),
+        Command::Check { provider, model, .. } => command_check(backend, *provider, model.as_deref(), json),
         Command::Apply { provider, model, .. } => command_apply(backend, *provider, model, json),
         Command::Undo { .. } => command_undo(backend, json),
         Command::Export { out, force, .. } => command_export(backend, out, *force, json),
@@ -388,11 +541,244 @@ fn parse_args(args: &[OsString]) -> Result<Command, CliFailure> {
                 Err(CliFailure::usage("undo accepts only --json."))
             }
         }
+        "add" => parse_add(&rest[1..], json),
+        "edit" => parse_edit(&rest[1..], json),
+        "remove" | "models" => parse_provider_only(&rest[0], &rest[1..], json),
+        "check" => parse_check(&rest[1..], json),
         "apply" => parse_apply(&rest[1..], json),
         "export" => parse_export(&rest[1..], json),
         "import" => parse_import(&rest[1..], json),
         _ => Err(CliFailure::usage("Unknown command or option.")),
     }
+}
+
+fn parse_add(args: &[&str], json: bool) -> Result<Command, CliFailure> {
+    let fields = parse_provider_fields(args, "add", false)?.1;
+    if fields.name.is_none() {
+        return Err(CliFailure::usage("add requires --name <NAME>."));
+    }
+    if fields.base_url.is_none() {
+        return Err(CliFailure::usage("add requires --base-url <URL>."));
+    }
+    if fields.auth.is_none() {
+        return Err(CliFailure::usage("add requires --auth <bearer|api_key>."));
+    }
+    if fields.models.is_none() {
+        return Err(CliFailure::usage("add requires --models <MODEL1,MODEL2,...>."));
+    }
+    Ok(Command::Add { fields, json })
+}
+
+fn parse_edit(args: &[&str], json: bool) -> Result<Command, CliFailure> {
+    let (provider, fields) = parse_provider_fields(args, "edit", true)?;
+    let Some(provider) = provider else {
+        return Err(CliFailure::usage("edit requires --provider <ID>."));
+    };
+    if !fields.has_any() {
+        return Err(CliFailure::usage(
+            "edit requires at least one of --name, --base-url, --models-url, --auth, --key, --key-file, --key-stdin, --models, --default-model.",
+        ));
+    }
+    Ok(Command::Edit { provider, fields, json })
+}
+
+fn parse_provider_only(command: &str, args: &[&str], json: bool) -> Result<Command, CliFailure> {
+    let mut provider: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        let (opt, inline) = split_option(arg);
+        if opt == "--provider" {
+            if provider.is_some() {
+                return Err(CliFailure::usage("Duplicate --provider."));
+            }
+            let value = take_value(args, &mut i, inline, "--provider", "a numeric ID")?;
+            provider = Some(parse_provider_id(value)?);
+        } else {
+            return Err(CliFailure::usage(format!("Invalid option for {command}.")));
+        }
+    }
+    let Some(provider) = provider else {
+        return Err(CliFailure::usage(format!(
+            "{command} requires --provider <ID>."
+        )));
+    };
+    if command == "remove" {
+        Ok(Command::Remove { provider, json })
+    } else {
+        Ok(Command::Models { provider, json })
+    }
+}
+
+fn parse_check(args: &[&str], json: bool) -> Result<Command, CliFailure> {
+    let mut provider: Option<u64> = None;
+    let mut model: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        let (opt, inline) = split_option(arg);
+        match opt {
+            "--provider" => {
+                if provider.is_some() {
+                    return Err(CliFailure::usage("Duplicate --provider."));
+                }
+                let value = take_value(args, &mut i, inline, "--provider", "a numeric ID")?;
+                provider = Some(parse_provider_id(value)?);
+            }
+            "--model" => {
+                if model.is_some() {
+                    return Err(CliFailure::usage("Duplicate --model."));
+                }
+                let value = take_value(args, &mut i, inline, "--model", "a model ID")?;
+                model = Some(parse_model(value)?);
+            }
+            _ => return Err(CliFailure::usage("Invalid option for check.")),
+        }
+    }
+    let Some(provider) = provider else {
+        return Err(CliFailure::usage("check requires --provider <ID>."));
+    };
+    Ok(Command::Check { provider, model, json })
+}
+
+fn split_option(arg: &str) -> (&str, Option<&str>) {
+    if arg.starts_with("--") {
+        if let Some((name, value)) = arg.split_once('=') {
+            return (name, Some(value));
+        }
+    }
+    (arg, None)
+}
+
+fn take_value<'a>(
+    args: &'a [&str],
+    i: &mut usize,
+    inline: Option<&'a str>,
+    flag: &str,
+    what: &str,
+) -> Result<&'a str, CliFailure> {
+    if let Some(value) = inline {
+        *i += 1;
+        return Ok(value);
+    }
+    let Some(value) = args.get(*i + 1).copied() else {
+        return Err(CliFailure::usage(format!("{flag} requires {what}.")));
+    };
+    *i += 2;
+    Ok(value)
+}
+
+fn parse_auth_mode(raw: &str) -> Result<AuthMode, CliFailure> {
+    match raw.trim() {
+        "bearer" => Ok(AuthMode::Bearer),
+        "api_key" => Ok(AuthMode::ApiKey),
+        _ => Err(CliFailure::usage(
+            "Invalid --auth value; expected bearer or api_key.",
+        )),
+    }
+}
+
+fn parse_models_list(raw: &str) -> Vec<String> {
+    raw.split([',', '\n', '\r'])
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn parse_provider_fields(
+    args: &[&str],
+    command: &str,
+    allow_provider: bool,
+) -> Result<(Option<u64>, ProviderFields), CliFailure> {
+    let mut provider: Option<u64> = None;
+    let mut fields = ProviderFields::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        let (opt, inline) = split_option(arg);
+        match opt {
+            "--provider" if allow_provider => {
+                if provider.is_some() {
+                    return Err(CliFailure::usage("Duplicate --provider."));
+                }
+                let value = take_value(args, &mut i, inline, "--provider", "a numeric ID")?;
+                provider = Some(parse_provider_id(value)?);
+            }
+            "--name" => {
+                if fields.name.is_some() {
+                    return Err(CliFailure::usage("Duplicate --name."));
+                }
+                let value = take_value(args, &mut i, inline, "--name", "a provider name")?;
+                fields.name = Some(value.to_string());
+            }
+            "--base-url" => {
+                if fields.base_url.is_some() {
+                    return Err(CliFailure::usage("Duplicate --base-url."));
+                }
+                let value = take_value(args, &mut i, inline, "--base-url", "a URL")?;
+                fields.base_url = Some(value.to_string());
+            }
+            "--models-url" => {
+                if fields.models_url.is_some() {
+                    return Err(CliFailure::usage("Duplicate --models-url."));
+                }
+                let value = take_value(args, &mut i, inline, "--models-url", "a URL (or empty to clear)")?;
+                fields.models_url = Some(value.to_string());
+            }
+            "--auth" => {
+                if fields.auth.is_some() {
+                    return Err(CliFailure::usage("Duplicate --auth."));
+                }
+                let value = take_value(args, &mut i, inline, "--auth", "bearer or api_key")?;
+                fields.auth = Some(parse_auth_mode(value)?);
+            }
+            "--models" => {
+                if fields.models.is_some() {
+                    return Err(CliFailure::usage("Duplicate --models."));
+                }
+                let value = take_value(args, &mut i, inline, "--models", "a comma-separated model list")?;
+                fields.models = Some(parse_models_list(value));
+            }
+            "--default-model" => {
+                if fields.default_model.is_some() {
+                    return Err(CliFailure::usage("Duplicate --default-model."));
+                }
+                let value = take_value(args, &mut i, inline, "--default-model", "a model ID")?;
+                fields.default_model = Some(value.to_string());
+            }
+            "--key" => {
+                if fields.key.is_some() {
+                    return Err(CliFailure::usage("Only one key source may be provided."));
+                }
+                let value = take_value(args, &mut i, inline, "--key", "an API key/token")?;
+                fields.key = Some(KeySource::Argument(value.to_string()));
+            }
+            "--key-file" => {
+                if fields.key.is_some() {
+                    return Err(CliFailure::usage("Only one key source may be provided."));
+                }
+                let value = take_value(args, &mut i, inline, "--key-file", "a file path")?;
+                fields.key = Some(if value == "-" {
+                    KeySource::Stdin
+                } else {
+                    KeySource::File(parse_path_option(value, "--key-file")?)
+                });
+            }
+            "--key-stdin" => {
+                if inline.is_some() {
+                    return Err(CliFailure::usage(format!("Invalid option for {command}.")));
+                }
+                if fields.key.is_some() {
+                    return Err(CliFailure::usage("Only one key source may be provided."));
+                }
+                fields.key = Some(KeySource::Stdin);
+                i += 1;
+            }
+            _ => return Err(CliFailure::usage(format!("Invalid option for {command}."))),
+        }
+    }
+    Ok((provider, fields))
 }
 
 fn parse_export(args: &[&str], json: bool) -> Result<Command, CliFailure> {
@@ -550,6 +936,11 @@ fn help_text() -> String {
 \n\
 USAGE\n\
   ClaudeSwitchCli providers [--json]\n\
+  ClaudeSwitchCli add --name <NAME> --base-url <URL> --auth <bearer|api_key> --models <LIST> [key] [--default-model <M>] [--models-url <URL>] [--json]\n\
+  ClaudeSwitchCli edit --provider <ID> [--name <N>] [--base-url <URL>] [--auth <bearer|api_key>] [--models <LIST>] [--default-model <M>] [--models-url <URL>] [key] [--json]\n\
+  ClaudeSwitchCli remove --provider <ID> [--json]\n\
+  ClaudeSwitchCli models --provider <ID> [--json]\n\
+  ClaudeSwitchCli check --provider <ID> [--model <MODEL>] [--json]\n\
   ClaudeSwitchCli apply --provider <ID> --model <MODEL> [--json]\n\
   ClaudeSwitchCli undo [--json]\n\
   ClaudeSwitchCli export --out <FILE> [--force] [--json]\n\
@@ -558,20 +949,22 @@ USAGE\n\
 \n\
 COMMANDS\n\
   providers  List saved providers/models; current=yes marks the on-disk config.\n\
+  add/edit/remove  Manage saved providers under the single-writer lock; never touch Claude config.\n\
+  models     Fetch the provider model list online and print model IDs (GET /models).\n\
+  check      Verify the provider key with a minimal Messages request; the key is never printed.\n\
   apply      Switch Claude to a saved provider and model.\n\
   undo       Restore fields changed by the last successful apply.\n\
   export     Write visible providers to a plaintext JSON file (contains keys; 0600 on Unix).\n\
   import     Merge providers from an export file into the vault; never touches Claude config.\n\
 \n\
 CONTRACT\n\
-  Manage providers in ClaudeSwitch.exe. Close the GUI before running any command.\n\
-  apply/undo keep session guards: wait for Claude sessions to be idle, then start a new session.\n\
+  Key flags for add/edit: --key-file <FILE> (or -), --key-stdin, or piped stdin; --key <KEY> exists but lands in history/ps.\n\
+  Close the GUI before running any command. apply/undo keep session guards; start a new session after applying.\n\
   --json prints one compact object on stdout, including errors. Keys are never printed.\n\
-  Exit: 0 ok (already active counts), 2 usage/not found/invalid import, 3 busy/retry, 4 blocked, 5 failure.\n",
+  Exit: 0 ok (already active counts), 2 usage/not found/invalid input, 3 busy/retry, 4 blocked, 5 failure.\n",
         env!("CARGO_PKG_VERSION")
     )
 }
-
 #[derive(Serialize)]
 struct ErrorDto<'a> {
     code: &'a str,
@@ -691,6 +1084,55 @@ struct ImportDto {
     renamed: usize,
 }
 
+#[derive(Serialize)]
+struct ProviderMutationDto {
+    ok: bool,
+    schema: u32,
+    command: &'static str,
+    provider_id: u64,
+    name: String,
+    auth: AuthMode,
+    base_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    models_url: Option<String>,
+    default_model: String,
+    models: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct RemoveDto {
+    ok: bool,
+    schema: u32,
+    command: &'static str,
+    provider_id: u64,
+    name: String,
+}
+
+#[derive(Serialize)]
+struct ModelsDto {
+    ok: bool,
+    schema: u32,
+    command: &'static str,
+    provider_id: u64,
+    provider_name: String,
+    models: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct CheckDto {
+    ok: bool,
+    schema: u32,
+    command: &'static str,
+    provider_id: u64,
+    provider_name: String,
+    model: String,
+    usable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    http_status: Option<u16>,
+    elapsed_ms: u64,
+    summary: String,
+}
+
 fn command_providers(backend: &mut dyn Backend, json: bool) -> Result<String, CliFailure> {
     let service = backend.open()?;
     let inspection = service.inspect_claude();
@@ -712,6 +1154,373 @@ fn command_providers(backend: &mut dyn Backend, json: bool) -> Result<String, Cl
     } else {
         Ok(human_providers(&dto))
     }
+}
+
+fn load_vault(path: &Path) -> Result<AppData, CliFailure> {
+    Vault::new(path.to_path_buf())
+        .load()
+        .map_err(|err| CliFailure::state_error("Unable to load local provider vault", &err))
+}
+
+fn save_vault(path: &Path, data: &AppData) -> Result<(), CliFailure> {
+    Vault::new(path.to_path_buf())
+        .save(data)
+        .map_err(|err| CliFailure::state_error("Unable to save local provider vault", &err))
+}
+
+fn visible_provider(data: &AppData, provider_id: u64) -> Option<&Provider> {
+    service::visible_providers(&data.providers)
+        .into_iter()
+        .find(|provider| provider.id == provider_id)
+}
+
+fn load_visible_provider(backend: &mut dyn Backend, provider_id: u64) -> Result<Provider, CliFailure> {
+    let vault_path = backend.vault_path()?;
+    let data = load_vault(&vault_path)?;
+    visible_provider(&data, provider_id)
+        .cloned()
+        .ok_or_else(|| CliFailure::provider_not_found(provider_id))
+}
+
+fn draft_from_provider(provider: &Provider) -> ProviderDraft {
+    ProviderDraft {
+        name: provider.name.clone(),
+        base_url: provider.base_url.clone(),
+        models_url: provider.models_url.clone().unwrap_or_default(),
+        auth: provider.auth,
+        api_key: provider.api_key.clone(),
+        models: provider.models.clone(),
+    }
+}
+
+fn validate_provider_fields(
+    draft: ProviderDraft,
+    default_model: Option<&str>,
+) -> Result<Provider, CliFailure> {
+    let mut normalized = validate_provider_draft(&draft)
+        .map_err(|err| CliFailure::invalid_provider(format!("Provider is invalid: {err}")))?;
+    if let Some(default) = default_model {
+        apply_default_model(&mut normalized.models, default)
+            .map_err(|err| CliFailure::invalid_provider(format!("Provider is invalid: {err}")))?;
+    }
+    Ok(normalized)
+}
+
+fn read_limited_key(reader: &mut impl io::Read) -> Result<Zeroizing<String>, CliFailure> {
+    let mut bytes = Zeroizing::new(Vec::new());
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(got) => {
+                if bytes.len().saturating_add(got) > MAX_KEY_INPUT_BYTES {
+                    return Err(CliFailure::key_input_error("Key input is too large."));
+                }
+                bytes.extend_from_slice(&chunk[..got]);
+            }
+            Err(_) => return Err(CliFailure::key_input_error("Unable to read key input.")),
+        }
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| CliFailure::key_input_error("Key input must be valid UTF-8 text."))?;
+    Ok(Zeroizing::new(text.to_string()))
+}
+
+fn read_key_source(source: KeySource) -> Result<Zeroizing<String>, CliFailure> {
+    match source {
+        KeySource::Argument(value) => Ok(Zeroizing::new(value)),
+        KeySource::Stdin => {
+            let stdin = io::stdin();
+            let mut lock = stdin.lock();
+            read_limited_key(&mut lock)
+        }
+        KeySource::File(path) => {
+            let metadata = match fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    return Err(CliFailure::key_input_not_found())
+                }
+                Err(_) => return Err(CliFailure::key_input_error("Unable to inspect the key file.")),
+            };
+            if !metadata.is_file() {
+                return Err(CliFailure::key_input_error("Key file path is not a regular file."));
+            }
+            if metadata.len() > MAX_KEY_INPUT_BYTES as u64 {
+                return Err(CliFailure::key_input_error("Key file is too large."));
+            }
+            let mut file = match fs::File::open(&path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    return Err(CliFailure::key_input_not_found())
+                }
+                Err(_) => return Err(CliFailure::key_input_error("Unable to read the key file.")),
+            };
+            read_limited_key(&mut file)
+        }
+    }
+}
+
+fn resolve_add_key(fields: &ProviderFields) -> Result<Zeroizing<String>, CliFailure> {
+    match &fields.key {
+        Some(source) => read_key_source(source.clone()),
+        None => {
+            if io::stdin().is_terminal() {
+                return Err(CliFailure::usage(
+                    "add requires a key via --key-file <FILE>, --key-stdin, --key <KEY>, or piped stdin.",
+                ));
+            }
+            let stdin = io::stdin();
+            let mut lock = stdin.lock();
+            read_limited_key(&mut lock)
+        }
+    }
+}
+
+fn provider_mutation_dto(command: &'static str, provider: &Provider) -> ProviderMutationDto {
+    ProviderMutationDto {
+        ok: true,
+        schema: SCHEMA,
+        command,
+        provider_id: provider.id,
+        name: provider.name.clone(),
+        auth: provider.auth,
+        base_url: provider.base_url.clone(),
+        models_url: provider.models_url.clone(),
+        default_model: provider.models.first().cloned().unwrap_or_default(),
+        models: provider.models.clone(),
+    }
+}
+
+fn command_add(backend: &mut dyn Backend, fields: &ProviderFields, json: bool) -> Result<String, CliFailure> {
+    let key = resolve_add_key(fields)?;
+    let draft = ProviderDraft {
+        name: fields.name.clone().unwrap_or_default(),
+        base_url: fields.base_url.clone().unwrap_or_default(),
+        models_url: fields.models_url.clone().unwrap_or_default(),
+        auth: fields.auth.unwrap_or_default(),
+        api_key: key.to_string(),
+        models: fields.models.clone().unwrap_or_default(),
+    };
+    let normalized = validate_provider_fields(draft, fields.default_model.as_deref())?;
+    let vault_path = backend.vault_path()?;
+    let mut data = load_vault(&vault_path)?;
+    let id = data
+        .add_provider(draft_from_provider(&normalized))
+        .map_err(|err| CliFailure::invalid_provider(format!("Provider is invalid: {err}")))?;
+    save_vault(&vault_path, &data)?;
+    let provider = data
+        .provider(id)
+        .cloned()
+        .ok_or_else(|| CliFailure::state_error("Unable to read saved provider", "missing after save"))?;
+    let dto = provider_mutation_dto("add", &provider);
+    if json {
+        Ok(compact_json(&dto))
+    } else {
+        Ok(human_provider_mutation("Added", &dto))
+    }
+}
+
+fn command_edit(
+    backend: &mut dyn Backend,
+    provider_id: u64,
+    fields: &ProviderFields,
+    json: bool,
+) -> Result<String, CliFailure> {
+    let key = match &fields.key {
+        Some(source) => Some(read_key_source(source.clone())?),
+        None => None,
+    };
+    let vault_path = backend.vault_path()?;
+    let mut data = load_vault(&vault_path)?;
+    let existing = visible_provider(&data, provider_id)
+        .cloned()
+        .ok_or_else(|| CliFailure::provider_not_found(provider_id))?;
+    let draft = ProviderDraft {
+        name: fields.name.clone().unwrap_or_else(|| existing.name.clone()),
+        base_url: fields.base_url.clone().unwrap_or_else(|| existing.base_url.clone()),
+        models_url: fields
+            .models_url
+            .clone()
+            .unwrap_or_else(|| existing.models_url.clone().unwrap_or_default()),
+        auth: fields.auth.unwrap_or(existing.auth),
+        api_key: key
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| existing.api_key.clone()),
+        models: fields.models.clone().unwrap_or_else(|| existing.models.clone()),
+    };
+    let normalized = validate_provider_fields(draft, fields.default_model.as_deref())?;
+    data.update_provider(provider_id, draft_from_provider(&normalized))
+        .map_err(|err| CliFailure::invalid_provider(format!("Provider is invalid: {err}")))?;
+    save_vault(&vault_path, &data)?;
+    let provider = data
+        .provider(provider_id)
+        .cloned()
+        .ok_or_else(|| CliFailure::state_error("Unable to read updated provider", "missing after save"))?;
+    let dto = provider_mutation_dto("edit", &provider);
+    if json {
+        Ok(compact_json(&dto))
+    } else {
+        Ok(human_provider_mutation("Updated", &dto))
+    }
+}
+
+fn command_remove(backend: &mut dyn Backend, provider_id: u64, json: bool) -> Result<String, CliFailure> {
+    let vault_path = backend.vault_path()?;
+    let mut data = load_vault(&vault_path)?;
+    let name = visible_provider(&data, provider_id)
+        .map(|provider| provider.name.clone())
+        .ok_or_else(|| CliFailure::provider_not_found(provider_id))?;
+    if !data.remove_provider(provider_id) {
+        return Err(CliFailure::provider_not_found(provider_id));
+    }
+    save_vault(&vault_path, &data)?;
+    let dto = RemoveDto {
+        ok: true,
+        schema: SCHEMA,
+        command: "remove",
+        provider_id,
+        name,
+    };
+    if json {
+        Ok(compact_json(&dto))
+    } else {
+        Ok(format!(
+            "Removed provider {}: {}\n",
+            provider_id,
+            clip(&dto.name, 48)
+        ))
+    }
+}
+
+fn command_models(backend: &mut dyn Backend, provider_id: u64, json: bool) -> Result<String, CliFailure> {
+    let provider = load_visible_provider(backend, provider_id)?;
+    let result = netcheck::fetch_models(&provider, &AtomicBool::new(false));
+    match result.status {
+        ModelListStatus::Success | ModelListStatus::Empty => {
+            let dto = ModelsDto {
+                ok: true,
+                schema: SCHEMA,
+                command: "models",
+                provider_id,
+                provider_name: provider.name.clone(),
+                models: result.models,
+            };
+            if json {
+                Ok(compact_json(&dto))
+            } else if dto.models.is_empty() {
+                Ok("No models returned.\n".to_string())
+            } else {
+                let mut out = dto.models.join("\n");
+                out.push('\n');
+                Ok(out)
+            }
+        }
+        _ => Err(map_model_list_failure(&result)),
+    }
+}
+
+fn command_check(
+    backend: &mut dyn Backend,
+    provider_id: u64,
+    model: Option<&str>,
+    json: bool,
+) -> Result<String, CliFailure> {
+    let provider = load_visible_provider(backend, provider_id)?;
+    let model = match model {
+        Some(model) => {
+            if !provider.models.iter().any(|candidate| candidate == model) {
+                return Err(CliFailure {
+                    exit: EXIT_USAGE,
+                    code: "MODEL_NOT_FOUND",
+                    message: format!(
+                        "Model '{}' is not saved under provider {provider_id}.",
+                        clip(model, 96)
+                    ),
+                    hint: "Run providers --json to see valid model IDs.",
+                    retryable: false,
+                });
+            }
+            model.to_string()
+        }
+        None => provider.models.first().cloned().ok_or_else(|| {
+            CliFailure::invalid_provider("Provider has no models to check.")
+        })?,
+    };
+    let result = netcheck::check_key(&provider, &model, &AtomicBool::new(false));
+    match result.status {
+        KeyCheckStatus::Usable => {
+            let dto = CheckDto {
+                ok: true,
+                schema: SCHEMA,
+                command: "check",
+                provider_id,
+                provider_name: provider.name.clone(),
+                model,
+                usable: true,
+                http_status: result.http_status,
+                elapsed_ms: result.elapsed_ms,
+                summary: result.summary,
+            };
+            if json {
+                Ok(compact_json(&dto))
+            } else {
+                Ok(format!(
+                    "Key usable: provider {} {} / {}\n{}\n",
+                    dto.provider_id,
+                    clip(&dto.provider_name, 48),
+                    clip(&dto.model, 160),
+                    clip(&dto.summary, 200)
+                ))
+            }
+        }
+        _ => Err(map_check_failure(&result)),
+    }
+}
+
+fn map_model_list_failure(result: &ModelListResult) -> CliFailure {
+    let summary = result.summary.clone();
+    match result.status {
+        ModelListStatus::AuthFailed | ModelListStatus::Forbidden => CliFailure::auth_failed(summary),
+        ModelListStatus::NetworkError | ModelListStatus::Cancelled => CliFailure::network_error(summary),
+        ModelListStatus::Timeout => CliFailure::timeout_error(summary),
+        ModelListStatus::ProtocolError => CliFailure::protocol_error(summary),
+        ModelListStatus::InvalidInput => CliFailure::invalid_provider(summary),
+        _ => CliFailure::http_error(summary, result.http_status),
+    }
+}
+
+fn map_check_failure(result: &KeyCheckResult) -> CliFailure {
+    let summary = result.summary.clone();
+    match result.status {
+        KeyCheckStatus::AuthFailed | KeyCheckStatus::Forbidden => CliFailure::auth_failed(summary),
+        KeyCheckStatus::NetworkError | KeyCheckStatus::Cancelled => CliFailure::network_error(summary),
+        KeyCheckStatus::Timeout => CliFailure::timeout_error(summary),
+        KeyCheckStatus::ProtocolError => CliFailure::protocol_error(summary),
+        KeyCheckStatus::InvalidInput => CliFailure::invalid_provider(summary),
+        _ => CliFailure::http_error(summary, result.http_status),
+    }
+}
+
+fn human_provider_mutation(verb: &str, dto: &ProviderMutationDto) -> String {
+    let mut out = format!(
+        "{verb} provider {}: {}\n",
+        dto.provider_id,
+        clip(&dto.name, 48)
+    );
+    let _ = writeln!(out, "base_url: {}", clip(&dto.base_url, 160));
+    if let Some(models_url) = &dto.models_url {
+        let _ = writeln!(out, "models_url: {}", clip(models_url, 160));
+    }
+    let _ = writeln!(
+        out,
+        "auth: {}",
+        match dto.auth {
+            AuthMode::Bearer => "bearer",
+            AuthMode::ApiKey => "api_key",
+        }
+    );
+    let _ = writeln!(out, "default_model: {}", clip(&dto.default_model, 160));
+    out
 }
 
 fn command_apply(backend: &mut dyn Backend, provider_id: u64, model: &str, json: bool) -> Result<String, CliFailure> {
@@ -1188,7 +1997,7 @@ fn write_export_atomic(path: &Path, bytes: &[u8], force: bool) -> Result<(), Cli
 
 fn human_providers(dto: &ProvidersDto) -> String {
     if dto.providers.is_empty() {
-        return "No saved providers. Add one in ClaudeSwitch.exe.\n".to_string();
+        return "No saved providers. Add one with `ClaudeSwitchCli add` or in ClaudeSwitch.exe.\n".to_string();
     }
     let rows: Vec<(String, String, &str, String)> = dto
         .providers
@@ -1712,7 +2521,7 @@ mod tests {
 
         let empty = CliEnv::new("empty");
         let listed = invoke(&empty, &["providers"], None);
-        assert_eq!(listed.stdout.trim(), "No saved providers. Add one in ClaudeSwitch.exe.");
+        assert_eq!(listed.stdout.trim(), "No saved providers. Add one with `ClaudeSwitchCli add` or in ClaudeSwitch.exe.");
     }
 
     struct VaultOnlyBackend {
@@ -2008,6 +2817,904 @@ mod tests {
         assert_eq!(json(&rendered.stdout)["error"]["code"], "INVALID_JSON");
 
         assert_eq!(fs::read(&env.vault).unwrap(), before);
+    }
+
+    fn write_vault_provider(env: &CliEnv, draft: ProviderDraft) -> Provider {
+        let mut data = AppData::default();
+        let id = data.add_provider(draft).unwrap();
+        Vault::new(env.vault.clone()).save(&data).unwrap();
+        data.provider(id).unwrap().clone()
+    }
+
+    struct MockRequest {
+        method: String,
+        path: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl MockRequest {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        }
+    }
+
+    fn mock_response(status: u16, body: &[u8]) -> Vec<u8> {
+        let reason = match status {
+            200 => "OK",
+            401 => "Unauthorized",
+            404 => "Not Found",
+            500 => "Internal Server Error",
+            _ => "Status",
+        };
+        let mut out = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn read_mock_request(stream: &mut std::net::TcpStream) -> Option<MockRequest> {
+        use std::io::Read as _;
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            match stream.read(&mut tmp) {
+                Ok(0) => return None,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.len() > 64 * 1024 {
+                        return None;
+                    }
+                }
+                Err(_) => return None,
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let mut lines = head.split("\r\n");
+        let mut request_line = lines.next()?.split_whitespace();
+        let method = request_line.next()?.to_string();
+        let path = request_line.next()?.to_string();
+        let mut headers = Vec::new();
+        let mut content_length = 0usize;
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                let name = name.trim().to_ascii_lowercase();
+                let value = value.trim().to_string();
+                if name == "content-length" {
+                    content_length = value.parse().unwrap_or(0);
+                }
+                headers.push((name, value));
+            }
+        }
+        let mut body = buf[header_end + 4..].to_vec();
+        while body.len() < content_length {
+            let n = stream.read(&mut tmp).ok()?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(content_length);
+        Some(MockRequest {
+            method,
+            path,
+            headers,
+            body,
+        })
+    }
+
+    fn start_mock_responses(
+        responses: Vec<Vec<u8>>,
+    ) -> (String, std::sync::mpsc::Receiver<MockRequest>, std::thread::JoinHandle<()>) {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock");
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            for response in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let Some(request) = read_mock_request(&mut stream) else {
+                    continue;
+                };
+                let _ = tx.send(request);
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), rx, handle)
+    }
+
+    fn one_shot_response(status: u16, body: &[u8]) -> Vec<u8> {
+        mock_response(status, body)
+    }
+
+    #[test]
+    fn add_edit_remove_cli_manage_vault_without_touching_claude_config() {
+        let env = CliEnv::new("crud-cli");
+        let settings_before = fs::read(&env.settings).unwrap();
+        let key_file = env.dir.join("key.txt");
+        fs::write(&key_file, format!("{KEY}\n")).unwrap();
+        let old_key_file = env.dir.join("old-key.txt");
+        fs::write(&old_key_file, OLD_KEY).unwrap();
+
+        let added = invoke(
+            &env,
+            &[
+                "add",
+                "--name",
+                "Work",
+                "--base-url",
+                "https://api.example.test/",
+                "--auth",
+                "bearer",
+                "--key-file",
+                key_file.to_str().unwrap(),
+                "--models",
+                "m1, m2",
+                "--default-model",
+                "m2",
+                "--models-url",
+                "https://list.example.test/v1/models/",
+                "--json",
+            ],
+            None,
+        );
+        assert_eq!(added.exit, 0, "stdout={} stderr={}", added.stdout, added.stderr);
+        assert!(added.stderr.is_empty());
+        assert_eq!(added.stdout.lines().count(), 1);
+        let value = json(&added.stdout);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["schema"], 1);
+        assert_eq!(value["command"], "add");
+        assert_eq!(value["provider_id"], 1);
+        assert_eq!(value["name"], "Work");
+        assert_eq!(value["auth"], "bearer");
+        assert_eq!(value["base_url"], "https://api.example.test");
+        assert_eq!(value["models_url"], "https://list.example.test/v1");
+        assert_eq!(value["default_model"], "m2");
+        assert_eq!(value["models"], serde_json::json!(["m2", "m1"]));
+        for secret in [KEY, OLD_KEY, "test-cli-token"] {
+            assert!(!added.stdout.contains(secret) && !added.stderr.contains(secret));
+        }
+        assert_eq!(fs::read(&env.settings).unwrap(), settings_before, "add must not touch Claude settings");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&env.vault).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        let listed = invoke(&env, &["providers", "--json"], None);
+        let value = json(&listed.stdout);
+        assert_eq!(value["providers"][0]["id"], 1);
+        assert_eq!(value["providers"][0]["name"], "Work");
+        assert_eq!(value["providers"][0]["default_model"], "m2");
+        assert!(!listed.stdout.contains(KEY));
+
+        let edited = invoke(
+            &env,
+            &[
+                "edit",
+                "--provider",
+                "1",
+                "--name",
+                "Work 2",
+                "--base-url",
+                "https://api2.example.test/",
+                "--auth",
+                "api_key",
+                "--key-file",
+                old_key_file.to_str().unwrap(),
+                "--models",
+                "a,b",
+                "--default-model",
+                "b",
+                "--models-url",
+                "",
+                "--json",
+            ],
+            None,
+        );
+        assert_eq!(edited.exit, 0, "stdout={} stderr={}", edited.stdout, edited.stderr);
+        assert!(edited.stderr.is_empty());
+        let value = json(&edited.stdout);
+        assert_eq!(value["command"], "edit");
+        assert_eq!(value["provider_id"], 1);
+        assert_eq!(value["name"], "Work 2");
+        assert_eq!(value["auth"], "api_key");
+        assert_eq!(value["base_url"], "https://api2.example.test");
+        assert!(value.get("models_url").is_none());
+        assert_eq!(value["default_model"], "b");
+        assert_eq!(value["models"], serde_json::json!(["b", "a"]));
+        for secret in [KEY, OLD_KEY] {
+            assert!(!edited.stdout.contains(secret) && !edited.stderr.contains(secret));
+        }
+        let data = Vault::new(env.vault.clone()).load().unwrap();
+        let saved = data.provider(1).unwrap();
+        assert_eq!(saved.name, "Work 2");
+        assert_eq!(saved.base_url, "https://api2.example.test");
+        assert_eq!(saved.auth, AuthMode::ApiKey);
+        assert_eq!(saved.api_key, OLD_KEY);
+        assert_eq!(saved.models_url, None);
+        assert_eq!(saved.models, vec!["b".to_string(), "a".to_string()]);
+
+        // 只改名称：未提供的字段（尤其是 Key）保持不变。
+        let renamed = invoke(&env, &["edit", "--provider", "1", "--name", "Only Name", "--json"], None);
+        assert_eq!(renamed.exit, 0, "stdout={} stderr={}", renamed.stdout, renamed.stderr);
+        assert_eq!(json(&renamed.stdout)["name"], "Only Name");
+        let data = Vault::new(env.vault.clone()).load().unwrap();
+        let saved = data.provider(1).unwrap();
+        assert_eq!(saved.api_key, OLD_KEY);
+        assert_eq!(saved.models, vec!["b".to_string(), "a".to_string()]);
+        assert_eq!(saved.base_url, "https://api2.example.test");
+        assert_eq!(fs::read(&env.settings).unwrap(), settings_before);
+
+        // 人读输出同样简洁且不含 Key。
+        let human_edit = invoke(&env, &["edit", "--provider", "1", "--name", "Human Name"], None);
+        assert_eq!(human_edit.exit, 0);
+        assert!(human_edit.stdout.starts_with("Updated provider 1: Human Name\n"));
+        assert!(human_edit.stdout.lines().count() <= 6);
+        assert!(!human_edit.stdout.contains(OLD_KEY));
+
+        let removed = invoke(&env, &["remove", "--provider", "1", "--json"], None);
+        assert_eq!(removed.exit, 0, "stdout={} stderr={}", removed.stdout, removed.stderr);
+        let value = json(&removed.stdout);
+        assert_eq!(value["command"], "remove");
+        assert_eq!(value["provider_id"], 1);
+        assert_eq!(value["name"], "Human Name");
+        assert!(!removed.stdout.contains(OLD_KEY));
+        assert!(Vault::new(env.vault.clone()).load().unwrap().providers.is_empty());
+        assert_eq!(fs::read(&env.settings).unwrap(), settings_before);
+
+        let missing_edit = invoke(&env, &["edit", "--provider", "999", "--name", "X", "--json"], None);
+        assert_eq!(missing_edit.exit, EXIT_USAGE);
+        assert_eq!(json(&missing_edit.stdout)["error"]["code"], "PROVIDER_NOT_FOUND");
+        let missing_remove = invoke(&env, &["remove", "--provider", "999", "--json"], None);
+        assert_eq!(missing_remove.exit, EXIT_USAGE);
+        assert_eq!(json(&missing_remove.stdout)["error"]["code"], "PROVIDER_NOT_FOUND");
+
+        // 与 GUI 一致：供应商名称只是展示名，不要求唯一。
+        let dup = invoke(
+            &env,
+            &[
+                "add",
+                "--name",
+                "Dup",
+                "--base-url",
+                "https://dup.example.test",
+                "--auth",
+                "bearer",
+                "--key-file",
+                key_file.to_str().unwrap(),
+                "--models",
+                "m1",
+                "--json",
+            ],
+            None,
+        );
+        assert_eq!(dup.exit, 0, "stdout={} stderr={}", dup.stdout, dup.stderr);
+        let dup2 = invoke(
+            &env,
+            &[
+                "add",
+                "--name",
+                "Dup",
+                "--base-url",
+                "https://dup2.example.test",
+                "--auth",
+                "api_key",
+                "--key",
+                OLD_KEY,
+                "--models",
+                "m2",
+                "--json",
+            ],
+            None,
+        );
+        assert_eq!(dup2.exit, 0, "stdout={} stderr={}", dup2.stdout, dup2.stderr);
+        assert!(!dup2.stdout.contains(OLD_KEY) && !dup2.stderr.contains(OLD_KEY));
+        let listed = invoke(&env, &["providers", "--json"], None);
+        assert_eq!(json(&listed.stdout)["providers"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn add_edit_validation_failures_leave_vault_unchanged_and_never_echo_keys() {
+        let env = CliEnv::new("crud-invalid");
+        let key_file = env.dir.join("key.txt");
+        fs::write(&key_file, KEY).unwrap();
+        let added = invoke(
+            &env,
+            &[
+                "add",
+                "--name",
+                "Base",
+                "--base-url",
+                "https://base.example.test",
+                "--auth",
+                "bearer",
+                "--key-file",
+                key_file.to_str().unwrap(),
+                "--models",
+                "m1,m2",
+                "--json",
+            ],
+            None,
+        );
+        assert_eq!(added.exit, 0);
+        let settings_before = fs::read(&env.settings).unwrap();
+        let vault_before = fs::read(&env.vault).unwrap();
+        let id_text = "1";
+        let missing_key_path = env.dir.join("missing-key.txt");
+        let missing_key_text = missing_key_path.to_str().unwrap().to_string();
+
+        let invalid_cases: Vec<(Vec<&str>, &str, i32)> = vec![
+            (
+                vec!["add", "--name", "Bad", "--base-url", "http://example.com", "--auth", "bearer",
+                  "--key-file", key_file.to_str().unwrap(), "--models", "m1", "--json"],
+                "INVALID_PROVIDER",
+                EXIT_USAGE,
+            ),
+            (
+                vec!["add", "--name", "Bad", "--base-url", "https://api.example.test/v1", "--auth", "bearer",
+                  "--key-file", key_file.to_str().unwrap(), "--models", "m1", "--json"],
+                "INVALID_PROVIDER",
+                EXIT_USAGE,
+            ),
+            (
+                vec!["add", "--name", "Bad", "--base-url", "https://api.example.test", "--auth", "bearer",
+                  "--key-file", key_file.to_str().unwrap(), "--models", "", "--json"],
+                "INVALID_PROVIDER",
+                EXIT_USAGE,
+            ),
+            (
+                vec!["add", "--name", "Bad", "--base-url", "https://api.example.test", "--auth", "bearer",
+                  "--key-file", key_file.to_str().unwrap(), "--models", "m1", "--default-model", "other", "--json"],
+                "INVALID_PROVIDER",
+                EXIT_USAGE,
+            ),
+            (
+                vec!["add", "--name", "Bad", "--base-url", "https://api.example.test", "--auth", "basic",
+                  "--key-file", key_file.to_str().unwrap(), "--models", "m1", "--json"],
+                "USAGE",
+                EXIT_USAGE,
+            ),
+            (
+                vec!["add", "--base-url", "https://api.example.test", "--auth", "bearer",
+                  "--key-file", key_file.to_str().unwrap(), "--models", "m1", "--json"],
+                "USAGE",
+                EXIT_USAGE,
+            ),
+            (
+                vec!["add", "--name", "Bad", "--base-url", "https://api.example.test", "--auth", "bearer",
+                  "--key-file", missing_key_text.as_str(), "--models", "m1", "--json"],
+                "INPUT_NOT_FOUND",
+                EXIT_USAGE,
+            ),
+            (
+                vec!["add", "--name", "Bad", "--base-url", "https://api.example.test", "--auth", "bearer",
+                  "--key-file", env.dir.to_str().unwrap(), "--models", "m1", "--json"],
+                "KEY_INPUT_ERROR",
+                EXIT_USAGE,
+            ),
+            (
+                vec!["edit", "--provider", id_text, "--base-url", "ftp://bad.example.test", "--json"],
+                "INVALID_PROVIDER",
+                EXIT_USAGE,
+            ),
+            (
+                vec!["edit", "--provider", id_text, "--models", "only", "--default-model", "other", "--json"],
+                "INVALID_PROVIDER",
+                EXIT_USAGE,
+            ),
+            (
+                vec!["edit", "--provider", id_text, "--models", "", "--json"],
+                "INVALID_PROVIDER",
+                EXIT_USAGE,
+            ),
+            (
+                vec!["edit", "--provider", id_text, "--name", "", "--json"],
+                "INVALID_PROVIDER",
+                EXIT_USAGE,
+            ),
+            (
+                vec!["edit", "--provider", id_text, "--auth", "nope", "--json"],
+                "USAGE",
+                EXIT_USAGE,
+            ),
+            (
+                vec!["edit", "--provider", id_text, "--json"],
+                "USAGE",
+                EXIT_USAGE,
+            ),
+        ];
+        for (args, expected_code, expected_exit) in invalid_cases {
+            let rendered = invoke(&env, &args, None);
+            assert_eq!(
+                rendered.exit, expected_exit,
+                "args={args:?} stdout={} stderr={}",
+                rendered.stdout, rendered.stderr
+            );
+            assert!(rendered.stderr.is_empty());
+            assert_eq!(rendered.stdout.lines().count(), 1, "args={args:?}");
+            let value = json(&rendered.stdout);
+            assert_eq!(value["ok"], false);
+            assert_eq!(value["error"]["code"], expected_code, "args={args:?}: {value}");
+            for secret in [KEY, "test-cli-token"] {
+                assert!(
+                    !rendered.stdout.contains(secret) && !rendered.stderr.contains(secret),
+                    "args={args:?} leaked key"
+                );
+            }
+            assert_eq!(fs::read(&env.vault).unwrap(), vault_before, "args={args:?} changed vault");
+            assert_eq!(fs::read(&env.settings).unwrap(), settings_before, "args={args:?} changed settings");
+        }
+
+        // 空 Key 文件 / 含控制字符的 Key / 重复 Key 来源都不回显内容。
+        let empty_key = env.dir.join("empty-key.txt");
+        fs::write(&empty_key, "  \n").unwrap();
+        let rendered = invoke(
+            &env,
+            &[
+                "add", "--name", "EmptyKey", "--base-url", "https://api.example.test", "--auth", "bearer",
+                "--key-file", empty_key.to_str().unwrap(), "--models", "m1", "--json",
+            ],
+            None,
+        );
+        assert_eq!(rendered.exit, EXIT_USAGE);
+        assert_eq!(json(&rendered.stdout)["error"]["code"], "INVALID_PROVIDER");
+
+        let bad_key = env.dir.join("bad-key.txt");
+        fs::write(&bad_key, "sk-bad\nkey-secret-value").unwrap();
+        let rendered = invoke(
+            &env,
+            &[
+                "add", "--name", "BadKey", "--base-url", "https://api.example.test", "--auth", "bearer",
+                "--key-file", bad_key.to_str().unwrap(), "--models", "m1", "--json",
+            ],
+            None,
+        );
+        assert_eq!(rendered.exit, EXIT_USAGE);
+        assert_eq!(json(&rendered.stdout)["error"]["code"], "INVALID_PROVIDER");
+        assert!(!rendered.stdout.contains("key-secret-value"));
+
+        let dup_key_source = invoke(
+            &env,
+            &[
+                "add", "--name", "DupKey", "--base-url", "https://api.example.test", "--auth", "bearer",
+                "--key", "sk-argv-secret-must-not-echo", "--key-stdin", "--models", "m1", "--json",
+            ],
+            None,
+        );
+        assert_eq!(dup_key_source.exit, EXIT_USAGE);
+        assert_eq!(json(&dup_key_source.stdout)["error"]["code"], "USAGE");
+        assert!(!dup_key_source.stdout.contains("sk-argv-secret-must-not-echo"));
+        assert!(!dup_key_source.stderr.contains("sk-argv-secret-must-not-echo"));
+    }
+
+    #[test]
+    fn hidden_snapshot_cannot_be_targeted_and_remove_keeps_history_integrity() {
+        let env = CliEnv::new("hidden-crud");
+        let mut data = AppData::default();
+        data.add_provider(ProviderDraft {
+            name: service::AUTO_IMPORT_NAME.into(),
+            base_url: "https://hidden.example.test".into(),
+            models_url: String::new(),
+            auth: AuthMode::Bearer,
+            api_key: KEY.into(),
+            models: vec![NEW_MODEL.into()],
+        })
+        .unwrap();
+        let visible_id = data
+            .add_provider(ProviderDraft {
+                name: "Visible".into(),
+                base_url: "https://visible.example.test".into(),
+                models_url: String::new(),
+                auth: AuthMode::Bearer,
+                api_key: OLD_KEY.into(),
+                models: vec![SECOND_MODEL.into()],
+            })
+            .unwrap();
+        let record = SwitchRecord {
+            created_at: "t".into(),
+            provider_id: visible_id,
+            provider_name: "Visible".into(),
+            model: SECOND_MODEL.into(),
+            changes: vec![crate::model::FieldChange {
+                env_key: "ANTHROPIC_MODEL".into(),
+                before: Some(OLD_MODEL.into()),
+                after: Some(SECOND_MODEL.into()),
+            }],
+        };
+        data.history.push(record.clone());
+        data.pending = Some(crate::model::PendingOperation::Apply { record });
+        Vault::new(env.vault.clone()).save(&data).unwrap();
+        let settings_before = fs::read(&env.settings).unwrap();
+
+        for args in [
+            vec!["edit", "--provider", "1", "--name", "X", "--json"],
+            vec!["remove", "--provider", "1", "--json"],
+            vec!["models", "--provider", "1", "--json"],
+            vec!["check", "--provider", "1", "--json"],
+        ] {
+            let rendered = invoke(&env, &args, None);
+            assert_eq!(rendered.exit, EXIT_USAGE, "args={args:?}");
+            assert_eq!(json(&rendered.stdout)["error"]["code"], "PROVIDER_NOT_FOUND");
+        }
+
+        let removed = invoke(&env, &["remove", "--provider", "2", "--json"], None);
+        assert_eq!(removed.exit, 0, "stdout={} stderr={}", removed.stdout, removed.stderr);
+        assert_eq!(json(&removed.stdout)["name"], "Visible");
+        let loaded = Vault::new(env.vault.clone()).load().expect("vault integrity must still validate");
+        assert_eq!(loaded.providers.len(), 1, "hidden snapshot stays; visible provider removed");
+        assert_eq!(loaded.history.len(), 1, "history record is preserved like GUI delete");
+        assert!(loaded.pending.is_some(), "pending record is preserved like GUI delete");
+        assert_eq!(fs::read(&env.settings).unwrap(), settings_before);
+    }
+
+    #[test]
+    fn models_command_online_uses_loopback_and_maps_errors() {
+        let env = CliEnv::new("models-online");
+        let ok_body = br#"{"data":[{"id":"claude-a"},{"id":"claude-b"}]}"#;
+        let (base, rx, handle) = start_mock_responses(vec![one_shot_response(200, ok_body)]);
+        let provider = write_vault_provider(
+            &env,
+            ProviderDraft {
+                name: "Online".into(),
+                base_url: base.clone(),
+                models_url: String::new(),
+                auth: AuthMode::Bearer,
+                api_key: KEY.into(),
+                models: vec![NEW_MODEL.into()],
+            },
+        );
+        let id_text = provider.id.to_string();
+        let rendered = invoke(&env, &["models", "--provider", &id_text, "--json"], None);
+        assert_eq!(rendered.exit, 0, "stdout={} stderr={}", rendered.stdout, rendered.stderr);
+        assert!(rendered.stderr.is_empty());
+        let value = json(&rendered.stdout);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["command"], "models");
+        assert_eq!(value["provider_id"], provider.id);
+        assert_eq!(value["models"], serde_json::json!(["claude-a", "claude-b"]));
+        assert!(!rendered.stdout.contains(KEY));
+        let request = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, "/v1/models?limit=1000");
+        assert_eq!(request.header("authorization"), Some(format!("Bearer {KEY}").as_str()));
+        assert_eq!(request.header("anthropic-version"), Some("2023-06-01"));
+        assert_eq!(request.header("accept"), Some("application/json"));
+
+        // 人读输出只打印模型 ID。
+        let (human_base, rx, handle) = start_mock_responses(vec![one_shot_response(200, ok_body)]);
+        let human_provider = write_vault_provider(
+            &env,
+            ProviderDraft {
+                name: "OnlineHuman".into(),
+                base_url: human_base,
+                models_url: String::new(),
+                auth: AuthMode::Bearer,
+                api_key: KEY.into(),
+                models: vec![NEW_MODEL.into()],
+            },
+        );
+        let human = invoke(&env, &["models", "--provider", &human_provider.id.to_string()], None);
+        assert_eq!(human.exit, 0, "stdout={} stderr={}", human.stdout, human.stderr);
+        assert_eq!(human.stdout, "claude-a\nclaude-b\n");
+        assert!(!human.stdout.contains(KEY));
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+
+        // 401 → AUTH_FAILED（错误体不回显）。
+        let (auth_base, rx, handle) = start_mock_responses(vec![one_shot_response(
+            401,
+            b"{\"error\":\"upstream secret text\"}",
+        )]);
+        let auth_provider = write_vault_provider(
+            &env,
+            ProviderDraft {
+                name: "AuthFail".into(),
+                base_url: auth_base,
+                models_url: String::new(),
+                auth: AuthMode::Bearer,
+                api_key: KEY.into(),
+                models: vec![NEW_MODEL.into()],
+            },
+        );
+        let rendered = invoke(&env, &["models", "--provider", &auth_provider.id.to_string(), "--json"], None);
+        assert_eq!(rendered.exit, EXIT_FAILURE);
+        assert!(rendered.stderr.is_empty());
+        let value = json(&rendered.stdout);
+        assert_eq!(value["error"]["code"], "AUTH_FAILED");
+        assert_eq!(value["error"]["retryable"], false);
+        assert!(!rendered.stdout.contains(KEY) && !rendered.stdout.contains("upstream secret text"));
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+
+        // 非法 JSON → PROTOCOL_ERROR。
+        let (bad_base, rx, handle) = start_mock_responses(vec![one_shot_response(200, b"not json")]);
+        let bad_provider = write_vault_provider(
+            &env,
+            ProviderDraft {
+                name: "BadJson".into(),
+                base_url: bad_base,
+                models_url: String::new(),
+                auth: AuthMode::Bearer,
+                api_key: KEY.into(),
+                models: vec![NEW_MODEL.into()],
+            },
+        );
+        let rendered = invoke(&env, &["models", "--provider", &bad_provider.id.to_string(), "--json"], None);
+        assert_eq!(rendered.exit, EXIT_FAILURE);
+        assert_eq!(json(&rendered.stdout)["error"]["code"], "PROTOCOL_ERROR");
+        assert_eq!(json(&rendered.stdout)["error"]["retryable"], false);
+        assert!(!rendered.stdout.contains(KEY));
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+
+        // HTTP 500 → HTTP_ERROR（可重试）。
+        let (err_base, rx, handle) = start_mock_responses(vec![one_shot_response(500, b"boom")]);
+        let err_provider = write_vault_provider(
+            &env,
+            ProviderDraft {
+                name: "ServerErr".into(),
+                base_url: err_base,
+                models_url: String::new(),
+                auth: AuthMode::Bearer,
+                api_key: KEY.into(),
+                models: vec![NEW_MODEL.into()],
+            },
+        );
+        let rendered = invoke(&env, &["models", "--provider", &err_provider.id.to_string(), "--json"], None);
+        assert_eq!(rendered.exit, EXIT_FAILURE);
+        let value = json(&rendered.stdout);
+        assert_eq!(value["error"]["code"], "HTTP_ERROR");
+        assert_eq!(value["error"]["retryable"], true);
+        assert!(!rendered.stdout.contains("boom"));
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+
+        // 连接被拒绝 → NETWORK_ERROR。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let refused_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let refused_provider = write_vault_provider(
+            &env,
+            ProviderDraft {
+                name: "Refused".into(),
+                base_url: format!("http://127.0.0.1:{refused_port}"),
+                models_url: String::new(),
+                auth: AuthMode::Bearer,
+                api_key: KEY.into(),
+                models: vec![NEW_MODEL.into()],
+            },
+        );
+        let rendered = invoke(&env, &["models", "--provider", &refused_provider.id.to_string(), "--json"], None);
+        assert_eq!(rendered.exit, EXIT_FAILURE);
+        let value = json(&rendered.stdout);
+        assert_eq!(value["error"]["code"], "NETWORK_ERROR");
+        assert_eq!(value["error"]["retryable"], true);
+        assert!(!rendered.stdout.contains(KEY));
+
+        // 自定义模型列表地址沿用 OpenAI 兼容规则（Bearer + /models）。
+        let (list_base, rx, handle) = start_mock_responses(vec![one_shot_response(
+            200,
+            br#"{"object":"list","data":[{"id":"gpt-a"}]}"#,
+        )]);
+        let list_provider = write_vault_provider(
+            &env,
+            ProviderDraft {
+                name: "CustomList".into(),
+                base_url: "https://main.example.test".into(),
+                models_url: format!("{list_base}/openai/v1/models/"),
+                auth: AuthMode::ApiKey,
+                api_key: KEY.into(),
+                models: vec![NEW_MODEL.into()],
+            },
+        );
+        let rendered = invoke(&env, &["models", "--provider", &list_provider.id.to_string(), "--json"], None);
+        assert_eq!(rendered.exit, 0, "stdout={} stderr={}", rendered.stdout, rendered.stderr);
+        assert_eq!(json(&rendered.stdout)["models"], serde_json::json!(["gpt-a"]));
+        let request = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+        assert_eq!(request.path, "/openai/v1/models");
+        assert_eq!(request.header("authorization"), Some(format!("Bearer {KEY}").as_str()));
+        assert_eq!(request.header("x-api-key"), None);
+        assert_eq!(request.header("anthropic-version"), None);
+
+        // 超时状态映射（传输层超时由 netcheck 回环短超时测试覆盖）。
+        let timeout_models = ModelListResult {
+            status: ModelListStatus::Timeout,
+            http_status: None,
+            elapsed_ms: 10,
+            summary: "timeout".into(),
+            models: Vec::new(),
+        };
+        let failure = map_model_list_failure(&timeout_models);
+        assert_eq!((failure.exit, failure.code, failure.retryable), (EXIT_FAILURE, "TIMEOUT", true));
+    }
+
+    #[test]
+    fn check_command_online_uses_messages_probe_and_maps_errors() {
+        let env = CliEnv::new("check-online");
+        let valid_message = br#"{"id":"msg_test","type":"message","role":"assistant","content":[{"type":"text","text":"hello"}]}"#;
+        let (base, rx, handle) = start_mock_responses(vec![one_shot_response(200, valid_message)]);
+        let provider = write_vault_provider(
+            &env,
+            ProviderDraft {
+                name: "CheckOk".into(),
+                base_url: format!("{base}/anthropic/"),
+                models_url: format!("{base}/v1"),
+                auth: AuthMode::ApiKey,
+                api_key: KEY.into(),
+                models: vec![NEW_MODEL.into(), SECOND_MODEL.into()],
+            },
+        );
+        let id_text = provider.id.to_string();
+        let rendered = invoke(&env, &["check", "--provider", &id_text, "--json"], None);
+        assert_eq!(rendered.exit, 0, "stdout={} stderr={}", rendered.stdout, rendered.stderr);
+        assert!(rendered.stderr.is_empty());
+        let value = json(&rendered.stdout);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["command"], "check");
+        assert_eq!(value["provider_id"], provider.id);
+        assert_eq!(value["model"], NEW_MODEL);
+        assert_eq!(value["usable"], true);
+        assert_eq!(value["http_status"], 200);
+        assert!(!rendered.stdout.contains(KEY));
+        let request = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/anthropic/v1/messages");
+        assert_eq!(request.header("x-api-key"), Some(KEY));
+        assert_eq!(request.header("authorization"), None);
+        assert_eq!(request.header("anthropic-version"), Some("2023-06-01"));
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["model"], NEW_MODEL);
+        assert_eq!(body["max_tokens"], 32);
+        assert_eq!(body["stream"], false);
+
+        // 显式 --model 必须是已保存模型；不存在的模型不发起网络请求。
+        let (m2_base, rx, handle) = start_mock_responses(vec![one_shot_response(200, valid_message)]);
+        let m2_provider = write_vault_provider(
+            &env,
+            ProviderDraft {
+                name: "CheckModel".into(),
+                base_url: m2_base,
+                models_url: String::new(),
+                auth: AuthMode::Bearer,
+                api_key: KEY.into(),
+                models: vec![NEW_MODEL.into(), SECOND_MODEL.into()],
+            },
+        );
+        let m2_id = m2_provider.id.to_string();
+        let invalid_model = invoke(
+            &env,
+            &["check", "--provider", &m2_id, "--model", "not-saved", "--json"],
+            None,
+        );
+        assert_eq!(invalid_model.exit, EXIT_USAGE);
+        assert_eq!(json(&invalid_model.stdout)["error"]["code"], "MODEL_NOT_FOUND");
+        let rendered = invoke(
+            &env,
+            &["check", "--provider", &m2_id, "--model", SECOND_MODEL, "--json"],
+            None,
+        );
+        assert_eq!(rendered.exit, 0, "stdout={} stderr={}", rendered.stdout, rendered.stderr);
+        assert_eq!(json(&rendered.stdout)["model"], SECOND_MODEL);
+        let request = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["model"], SECOND_MODEL);
+
+        // 人读成功输出。
+        let (human_base, rx, handle) = start_mock_responses(vec![one_shot_response(200, valid_message)]);
+        let human_provider = write_vault_provider(
+            &env,
+            ProviderDraft {
+                name: "CheckHuman".into(),
+                base_url: human_base,
+                models_url: String::new(),
+                auth: AuthMode::Bearer,
+                api_key: KEY.into(),
+                models: vec![NEW_MODEL.into()],
+            },
+        );
+        let human = invoke(&env, &["check", "--provider", &human_provider.id.to_string()], None);
+        assert_eq!(human.exit, 0, "stdout={} stderr={}", human.stdout, human.stderr);
+        assert!(human.stdout.starts_with("Key usable: "));
+        assert!(!human.stdout.contains(KEY));
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+
+        // 401 → AUTH_FAILED。
+        let (auth_base, rx, handle) = start_mock_responses(vec![one_shot_response(
+            401,
+            b"{\"error\":\"bad key sk-...\"}",
+        )]);
+        let auth_provider = write_vault_provider(
+            &env,
+            ProviderDraft {
+                name: "CheckAuth".into(),
+                base_url: auth_base,
+                models_url: String::new(),
+                auth: AuthMode::Bearer,
+                api_key: KEY.into(),
+                models: vec![NEW_MODEL.into()],
+            },
+        );
+        let rendered = invoke(&env, &["check", "--provider", &auth_provider.id.to_string(), "--json"], None);
+        assert_eq!(rendered.exit, EXIT_FAILURE);
+        let value = json(&rendered.stdout);
+        assert_eq!(value["error"]["code"], "AUTH_FAILED");
+        assert_eq!(value["error"]["retryable"], false);
+        assert!(!rendered.stdout.contains(KEY) && !rendered.stdout.contains("bad key"));
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+
+        // 200 但响应结构不对 → PROTOCOL_ERROR。
+        let (bad_base, rx, handle) = start_mock_responses(vec![one_shot_response(200, b"{\"type\":\"message\"}")]);
+        let bad_provider = write_vault_provider(
+            &env,
+            ProviderDraft {
+                name: "CheckBad".into(),
+                base_url: bad_base,
+                models_url: String::new(),
+                auth: AuthMode::Bearer,
+                api_key: KEY.into(),
+                models: vec![NEW_MODEL.into()],
+            },
+        );
+        let rendered = invoke(&env, &["check", "--provider", &bad_provider.id.to_string(), "--json"], None);
+        assert_eq!(rendered.exit, EXIT_FAILURE);
+        assert_eq!(json(&rendered.stdout)["error"]["code"], "PROTOCOL_ERROR");
+        assert!(!rendered.stdout.contains(KEY));
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+
+        // 连接被拒绝 → NETWORK_ERROR。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let refused_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let refused_provider = write_vault_provider(
+            &env,
+            ProviderDraft {
+                name: "CheckRefused".into(),
+                base_url: format!("http://127.0.0.1:{refused_port}"),
+                models_url: String::new(),
+                auth: AuthMode::ApiKey,
+                api_key: KEY.into(),
+                models: vec![NEW_MODEL.into()],
+            },
+        );
+        let rendered = invoke(&env, &["check", "--provider", &refused_provider.id.to_string(), "--json"], None);
+        assert_eq!(rendered.exit, EXIT_FAILURE);
+        let value = json(&rendered.stdout);
+        assert_eq!(value["error"]["code"], "NETWORK_ERROR");
+        assert_eq!(value["error"]["retryable"], true);
+        assert!(!rendered.stdout.contains(KEY));
+
+        let timeout_check = KeyCheckResult {
+            status: KeyCheckStatus::Timeout,
+            http_status: None,
+            elapsed_ms: 10,
+            summary: "timeout".into(),
+            reply_preview: None,
+        };
+        let failure = map_check_failure(&timeout_check);
+        assert_eq!((failure.exit, failure.code, failure.retryable), (EXIT_FAILURE, "TIMEOUT", true));
     }
 
     #[test]

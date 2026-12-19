@@ -340,3 +340,427 @@ fn real_console_export_import_roundtrip_on_isolated_sandbox() {
     assert_eq!(stdout_json(&broken_import)["imported"], 1);
     assert_eq!(fs::read(&broken.settings).unwrap(), broken_before);
 }
+impl Sandbox {
+    fn run_with_stdin(&self, args: &[&str], input: &str) -> Output {
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ClaudeSwitchCli"))
+            .args(args)
+            .env("USERPROFILE", &self.home)
+            .env("HOME", &self.home)
+            .env("XDG_DATA_HOME", &self.local)
+            .env("LOCALAPPDATA", &self.local)
+            .env("APPDATA", self.dir.join("appdata"))
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn ClaudeSwitchCli");
+        child
+            .stdin
+            .as_mut()
+            .expect("child stdin")
+            .write_all(input.as_bytes())
+            .expect("write stdin");
+        drop(child.stdin.take());
+        child.wait_with_output().expect("wait for ClaudeSwitchCli")
+    }
+}
+
+struct MockCapture {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl MockCapture {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+fn read_capture(stream: &mut std::net::TcpStream) -> Option<MockCapture> {
+    use std::io::Read as _;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .ok()?;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => return None,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.len() > 64 * 1024 {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let mut request_line = lines.next()?.split_whitespace();
+    let method = request_line.next()?.to_string();
+    let path = request_line.next()?.to_string();
+    let mut headers = Vec::new();
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().to_string();
+            if name == "content-length" {
+                content_length = value.parse().unwrap_or(0);
+            }
+            headers.push((name, value));
+        }
+    }
+    let mut body = buf[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        let n = stream.read(&mut tmp).ok()?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_length);
+    Some(MockCapture {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
+
+fn mock_http_response(status: u16, body: &[u8]) -> Vec<u8> {
+    let reason = match status {
+        200 => "OK",
+        401 => "Unauthorized",
+        _ => "Status",
+    };
+    let mut out = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+fn start_loopback_mock(
+    responses: Vec<Vec<u8>>,
+) -> (
+    String,
+    std::sync::mpsc::Receiver<MockCapture>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::Write as _;
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock");
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        for response in responses {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let Some(capture) = read_capture(&mut stream) else {
+                continue;
+            };
+            let _ = tx.send(capture);
+            let _ = stream.write_all(&response);
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), rx, handle)
+}
+
+#[test]
+fn real_console_cli_crud_uses_stdin_key_and_shared_single_writer_lock() {
+    let sandbox = Sandbox::new();
+    let settings_before = fs::read(&sandbox.settings).unwrap();
+    let key_file = sandbox.dir.join("key.txt");
+    fs::write(&key_file, format!("{KEY}\n")).unwrap();
+    let key_file_text = key_file.to_str().unwrap().to_string();
+
+    // Single-writer lock held → every vault-writing CRUD command refuses immediately.
+    #[cfg(windows)]
+    let guard = InstanceGuard::acquire();
+    #[cfg(not(windows))]
+    let guard = InstanceGuard::acquire_at(sandbox.lock_file());
+    match guard {
+        Ok(guard) => {
+            let busy = sandbox.run(&[
+                "add",
+                "--name",
+                "Busy",
+                "--base-url",
+                "https://busy.integration.test",
+                "--auth",
+                "bearer",
+                "--key-file",
+                &key_file_text,
+                "--models",
+                MODEL,
+                "--json",
+            ]);
+            assert_eq!(exit_code(&busy), 3);
+            assert!(busy.stderr.is_empty());
+            assert_eq!(stdout_json(&busy)["error"]["code"], "APP_BUSY");
+            assert!(!sandbox.vault().exists() || fs::read(sandbox.vault()).unwrap().is_empty());
+            let edit_busy = sandbox.run(&["edit", "--provider", "1", "--name", "X", "--json"]);
+            assert_eq!(exit_code(&edit_busy), 3);
+            assert_eq!(stdout_json(&edit_busy)["error"]["code"], "APP_BUSY");
+            let remove_busy = sandbox.run(&["remove", "--provider", "1", "--json"]);
+            assert_eq!(exit_code(&remove_busy), 3);
+            assert_eq!(stdout_json(&remove_busy)["error"]["code"], "APP_BUSY");
+            drop(guard);
+        }
+        Err(_) => eprintln!("note: another ClaudeSwitch GUI/CLI already owns the session lock; external-busy case exercised"),
+    }
+
+    // Key via piped stdin (--key-stdin), never on argv.
+    let added = sandbox.run_with_stdin(
+        &[
+            "add",
+            "--name",
+            "Piped Provider",
+            "--base-url",
+            "https://piped.integration.test/",
+            "--auth",
+            "bearer",
+            "--models",
+            "m1,m2",
+            "--default-model",
+            "m2",
+            "--key-stdin",
+            "--json",
+        ],
+        &format!("{KEY}\n"),
+    );
+    assert_eq!(
+        exit_code(&added),
+        0,
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&added.stdout),
+        String::from_utf8_lossy(&added.stderr)
+    );
+    assert!(added.stderr.is_empty());
+    let value = stdout_json(&added);
+    assert_eq!(value["command"], "add");
+    assert_eq!(value["provider_id"], 1);
+    assert_eq!(value["default_model"], "m2");
+    assert_eq!(value["models"], serde_json::json!(["m2", "m1"]));
+    assert!(!String::from_utf8_lossy(&added.stdout).contains(KEY));
+    assert_eq!(fs::read(&sandbox.settings).unwrap(), settings_before);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(sandbox.vault()).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    // Key via `--key-file -` reads stdin as well.
+    let second = sandbox.run_with_stdin(
+        &[
+            "add",
+            "--name",
+            "File Dash",
+            "--base-url",
+            "https://dash.integration.test",
+            "--auth",
+            "api_key",
+            "--key-file",
+            "-",
+            "--models",
+            "m3",
+            "--json",
+        ],
+        KEY,
+    );
+    assert_eq!(
+        exit_code(&second),
+        0,
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(stdout_json(&second)["provider_id"], 2);
+    assert!(!String::from_utf8_lossy(&second.stdout).contains(KEY));
+
+    // Key via a file still works (edit replaces the key without echoing it).
+    let other_key = "test-integration-cli-other-key-not-real-0123456789";
+    let other_file = sandbox.dir.join("other-key.txt");
+    fs::write(&other_file, other_key).unwrap();
+    let edited = sandbox.run(&[
+        "edit",
+        "--provider",
+        "1",
+        "--name",
+        "Edited Provider",
+        "--key-file",
+        other_file.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        exit_code(&edited),
+        0,
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&edited.stdout),
+        String::from_utf8_lossy(&edited.stderr)
+    );
+    assert_eq!(stdout_json(&edited)["name"], "Edited Provider");
+    assert!(!String::from_utf8_lossy(&edited.stdout).contains(other_key));
+    assert!(!String::from_utf8_lossy(&edited.stdout).contains(KEY));
+
+    let listed = sandbox.run(&["providers", "--json"]);
+    assert_eq!(exit_code(&listed), 0);
+    let value = stdout_json(&listed);
+    assert_eq!(value["providers"].as_array().unwrap().len(), 2);
+    assert_eq!(value["providers"][0]["name"], "Edited Provider");
+    assert_eq!(value["providers"][1]["name"], "File Dash");
+
+    let removed = sandbox.run(&["remove", "--provider", "1", "--json"]);
+    assert_eq!(exit_code(&removed), 0);
+    assert_eq!(stdout_json(&removed)["name"], "Edited Provider");
+    assert!(!String::from_utf8_lossy(&removed.stdout).contains(KEY));
+    let missing = sandbox.run(&["remove", "--provider", "1", "--json"]);
+    assert_eq!(exit_code(&missing), 2);
+    assert_eq!(stdout_json(&missing)["error"]["code"], "PROVIDER_NOT_FOUND");
+    let listed = sandbox.run(&["providers", "--json"]);
+    let value = stdout_json(&listed);
+    assert_eq!(value["providers"].as_array().unwrap().len(), 1);
+    assert_eq!(value["providers"][0]["id"], 2);
+    assert_eq!(fs::read(&sandbox.settings).unwrap(), settings_before);
+}
+
+#[test]
+fn real_console_cli_models_and_check_work_against_loopback_mock() {
+    let sandbox = Sandbox::new();
+    let settings_before = fs::read(&sandbox.settings).unwrap();
+    let key_file = sandbox.dir.join("key.txt");
+    fs::write(&key_file, KEY).unwrap();
+    let key_file_text = key_file.to_str().unwrap().to_string();
+
+    let models_body = br#"{"data":[{"id":"mock-model-a"},{"id":"mock-model-b"}]}"#;
+    let message_body = br#"{"id":"msg_test","type":"message","role":"assistant","content":[{"type":"text","text":"hi from mock"}]}"#;
+    let (base, rx, handle) = start_loopback_mock(vec![
+        mock_http_response(200, models_body),
+        mock_http_response(200, message_body),
+    ]);
+
+    let added = sandbox.run(&[
+        "add",
+        "--name",
+        "Loopback",
+        "--base-url",
+        &base,
+        "--auth",
+        "bearer",
+        "--key-file",
+        &key_file_text,
+        "--models",
+        "mock-model-a",
+        "--json",
+    ]);
+    assert_eq!(
+        exit_code(&added),
+        0,
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&added.stdout),
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let id = stdout_json(&added)["provider_id"].as_u64().unwrap().to_string();
+
+    let models = sandbox.run(&["models", "--provider", &id, "--json"]);
+    assert_eq!(
+        exit_code(&models),
+        0,
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&models.stdout),
+        String::from_utf8_lossy(&models.stderr)
+    );
+    assert!(models.stderr.is_empty());
+    let value = stdout_json(&models);
+    assert_eq!(value["command"], "models");
+    assert_eq!(
+        value["models"],
+        serde_json::json!(["mock-model-a", "mock-model-b"])
+    );
+    assert!(!String::from_utf8_lossy(&models.stdout).contains(KEY));
+    let request = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    assert_eq!(request.method, "GET");
+    assert_eq!(request.path, "/v1/models?limit=1000");
+    assert_eq!(
+        request.header("authorization"),
+        Some(format!("Bearer {KEY}").as_str())
+    );
+    assert_eq!(request.header("anthropic-version"), Some("2023-06-01"));
+
+    let check = sandbox.run(&["check", "--provider", &id, "--json"]);
+    assert_eq!(
+        exit_code(&check),
+        0,
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert!(check.stderr.is_empty());
+    let value = stdout_json(&check);
+    assert_eq!(value["command"], "check");
+    assert_eq!(value["usable"], true);
+    assert_eq!(value["http_status"], 200);
+    assert_eq!(value["model"], "mock-model-a");
+    assert!(!String::from_utf8_lossy(&check.stdout).contains(KEY));
+    let request = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    handle.join().unwrap();
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.path, "/v1/messages");
+    assert_eq!(
+        request.header("authorization"),
+        Some(format!("Bearer {KEY}").as_str())
+    );
+    assert_eq!(request.header("anthropic-version"), Some("2023-06-01"));
+    let body: Value = serde_json::from_slice(&request.body).unwrap();
+    assert_eq!(body["model"], "mock-model-a");
+    assert_eq!(body["messages"][0]["content"], "hi");
+    assert_eq!(fs::read(&sandbox.settings).unwrap(), settings_before);
+
+    // Connection refused maps to structured NETWORK_ERROR through the real executable.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let refused = sandbox.run(&[
+        "add",
+        "--name",
+        "Refused",
+        "--base-url",
+        &format!("http://127.0.0.1:{port}"),
+        "--auth",
+        "bearer",
+        "--key-file",
+        &key_file_text,
+        "--models",
+        "m1",
+        "--json",
+    ]);
+    assert_eq!(exit_code(&refused), 0);
+    let refused_id = stdout_json(&refused)["provider_id"].as_u64().unwrap().to_string();
+    let models = sandbox.run(&["models", "--provider", &refused_id, "--json"]);
+    assert_eq!(exit_code(&models), 5);
+    assert!(models.stderr.is_empty());
+    let value = stdout_json(&models);
+    assert_eq!(value["error"]["code"], "NETWORK_ERROR");
+    assert_eq!(value["error"]["retryable"], true);
+    assert!(!String::from_utf8_lossy(&models.stdout).contains(KEY));
+}

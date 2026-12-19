@@ -339,6 +339,23 @@ pub fn validate_provider_draft(draft: &ProviderDraft) -> Result<Provider, String
     })
 }
 
+/// 校验并应用默认模型：默认模型必须已存在于规范化后的模型列表（首个元素即默认模型），
+/// 因此只需把它移到列表首位。调用方应先用 [`validate_provider_draft`] 规范化模型列表。
+pub fn apply_default_model(models: &mut Vec<String>, default_model: &str) -> Result<(), String> {
+    let default = default_model.trim();
+    if default.is_empty() || default.chars().any(char::is_control) {
+        return Err("默认模型不能为空且不能包含控制字符".to_string());
+    }
+    let Some(index) = models.iter().position(|model| model == default) else {
+        return Err("默认模型必须出现在模型列表中".to_string());
+    };
+    if index > 0 {
+        let value = models.remove(index);
+        models.insert(0, value);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct FieldChange {
     /// Environment variable name inside the `env` object.

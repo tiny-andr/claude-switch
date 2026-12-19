@@ -1,16 +1,28 @@
 # ClaudeSwitchCli（v1.1.0）
 
-给 agent / 脚本用的无窗口控制台入口，与 `ClaudeSwitch.exe` 共用供应商库、Claude 配置、会话保护和撤销历史。供应商的新增/编辑仍在 GUI 完成；CLI 可选择已保存的供应商与模型，并在 Windows 与 Linux 上导出/导入供应商。
+给 agent / 脚本用的无窗口控制台入口，与 `ClaudeSwitch.exe` 共用供应商库、Claude 配置、会话保护和撤销历史。CLI 可自行新增/编辑/删除供应商、在线拉取模型列表并检测 Key，也可选择已保存的供应商与模型应用/撤销，并在 Windows 与 Linux 上导出/导入供应商。
 
 Windows 上提供 GUI（`ClaudeSwitch.exe`）与 CLI（`ClaudeSwitchCli.exe`）；Linux 上只构建与提供 `ClaudeSwitchCli`。
 
 ## 最短流程
 
 ```powershell
-# 1. 看已有供应商、模型及实际磁盘上的当前配置
+# 1. 新增供应商（Key 从文件读取；也可用 --key-stdin、--key-file - 或管道 stdin）
+ClaudeSwitchCli.exe add --name Work --base-url https://api.example.com/anthropic --auth bearer `
+  --models "claude-opus-5-5,claude-sonnet-5-5" --default-model claude-opus-5-5 --key-file .\key.txt --json
+
+# 2. 在线拉取模型列表 / 检测 Key（都不打印 Key）
+ClaudeSwitchCli.exe models --provider 2 --json
+ClaudeSwitchCli.exe check --provider 2 --json
+
+# 3. 编辑 / 删除供应商
+ClaudeSwitchCli.exe edit --provider 2 --name "Work" --models "claude-opus-5-5,claude-sonnet-5-5" --json
+ClaudeSwitchCli.exe remove --provider 2 --json
+
+# 4. 看已有供应商、模型及实际磁盘上的当前配置
 ClaudeSwitchCli.exe providers --json
 
-# 2. 应用（provider 用数字 ID，model 精确取自上一步的 models）
+# 5. 应用（provider 用数字 ID，model 精确取自上一步的 models）
 ClaudeSwitchCli.exe apply --provider 2 --model claude-opus-5-5 --json
 
 # 需要时撤销上一次成功应用
@@ -24,6 +36,10 @@ ClaudeSwitchCli.exe import --in providers.json --json
 ```bash
 # Linux 上是无 .exe 后缀的 ClaudeSwitchCli，用法相同
 ClaudeSwitchCli providers --json
+printf '%s\n' "$MY_KEY" | ClaudeSwitchCli add --name Work --base-url https://api.example.com/anthropic \
+  --auth bearer --models "claude-opus-5-5,claude-sonnet-5-5" --key-stdin --json
+./ClaudeSwitchCli models --provider 1 --json
+./ClaudeSwitchCli check --provider 1 --json
 ./ClaudeSwitchCli export --out providers.json --json
 ./ClaudeSwitchCli import --in providers.json --json
 ```
@@ -39,6 +55,7 @@ ClaudeSwitchCli providers --json
 ```
 
 - `current` 与 GUI 的绿色「当前配置」同一判定，来自磁盘实际配置；最多一个 `true`。`pending` 为 `true` 表示有未解决的写前日志，apply/undo 会被阻止。
+- 隐藏的旧版自动导入快照不出现在 `providers`，也不能通过 CLI 应用、导出、编辑、删除、拉取模型或检测 Key。
 
 ```json
 {"ok":true,"schema":1,"command":"apply","already_active":false,"provider_id":2,"provider_name":"Work","model":"claude-opus-5-5","changed_fields":["ANTHROPIC_BASE_URL","ANTHROPIC_AUTH_TOKEN","ANTHROPIC_MODEL"],"next_action":"start_new_session","key_trust":"approved"}
@@ -46,11 +63,70 @@ ClaudeSwitchCli providers --json
 
 - `already_active:true` 时 `changed_fields` 为空、`next_action` 为 `none`、`key_trust` 为 `not_attempted`，重复调用是幂等成功。
 - 应用成功写入 Claude `settings.json` 后，会 best-effort 把本次写入 Key 的最后 20 个字符加入 Claude Code 信任文件 `~/.claude.json`（`$CLAUDE_CONFIG_DIR/.claude.json` 非空时优先，Windows 为 `%USERPROFILE%\.claude.json`）的 `customApiKeyResponses.approved` 并从 `rejected` 移除，只改该字段、保留其余内容，避免下次启动 Claude Code 再次询问是否信任该 Key。`key_trust` 报告结果：`approved` / `already_approved` / `skipped_short_key`（Key 少于 20 字符）/ `failed`（文件缺失且无法创建、只读或格式异常，只在日志记脱敏告警）；失败不影响退出码、切换结果或撤销，`undo` 也不改动该信任文件。
-- 隐藏的旧版自动导入快照不出现在 `providers`，也不能通过 CLI 应用或导出。
 
 ```json
 {"ok":true,"schema":1,"command":"undo","undone_provider_id":2,"undone_provider_name":"Work","undone_model":"claude-opus-5-5","changed_fields":["ANTHROPIC_BASE_URL","ANTHROPIC_AUTH_TOKEN","ANTHROPIC_MODEL"],"next_action":"start_new_session"}
 ```
+
+## add / edit / remove 契约
+
+### `add --name <NAME> --base-url <URL> --auth <bearer|api_key> --models <LIST> [key] [--default-model <MODEL>] [--models-url <URL>] [--json]`
+
+- 创建供应商。字段校验与 GUI 完全一致（复用同一 `validate_provider_draft`）：Base URL 规范化并拒绝公网 `http://` 与 `/v1` 结尾（Claude Code 会再追加 `/v1/messages`）；可选 `--models-url` 会规范化并去掉末尾 `/models`；`--auth` 仅接受 `bearer` 或 `api_key`；至少一个模型（`--models` 用逗号分隔，去重并去掉首尾空白）。`--default-model` 可省略（默认取列表第一个），若指定则必须出现在规范化后的模型列表中，并会被移到 `models` 首位（默认模型即 `models[0]`）。
+- 名称与 GUI 一致只作为展示名，不要求唯一；`import` 的“相同条目跳过 / 同名同地址自动改名”去重规则仅用于 `import`，不会在 `add` 自动改名。
+- 必须提供 Key，但**不要求在 argv 传 Key**：
+  - `--key-file <FILE>`：从文件读取；`--key-file -` 或 `--key-stdin` 从 stdin 读取；`add` 未给任何 Key 选项且 stdin 不是终端时也读取管道 stdin。
+  - `--key`：为兼容存在，但 **Key 会进入 shell 历史与进程参数列表（ps）**，仅建议在受控脚本中临时使用；优先 `--key-file` / `--key-stdin`。
+  - Key 会去掉首尾空白；空 Key、含控制字符或超长 Key 由统一校验拒绝。Key 输入上限 64 KiB；Key 文件缺失返回 `INPUT_NOT_FOUND`（退出码 2），非普通文件/不可读/非 UTF-8/过大返回 `KEY_INPUT_ERROR`（退出码 2），错误信息不回显 Key 或文件内容。
+- 在单写者锁下读写供应商库（被占用返回 `APP_BUSY`），保存沿用完整性校验与原子替换；**不读取也不写入 Claude 的 `settings.json`、不自动导入 Claude 配置、不运行会话 guard**。
+- `--json` 输出（不含 Key）：
+
+```json
+{"ok":true,"schema":1,"command":"add","provider_id":2,"name":"Work","auth":"bearer","base_url":"https://api.example.com/anthropic","models_url":"https://api.example.com/v1","default_model":"claude-opus-5-5","models":["claude-opus-5-5","claude-sonnet-5-5"]}
+```
+
+  `models_url` 未设置时不出现。人读输出显示 ID、名称、Base URL、可选模型列表地址、认证方式与默认模型，不含 Key。
+
+### `edit --provider <ID> [--name <NAME>] [--base-url <URL>] [--auth <bearer|api_key>] [--models <LIST>] [--default-model <MODEL>] [--models-url <URL>] [key] [--json]`
+
+- 修改任一子集字段；省略的字段保持原值（省略任何 Key 选项时保留原 Key）。`--models-url ""` 或 `--models-url=` 清空可选模型列表地址。
+- 校验规则、Key 输入方式、单写者锁以及与 Claude 配置/guard 的隔离与 `add` 相同；只有全部校验通过且落盘成功后才生效，失败时库保持不变。
+- 修改 Provider 不存在或指向隐藏自动导入快照时返回 `PROVIDER_NOT_FOUND`（退出码 2）；至少需要一个字段选项。
+- `--json` 形状与 `add` 相同，`command` 为 `edit`。
+
+### `remove --provider <ID> [--json]`
+
+- 删除一个**可见**供应商（隐藏自动导入快照不可作为目标，返回 `PROVIDER_NOT_FOUND`）；不存在的 ID 同样返回 `PROVIDER_NOT_FOUND`。
+- 与 GUI 删除一致：只从供应商库移除该条记录；已有 `history` / `pending` 切换记录保持原样（完整性校验不要求历史引用的供应商仍存在，验证通过），不修改 Claude 配置、不运行 guard。
+- `--json` 输出：`{"ok":true,"schema":1,"command":"remove","provider_id":2,"name":"Work"}`。
+
+## models / check 契约
+
+### `models --provider <ID> [--json]`
+
+- 读取供应商库中的可见供应商（不读写 Claude 配置、不运行 guard；在单写者锁下读取），按与 GUI「拉取模型列表」相同的规则发起请求：
+  - 未设置 `models_url`：`GET {base_url}/v1/models?limit=1000`，带 `anthropic-version: 2023-06-01`、`Accept: application/json` 与按 `auth` 发送的 `Authorization: Bearer <key>` 或 `x-api-key: <key>`；按 Anthropic `has_more` + `last_id` 分页（最多 20 页、5000 个模型，重复游标即停）。
+  - 设置了 `models_url`（OpenAI 兼容）：单次 `GET {models_url}/models`，只带 `Accept: application/json` 与 `Authorization: Bearer <key>`，不发送 `anthropic-version` 或 `x-api-key`。
+  - 响应上限 1 MiB，不跟随重定向（避免把认证头带到别的地址），总超时 15 秒；解析代码与 GUI/WinHTTP 共用。
+- 成功时 stdout 为人读的一行一个模型 ID；`--json` 输出：
+
+```json
+{"ok":true,"schema":1,"command":"models","provider_id":2,"provider_name":"Work","models":["claude-opus-5-5","claude-sonnet-5-5"]}
+```
+
+  服务端返回合法空列表（HTTP 200 且 `data: []`）视为成功，`models` 为空数组（人读输出 `No models returned.`）。
+- 错误统一映射为结构化错误码（不回显响应正文或 Key）：`AUTH_FAILED`（HTTP 401/403）、`HTTP_ERROR`（其他非 200 状态；429 与 5xx `retryable:true`，其余 `false`）、`NETWORK_ERROR`（连接/DNS/TLS 失败，`retryable:true`）、`TIMEOUT`（`retryable:true`）、`PROTOCOL_ERROR`（非法 JSON、结构不符、超过 1 MiB 或分页异常）、`INVALID_PROVIDER`（保存的地址/Key 未通过发送前校验）。退出码：`INVALID_PROVIDER` 为 2，其余在线错误为 5。
+
+### `check --provider <ID> [--model <MODEL>] [--json]`
+
+- 与 GUI「测试所选 Key」同一探测：向 `{base_url}/v1/messages` 发送一条最小 Anthropic Messages 请求（`max_tokens: 32`、单条 `hi`、`stream: false`），使用供应商的认证方式与 Key。默认使用供应商默认模型（`models[0]`）；指定 `--model` 时必须是该供应商已保存的模型，否则返回 `MODEL_NOT_FOUND`（退出码 2）。
+- 成功（HTTP 200 且响应为合法 Anthropic message 对象且 `content` 非空）输出：
+
+```json
+{"ok":true,"schema":1,"command":"check","provider_id":2,"provider_name":"Work","model":"claude-opus-5-5","usable":true,"http_status":200,"elapsed_ms":412,"summary":"Key 可用：模型已正常回应（HTTP 200，412 ms）"}
+```
+
+  人读输出为 `Key usable: ...` 与摘要。失败按与 `models` 相同的错误码映射（`AUTH_FAILED` / `HTTP_ERROR` / `NETWORK_ERROR` / `TIMEOUT` / `PROTOCOL_ERROR` / `INVALID_PROVIDER`），摘要与错误信息均为固定中文模板，绝不包含 Key、请求头或响应正文。
 
 ## export / import 契约
 
@@ -106,11 +182,11 @@ ClaudeSwitchCli providers --json
 
 ### 安全提示
 
-导出文件是明文 JSON，包含所有可见供应商的完整 Key/Token；`state.dat` 在 Linux 上同样按约定为明文 JSON（0600）。请限制文件权限与备份范围。CLI 的 stdout、stderr、日志与错误信息仍然严格不回显 Key；导入错误也不会回显文件里的 Key 内容。
+导出文件是明文 JSON，包含所有可见供应商的完整 Key/Token；`state.dat` 在 Linux 上同样按约定为明文 JSON（0600）。请限制文件权限与备份范围。CLI 的 stdout、stderr、日志与错误信息仍然严格不回显 Key；导入错误和 Key 输入错误也不会回显文件里的 Key 内容。
 
 ## Linux 支持
 
-Linux 只构建控制台 CLI（GUI、Win32 剪贴板、WinHTTP 网络检测与 Win32 guard 仍仅 Windows）：
+Linux 只构建控制台 CLI（GUI、Win32 剪贴板与 Win32 guard 仍仅 Windows）：
 
 ```bash
 cargo build --release --locked --bin ClaudeSwitchCli
@@ -126,25 +202,28 @@ cargo build --release --locked --bin ClaudeSwitchCli
   - `claude-switch.lock`：单写者锁文件。
 - 单写者锁：对数据目录下的 `claude-switch.lock` 做非阻塞 `flock(LOCK_EX | LOCK_NB)`；被占用时与 Windows 一样返回 `APP_BUSY`（退出码 3）。Linux 没有 GUI 进程。
 - 会话 guard：扫描 `/proc` 识别 Claude Code CLI 进程（`claude`，以及命令行含 `@anthropic-ai/claude-code` 的 `node`/`bun`；排除 Claude Desktop 路径/名称），发现进程后运行 `claude agents --json`。判定语义与 Windows 相同：每个检测到的 PID 都必须明确为 `idle`；探测失败、超时、输出异常、缺少 PID 或非 `idle` 都返回 `CLAUDE_BUSY`（退出码 3）。
+- 在线检测（`models` / `check`）：Linux 通过 `ureq` + `rustls`（`ring` 加密后端、内置 `webpki-roots`）实现 HTTPS，执行正常证书校验，不 shell 出 curl；不跟随重定向，回环/局域网私有地址直连且不使用环境代理，其余地址沿用环境代理设置；URL 推导、请求头、超时（15 秒）、1 MiB 响应上限与响应解析和 Windows WinHTTP 路径共用同一套代码。Windows 仍使用原有 WinHTTP 实现。
 
 ## 退出码与错误码
 
 |退出码|意义|
 |---|---|
-|0|成功；apply 的 already active 也算成功|
-|2|命令行用法错误、供应商或模型不存在、导入输入错误（`USAGE` / `PROVIDER_NOT_FOUND` / `MODEL_NOT_FOUND` / `INPUT_NOT_FOUND` / `INVALID_JSON`）|
+|0|成功；apply 的 already active、add/edit/remove/models/check 成功都算成功|
+|2|命令行用法错误、输入错误、供应商或模型不存在、供应商字段校验失败（`USAGE` / `PROVIDER_NOT_FOUND` / `MODEL_NOT_FOUND` / `INPUT_NOT_FOUND` / `INVALID_JSON` / `INVALID_PROVIDER` / `KEY_INPUT_ERROR`）|
 |3|可重试的占用：GUI/另一 CLI 在用（`APP_BUSY`）；Claude 会话活动或状态无法确认（`CLAUDE_BUSY`）|
 |4|被阻止、不要原样重试：`PENDING_WRITE`、`NOTHING_TO_UNDO`、`UNDO_BLOCKED`、`EXPORT_EXISTS`（导出目标已存在且未加 `--force`）|
-|5|执行失败：`APPLY_FAILED`、`STATE_ERROR`、`LOCK_FAILED`、`EXPORT_FAILED`、`IMPORT_FAILED`；或 `PARTIAL_WRITE` / `PARTIAL_UNDO`，表示 Claude 已写但本地历史异常，勿盲目重试，先开 GUI 核对恢复|
+|5|执行失败：`APPLY_FAILED`、`STATE_ERROR`、`LOCK_FAILED`、`EXPORT_FAILED`、`IMPORT_FAILED`；在线检测/模型拉取失败 `NETWORK_ERROR`、`TIMEOUT`、`AUTH_FAILED`、`HTTP_ERROR`、`PROTOCOL_ERROR`；或 `PARTIAL_WRITE` / `PARTIAL_UNDO`，表示 Claude 已写但本地历史异常，勿盲目重试，先开 GUI 核对恢复|
 
 错误码明细：
 
 |错误码|退出码|触发条件|
 |---|---|---|
-|`USAGE`|2|参数错误、未知命令/选项（不回显未知参数）|
-|`PROVIDER_NOT_FOUND` / `MODEL_NOT_FOUND`|2|apply 指定的供应商/模型不存在|
-|`INPUT_NOT_FOUND`|2|`import --in` 指定的文件不存在|
+|`USAGE`|2|参数错误、未知命令/选项、缺少必填选项（不回显未知参数或 Key）|
+|`PROVIDER_NOT_FOUND` / `MODEL_NOT_FOUND`|2|指定的供应商（含隐藏自动导入快照）或模型不存在，或 `check --model` 不在该供应商模型列表中|
+|`INPUT_NOT_FOUND`|2|`import --in` 或 `--key-file` 指定的文件不存在|
+|`KEY_INPUT_ERROR`|2|Key 文件/标准输入不可读、不是普通文件、不是 UTF-8 或超过 64 KiB|
 |`INVALID_JSON`|2|导入文件不是合法 JSON、schema 不受支持、包含未知字段或供应商字段校验失败|
+|`INVALID_PROVIDER`|2|`add` / `edit` 字段未通过与 GUI 相同的校验（URL 规范化、至少一个模型、默认模型必须在模型列表中等），或在线请求发送前校验失败；库与 Claude 配置均不变|
 |`APP_BUSY`|3|单写者锁被 GUI 或另一 CLI 占用（Windows 命名互斥体 / Linux flock），可重试|
 |`CLAUDE_BUSY`|3|检测到活动 Claude 会话，或扫描/`claude agents --json` 无法确认空闲，可重试|
 |`PENDING_WRITE`|4|存在未解决的中断写入，apply/undo 被阻止|
@@ -153,6 +232,11 @@ cargo build --release --locked --bin ClaudeSwitchCli
 |`EXPORT_EXISTS`|4|`export --out` 目标已存在且未提供 `--force`，未写入任何内容|
 |`APPLY_FAILED` / `STATE_ERROR` / `LOCK_FAILED`|5|应用失败、本地数据读写失败、单写者锁创建/flock 失败|
 |`EXPORT_FAILED` / `IMPORT_FAILED`|5|导出写入目标失败、导入文件读取或合并保存失败|
+|`AUTH_FAILED`|5|在线请求返回 HTTP 401/403（Key 无效或无权访问），不可重试|
+|`HTTP_ERROR`|5|在线请求返回其他非 200 状态；429 与 5xx `retryable:true`，其余 `false`|
+|`NETWORK_ERROR`|5|连接失败、DNS 错误或 TLS 校验失败，可重试|
+|`TIMEOUT`|5|在线请求在 15 秒总预算内未完成，可重试|
+|`PROTOCOL_ERROR`|5|在线响应不是合法 JSON/预期结构、超过 1 MiB、分页异常或空模型列表中的非法项|
 |`PARTIAL_WRITE` / `PARTIAL_UNDO`|5|Claude 配置已改动但本地历史异常，先核对再处理|
 
 失败形状：
@@ -166,14 +250,17 @@ cargo build --release --locked --bin ClaudeSwitchCli
 ## 单写者与限制
 
 - CLI 与 GUI 争用同一个单写者锁：Windows 上是会话级命名互斥体（GUI 开着时 CLI 立即返回 `APP_BUSY`，GUI 不会启动第二条写入路径）；Linux 上是数据目录锁文件上的非阻塞 `flock`。当前不做 GUI IPC、不自动关闭 GUI。
+- `add` / `edit` / `remove` / `import` / `export` 在单写者锁下只读写本工具供应商库：不读取或写入 Claude 的 `settings.json`、不自动导入 Claude 配置、不运行会话 guard。`models` / `check` 同样只读供应商库并发起在线探测，不修改 Claude 配置与供应商库。
 - Windows 供应商库由 DPAPI（CurrentUser）加密；Linux 上为 `0600` 明文 JSON（无 DPAPI）。`export`/`import` 在两端使用同一明文 JSON 格式，可用于跨平台迁移。
 - `apply/undo` 与 GUI 一样做两次 guard 检查，只有所有运行中的 Claude Code CLI 会话明确空闲才写入。调用方本身就是活动 Claude 会话时会被拒绝，这是安全边界。
-- `import` 不运行 guard、不读写 Claude 配置；它只合并本工具自己的供应商库。`export` 同样只读取供应商库。
-- 每次调用只输出最终结构化结果，不打印进度动画或冗长日志；内部仍写原有脱敏日志。
+- `add/edit/remove` 的名称唯一性策略与 GUI 相同（不强制唯一）；`import` 的去重/改名规则仅用于导入。
+- 每次调用只输出最终结构化结果，不打印进度动画或冗长日志；内部仍写原有脱敏日志（日志不含 Key）。
 
 ## 验证
 
 - 库单测通过注入空闲/忙碌 guard，在临时目录验证真实 `AppService` 落盘：apply → providers `current` → 幂等重复 apply → undo → 再 undo，以及部分写入错误映射、输出不含假 Key。
-- `tests/cli_acceptance.rs` 真实启动 `ClaudeSwitchCli`：在合成 profile/vault 验证 `providers --json`、人读表格、错误码、单写者锁 `APP_BUSY`，以及真实进程 export → 删除 state.dat → import → providers 的完整往返、0600 权限、重复跳过与不触碰损坏的 settings.json。
+- CLI 单测覆盖：`add`（`--key-file`、`--key`、默认模型重排）→ `providers` → `edit`（子集修改、换 Key、清空 `models_url`）→ `remove`；所有校验失败（URL、`/v1`、模型列表、默认模型、空 Key、Key 文件缺失/目录/含控制字符、重复 Key 来源）均保持库与 Claude 配置不变且不回显 Key；隐藏自动导入快照对 edit/remove/models/check 均返回 `PROVIDER_NOT_FOUND`；删除后含 history/pending 引用的库仍通过完整性校验。
+- CLI 在线单测使用测试进程内启动的本地回环 `TcpListener` mock：覆盖 `models` 成功（Anthropic 与 OpenAI 兼容自定义地址、请求头/路径）、401 → `AUTH_FAILED`、非法 JSON → `PROTOCOL_ERROR`、HTTP 500 → `HTTP_ERROR`、连接被拒绝 → `NETWORK_ERROR`；`check` 成功（`POST /v1/messages`、默认模型与 `--model`、请求体）、401、畸形响应、连接被拒绝；超时映射由 `netcheck` 已有的回环短超时用例覆盖（Linux 上同一批 netcheck 测试会真实走 ureq 传输）。
+- `tests/cli_acceptance.rs` 真实启动 `ClaudeSwitchCli`：在合成 profile/vault 验证 `providers --json`、人读表格、错误码、单写者锁 `APP_BUSY`、真实进程 export → 删除 state.dat → import → providers 往返、0600 权限、重复跳过与不触碰损坏的 settings.json；并验证 `add --key-stdin` / `--key-file -` 管道 Key、edit/remove、锁占用时 add/edit/remove 均返回 `APP_BUSY`，以及真实进程经回环 mock 执行 `models` / `check` 与连接拒绝映射。
 - Linux 专项测试覆盖：`HOME`/`XDG_DATA_HOME` 默认路径、`state.dat` 明文模式 0600 与完整性校验、flock 占用/释放、伪 `/proc` 目录的确定性 guard 进程扫描与探测语义、日志本地时间格式。
-- `cargo test --locked` 在 Linux 上全部通过（无 ignored 用例）；Windows GUI 测试仍保留并仅在 Windows 编译。
+- TLS 说明：测试不访问真实外网，也不启动本地 TLS 服务；HTTPS 证书校验依赖 `rustls` + `webpki-roots` 的默认校验链（`ring` 后端），仅验证了 HTTPS 传输代码编译与 Linux 回环 HTTP 路径行为；未在自动化测试中验证真实证书链握手。`cargo test --locked` 在 Linux 上无 ignored 用例；Windows GUI 测试仍保留并仅在 Windows 编译。
