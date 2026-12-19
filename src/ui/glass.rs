@@ -13,28 +13,31 @@
 //!    | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`，owner 为主窗口），用 `UpdateLayeredWindow` 画在
 //!    主窗口外侧 `margin` 像素宽的环里：圆角矩形 SDF 的逐像素抗锯齿外沿、向内 `rim` 像素的
 //!    玻璃亮边、向外 `margin` 像素的柔和投影。
-//! 3. **圆角裁剪**：主窗口自己用 `SetWindowRgn` 裁成内缩 `rim` 像素的圆角矩形。系统区域只能
-//!    给出 GDI 硬边，所以把硬边放在霜面颜色连续的位置（圆角边缘再向内 `rim` 像素），真正
-//!    的锯齿过渡全部交给分层窗口的预乘 alpha 合成。
+//! 3. **圆角裁剪**：主窗口用 `SetWindowRgn` 裁成圆角区域。系统区域只能给出硬边像素，因此
+//!    区域只保留「整个像素方格都在圆角 SDF 轮廓内」的像素（圆角弧段逐像素内缩约 1 物理
+//!    像素，直边仍保留最外一行/列），轮廓上的抗锯齿过渡完全交给分层窗口的预乘 alpha 合成，
+//!    主窗口的不透明霜面不会从圆角处探出；区域以整数网格多边形提交，不依赖 GDI 圆弧近似。
 //! 4. **最大化**：去掉窗口区域并隐藏外壳层，让内容方形铺满工作区（`WM_GETMINMAXINFO` 负责
 //!    把最大化矩形限制在显示器工作区，不遮住任务栏）；还原时重新裁切并显示外壳。
 //!
-//! 纯计算部分（[`rounded_rect_sdf`]、[`paint_halo_pixels`]、[`Frost::render`]、[`metrics_for`]）
-//! 不接触 Win32，单元测试可以直接调用。
+//! 纯计算部分（[`rounded_rect_sdf`]、[`paint_halo_pixels`]、[`Frost::render`]、[`metrics_for`]、
+//! 以及 `claude_switch::window_shape` 里的圆角区域计算）不接触 Win32，单元测试可以直接调用。
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
 use super::paint::Canvas;
+use claude_switch::window_shape::rounded_region_polygon;
+pub use claude_switch::window_shape::{Metrics, metrics_for, rounded_rect_sdf};
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SIZE};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
     DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, CreateRoundRectRgn, DeleteDC, DeleteObject, GetDC,
-    ReleaseDC, SelectObject, SetWindowRgn, AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, CreatePolygonRgn, DeleteDC, DeleteObject, GetDC,
+    ReleaseDC, SelectObject, SetWindowRgn, AC_SRC_ALPHA, AC_SRC_OVER, ALTERNATE, BI_RGB, BITMAPINFO,
     BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, RGBQUAD, SRCCOPY,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -60,62 +63,6 @@ pub const FROST_MIX: f32 = 0.90;
 const SNAP_CELL: i32 = 10;
 /// 三轮盒式模糊的半径（格）。5 格 ≈ 50px 盒宽，三轮后的等效高斯标准差约 5.5 格 ≈ 55px。
 const SNAP_BLUR_RADIUS: usize = 5;
-
-/// 外壳（亮沿、投影、圆角）随有效缩放换算出来的物理像素参数。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Metrics {
-    /// 主窗口外侧留出的物理像素环宽（容纳投影）。
-    pub margin: i32,
-    /// 玻璃外轮廓的圆角半径（物理像素）。
-    pub radius: i32,
-    /// 主窗口相对玻璃外轮廓内缩的物理像素；这一段由 [`Glass`] 画成玻璃亮沿。
-    pub rim: i32,
-    /// 投影衰减尺度（物理像素）。
-    pub sigma: f32,
-    /// 投影峰值 alpha（0..1）。
-    pub shadow: f32,
-    /// 投影可见外延（物理像素）；`margin = ceil(extend) + 2`。
-    pub extend: f32,
-}
-
-/// 由有效缩放（物理像素 / 逻辑像素）计算外壳参数。
-///
-/// 逻辑值：圆角 18、亮沿 2、投影 σ=8（3σ 外延 + 2px 余量）。
-pub fn metrics_for(scale: f32) -> Metrics {
-    let s = if scale.is_finite() && scale > 0.0 {
-        scale
-    } else {
-        1.0
-    };
-    let sigma = 8.0 * s;
-    let extend = sigma * 3.0;
-    Metrics {
-        margin: extend.ceil() as i32 + 2,
-        radius: (18.0 * s).round().max(8.0) as i32,
-        rim: (2.0 * s).round().max(2.0) as i32,
-        sigma,
-        shadow: 0.30,
-        extend,
-    }
-}
-
-/// 圆角矩形的有符号距离：`< 0` 在内部，`> 0` 在外部，单位物理像素。
-/// 坐标 `(px, py)` 以矩形左上角为原点。`r` 会被夹到 `[0, min(w,h)/2]`。
-pub fn rounded_rect_sdf(px: f32, py: f32, w: f32, h: f32, r: f32) -> f32 {
-    if w <= 0.0 || h <= 0.0 {
-        return f32::MAX;
-    }
-    let r = r.clamp(0.0, 0.5 * w.min(h));
-    let hx = w * 0.5 - r;
-    let hy = h * 0.5 - r;
-    let dx = (px - w * 0.5).abs() - hx;
-    let dy = (py - h * 0.5).abs() - hy;
-    if dx > 0.0 && dy > 0.0 {
-        (dx * dx + dy * dy).sqrt() - r
-    } else {
-        dx.max(dy) - r
-    }
-}
 
 fn clamp01(v: f32) -> f32 {
     v.clamp(0.0, 1.0)
@@ -562,19 +509,25 @@ pub fn disable_system_frame(hwnd: HWND) {
     }
 }
 
-/// 给主窗口设置与可见玻璃外轮廓重合的圆角区域；参数过小时回退为无区域。
+/// 给主窗口设置圆角裁剪区域；窗口过小/退化时回退为无区域。
 ///
 /// 早期版本把主窗口区域向内缩 `rim` 像素，由 halo 补画那圈亮沿。那样鼠标落在可见
 /// 玻璃边缘（亮沿）时实际点在窗口区域之外，鼠标消息直接穿透到桌面，缩放热区形同虚设。
-/// 现在区域覆盖整个圆角玻璃外形，亮沿仍由上层 [`Glass`] 叠加。
+/// 后来把区域放大到与 SDF 外轮廓同半径（`CreateRoundRectRgn`），但 GDI 硬边光栅化与
+/// halo 的逐像素抗锯齿在圆角处不一致：被保留的像素方格最多探出 AA 轮廓约 0.6 物理像素
+/// （45° 附近最明显），主窗口的不透明霜面从 `alpha < 1` 的轮廓像素下透出，四角出现
+/// 白色尖刺。现在由 [`rounded_region_polygon`] 计算逐像素内缩后的整数网格多边形：
+/// 只有整个像素方格都在 SDF 轮廓内的像素才保留，圆角弧段仅内缩约 1 物理像素（无大死区），
+/// 直边仍保留最外一行/列像素，缩放热区与可见边缘点击行为保持不变。多边形边界全部落在
+/// 整数网格线上、不经过像素中心，GDI 填充结果完全确定。
 unsafe fn apply_round_region(hwnd: HWND, width: i32, height: i32, m: &Metrics, redraw: bool) {
     let redraw = redraw as i32;
-    if width <= 2 || height <= 2 {
+    let Some(poly) = rounded_region_polygon(width, height, m) else {
         SetWindowRgn(hwnd, null_mut(), redraw);
         return;
-    }
-    let r = m.radius.min(width).min(height).max(1);
-    let rgn = CreateRoundRectRgn(0, 0, width, height, 2 * r, 2 * r);
+    };
+    let pts: Vec<POINT> = poly.into_iter().map(|(x, y)| POINT { x, y }).collect();
+    let rgn = CreatePolygonRgn(pts.as_ptr(), pts.len() as i32, ALTERNATE);
     if rgn.is_null() {
         SetWindowRgn(hwnd, null_mut(), redraw);
         return;

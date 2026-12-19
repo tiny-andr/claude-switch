@@ -1322,26 +1322,12 @@ fn paint_apply_button(c: &mut Canvas, vm: &MainVm, g: &MainGeometry, d_bg: u32) 
 }
 
 fn paint_apply_idle(c: &mut Canvas, vm: &MainVm, r: Rect, d_bg: u32) {
-    // 设计稿：checking || !hasProvider || !hasModel 时应用按钮禁用（透明 .42、无柔影）。
+    // 设计稿：checking || !hasProvider || !hasModel 时应用按钮禁用（透明 .42）。
     let disabled = !vm.enabled.apply || vm.checking;
     let pressed = !disabled && vm.pressed == Some(Hit::Apply);
     let hover = !disabled && vm.hover == Some(Hit::Apply);
     let focused = vm.focus == Some(Focus::Apply);
     let radius = 16.0f32;
-    let op = if disabled { 0.42f32 } else { 1.0f32 };
-
-    // accent 柔影（禁用时随整体透明度衰减）。
-    for &(dy, inset, a) in &[(6.0, 6.0, 26u8), (11.0, 10.0, 18), (16.0, 14.0, 10)] {
-        if disabled {
-            break;
-        }
-        let af = (a as f32 * op).round().clamp(0.0, 255.0) as u8;
-        if af == 0 {
-            continue;
-        }
-        let s = Rect::new(r.x + inset, r.y + dy, r.w - 2.0 * inset, r.h);
-        c.fill_round_rect(s, (radius - inset * 0.25).max(8.0), argb(af, ACCENT));
-    }
 
     let bg = if disabled {
         apply_opacity(ACCENT, d_bg, 0.42)
@@ -1381,11 +1367,6 @@ fn paint_apply_idle(c: &mut Canvas, vm: &MainVm, r: Rect, d_bg: u32) {
 fn paint_apply_progress(c: &mut Canvas, r: Rect, progress: f32, sheen: f32) {
     let radius = 16.0f32;
     let p = if progress.is_finite() { progress.clamp(0.0, 1.0) } else { 0.0 };
-    // 与主按钮同源的柔和落影，让“深色轨道”仍像同一枚按钮而不是一条普通进度条。
-    for &(dy, inset, a) in &[(6.0, 6.0, 22u8), (11.0, 10.0, 15), (16.0, 14.0, 8)] {
-        let s = Rect::new(r.x + inset, r.y + dy, r.w - 2.0 * inset, r.h);
-        c.fill_round_rect(s, (radius - inset * 0.25).max(8.0), argb(a, ACCENT));
-    }
     c.fill_round_rect(r, radius, APPLY_TRACK_DARK);
 
     c.push_round_clip(r, radius);
@@ -1461,10 +1442,6 @@ fn paint_apply_progress(c: &mut Canvas, r: Rect, progress: f32, sheen: f32) {
 /// 应用成功的最终反馈：整枚按钮变为绿色，保留温和的绿色落影与白色勾选 +「应用成功」。
 fn paint_apply_success(c: &mut Canvas, r: Rect) {
     let radius = 16.0f32;
-    for &(dy, inset, a) in &[(6.0, 6.0, 26u8), (11.0, 10.0, 18), (16.0, 14.0, 10)] {
-        let s = Rect::new(r.x + inset, r.y + dy, r.w - 2.0 * inset, r.h);
-        c.fill_round_rect(s, (radius - inset * 0.25).max(8.0), argb(a, SUCCESS_BTN));
-    }
     c.fill_round_rect(r, radius, SUCCESS_BTN);
 
     let f = Font::new(Family::Body, 14.0, Weight::Medium);
