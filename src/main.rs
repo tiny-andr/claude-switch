@@ -6,18 +6,22 @@ mod clipboard;
 mod ui;
 
 #[cfg(windows)]
+use claude_switch::i18n::{self, t, tf};
+#[cfg(windows)]
 use claude_switch::instance;
 
 #[cfg(windows)]
 fn main() {
+    // 语言必须在任何首帧/错误弹窗之前确定（prefs.json → 系统 UI 语言）。
+    let _ = i18n::init_default_language();
     // 锁必须覆盖整个 UI 生命周期，且在其他初始化之前获取。
     let _instance = match instance::InstanceGuard::acquire() {
         Ok(guard) => guard,
         Err(instance::InstanceError::AlreadyRunning) => {
             if !instance::activate_existing_window() {
                 show_message(
-                    "另一个 ClaudeSwitch 窗口或 ClaudeSwitchCli 命令正在运行，请等待其完成后重试。",
-                    "Claude 模型切换器",
+                    t("start.already_running"),
+                    t("app.title"),
                     windows_sys::Win32::UI::WindowsAndMessaging::MB_OK
                         | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION,
                 );
@@ -25,9 +29,10 @@ fn main() {
             return;
         }
         Err(err) => {
+            let detail = err.to_string();
             show_message(
-                &format!("Claude 模型切换器无法启动：\n无法创建程序运行锁（{err}）"),
-                "Claude 模型切换器",
+                &tf("err.lock_failed", &[("err", detail.as_str())]),
+                t("app.title"),
                 windows_sys::Win32::UI::WindowsAndMessaging::MB_OK
                     | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
             );
@@ -36,8 +41,8 @@ fn main() {
     };
     if let Err(err) = ui::run_ui() {
         show_message(
-            &format!("Claude 模型切换器无法启动：\n{err}"),
-            "Claude 模型切换器",
+            &tf("err.start_failed", &[("err", err.as_str())]),
+            t("app.title"),
             windows_sys::Win32::UI::WindowsAndMessaging::MB_OK
                 | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
         );

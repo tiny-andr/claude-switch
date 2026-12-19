@@ -43,6 +43,7 @@
 #![allow(dead_code)]
 
 use super::theme::Rect;
+use claude_switch::i18n::{self, Lang};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -388,7 +389,8 @@ impl PathGuard {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct FontKey {
-    family: Family,
+    /// Resolved GDI face name (includes the locale-dependent Body family).
+    face: &'static str,
     height_px: i32,
     weight: Weight,
     italic: bool,
@@ -436,13 +438,19 @@ fn gdi_weight(weight: Weight) -> i32 {
     }
 }
 
-#[inline]
-fn face_name(family: Family) -> &'static str {
+/// Resolve a logical family to a GDI face name for the given locale. Display
+/// (Georgia) and Mono (Consolas) are unchanged; Body follows the active language.
+pub fn face_name_for(family: Family, lang: Lang) -> &'static str {
     match family {
         Family::Display => "Georgia",
-        Family::Body => "Microsoft YaHei UI",
+        Family::Body => i18n::body_font_family(lang),
         Family::Mono => "Consolas",
     }
+}
+
+#[inline]
+fn face_name(family: Family) -> &'static str {
+    face_name_for(family, i18n::current_lang())
 }
 
 /// Display 字体遇到 CJK（U+2E80 及以上）整段改用 Body 族，避免宋体回退。
@@ -455,7 +463,7 @@ fn resolve_family(family: Family, text: &str) -> Family {
 }
 
 fn create_cached_font(hdc: HDC, key: FontKey) -> Option<CachedFont> {
-    let face: Vec<u16> = face_name(key.family).encode_utf16().chain(std::iter::once(0)).collect();
+    let face: Vec<u16> = key.face.encode_utf16().chain(std::iter::once(0)).collect();
     let hfont = unsafe {
         CreateFontW(
             -key.height_px,
@@ -500,7 +508,7 @@ fn create_cached_font(hdc: HDC, key: FontKey) -> Option<CachedFont> {
 fn cached_font(hdc: HDC, font: Font, family: Family, scale: f32) -> Option<CachedFont> {
     let height_px = ((font.px() * scale).round() as i32).max(1);
     let key = FontKey {
-        family,
+        face: face_name(family),
         height_px,
         weight: font.weight,
         italic: font.italic,
@@ -2098,7 +2106,7 @@ mod tests {
             let cf = cached_font(c.dib.hdc, f, Family::Body, 1.0).expect("font cached");
             let lf = logfont_of(cf.hfont);
             assert_eq!(lf.lfWeight, expected, "weight {w:?}");
-            assert_eq!(face_of(&lf), "Microsoft YaHei UI");
+            assert_eq!(face_of(&lf), i18n::body_font_family(i18n::current_lang()));
             assert_eq!(lf.lfHeight, -18);
             assert_eq!(lf.lfItalic, 0);
         }
@@ -2112,7 +2120,7 @@ mod tests {
         assert_eq!(resolve_family(Family::Mono, "咖啡"), Family::Mono);
         let cf = cached_font(c.dib.hdc, Font::new(Family::Display, 20.0, Weight::Bold), Family::Body, 1.0).unwrap();
         let lf = logfont_of(cf.hfont);
-        assert_eq!(face_of(&lf), "Microsoft YaHei UI");
+        assert_eq!(face_of(&lf), i18n::body_font_family(i18n::current_lang()));
         assert_eq!(lf.lfWeight, 700);
         let cf = cached_font(c.dib.hdc, Font::new(Family::Mono, 13.0, Weight::Regular), Family::Mono, 1.0).unwrap();
         assert_eq!(face_of(&logfont_of(cf.hfont)), "Consolas");
@@ -2123,7 +2131,8 @@ mod tests {
         assert_eq!(lf.lfItalic, 1);
         assert_eq!(lf.lfWeight, 400);
         assert_eq!(lf.lfHeight, -(14.5f32 * 1.5).round() as i32);
-        assert_eq!(lf.lfFaceName[..13], [77, 105, 99, 114, 111, 115, 111, 102, 116, 32, 89, 97, 72][..], "face wide chars");
+        let body_face: Vec<u16> = i18n::body_font_family(i18n::current_lang()).encode_utf16().collect();
+        assert_eq!(&lf.lfFaceName[..body_face.len()], &body_face[..], "face wide chars");
     }
 
     #[test]

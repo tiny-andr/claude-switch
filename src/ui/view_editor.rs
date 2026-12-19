@@ -20,6 +20,7 @@ use super::paint::{Canvas, Family, Font, HAlign, VAlign, Weight};
 use super::theme::*;
 use super::view::*;
 use super::view_common::*;
+use claude_switch::i18n::t;
 
 /// 输入框（原生 EDIT 下方）的填充色：`color-mix(in oklab, var(--bg) 48%, var(--surface))`。
 /// 控制器在 `WM_CTLCOLOREDIT` 返回的底色必须与它一致（约 `#FDF9F3`）。
@@ -30,39 +31,17 @@ pub const INPUT_BG: u32 = mix(BG, SURFACE, 122);
 /// 多行 `.textarea { padding: 11px 14px }`，另加 1px 边框即文字起点相对外框 15px）。
 pub const INPUT_RADIUS: f32 = 13.0;
 
-const EYEBROW_TEXT: &str = "供应商与模型";
-const EYEBROW_PILL: &str = "资料编辑";
-
 const SECTION_NUMS: [&str; 3] = ["01", "02", "03"];
-const SECTION_TITLES: [&str; 3] = ["连接信息", "认证凭据", "模型目录"];
-const SECTION_DESCS: [&str; 3] = [
-    "给供应商起个名字，并填写 Claude Code 要访问的兼容地址。",
-    "按供应商的 Anthropic 兼容文档，选择认证方式并填写对应凭据。",
-    "手动维护，或从供应商接口拉取列表。第一行模型将作为该供应商的默认选择。",
+const SECTION_TITLE_KEYS: [&str; 3] = [
+    "editor.section1.title",
+    "editor.section2.title",
+    "editor.section3.title",
 ];
-
-const LABEL_NAME: &str = "供应商名称";
-const LABEL_URL: &str = "Base URL";
-const LABEL_MODELS_URL: &str = "模型列表地址（OpenAI 兼容，可选）";
-const LABEL_AUTH: &str = "认证方式";
-const LABEL_KEY: &str = "API Key";
-const LABEL_MODELS: &str = "模型 ID（每行一个；第一行为默认选择）";
-
-const AUTH_BEARER: &str = "Bearer 认证（AUTH_TOKEN）";
-const AUTH_API_KEY: &str = "API Key 认证（x-api-key）";
-
-const NAME_HINT: &str = "用于区分不同供应商，仅保存在本地。";
-const URL_HINT: &str = "勿以 /v1 结尾；Claude Code 会追加 /v1/messages。";
-const MODELS_URL_HINT: &str =
-    "可填基址（如 https://api.minimax.cn/v1）或完整 /v1/models；只用于本工具拉取模型目录，不会写入 Claude 配置。";
-
-const COPY_LABEL: &str = "复制 Key";
-const COPIED_LABEL: &str = "已复制";
-
-const FETCH_CAPTION: &str = "单次响应最多读取 1 MiB，最长等待 15 秒。";
-
-const BTN_CANCEL: &str = "取消";
-const BTN_SAVE: &str = "保存供应商";
+const SECTION_DESC_KEYS: [&str; 3] = [
+    "editor.section1.desc",
+    "editor.section2.desc",
+    "editor.section3.desc",
+];
 
 const CARD_RADIUS: f32 = 24.0;
 
@@ -244,13 +223,13 @@ fn paint_hero_copy(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
     let eb_x = x + 18.0 + 10.0;
     let eb_lh = c.line_height(eb_font);
     let eb_y = row_top + (row_h - eb_lh) / 2.0;
-    let eb_w = c.tracked_text(EYEBROW_TEXT, eb_x, eb_y, eb_font, on_dark(224), eb_track);
+    let eb_w = c.tracked_text(t("editor.eyebrow"), eb_x, eb_y, eb_font, on_dark(224), eb_track);
 
     // readonly-pill「资料编辑」：透明底、1px surface 24% 边、padding 2px 9px、全圆角、
     // 11px Medium / 行高 1.5 / 字距 .08em / surface 80%。与 eyebrow 文案间距 10 + 2(margin-left)。
     let pill_font = body(11.0, Weight::Medium);
     let pill_track = 11.0 * 0.08;
-    let pill_tw = tracked_width(c, EYEBROW_PILL, pill_font, pill_track);
+    let pill_tw = tracked_width(c, t("editor.eyebrow_pill"), pill_font, pill_track);
     let pill_line_h = 11.0 * 1.5;
     let pill_w = pill_tw + 9.0 * 2.0 + 1.0 * 2.0;
     let pill_h = pill_line_h + 2.0 * 2.0 + 1.0 * 2.0;
@@ -262,7 +241,7 @@ fn paint_hero_copy(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
     let pill_lh = c.line_height(pill_font);
     let pill_ty = pill_y + 1.0 + 2.0 + (pill_line_h - pill_lh) / 2.0;
     c.tracked_text(
-        EYEBROW_PILL,
+        t("editor.eyebrow_pill"),
         pill_x + 1.0 + 9.0,
         pill_ty,
         pill_font,
@@ -292,7 +271,7 @@ fn paint_hero_copy(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
     let lead_w = hero_lead_width(hero);
     let lead_lines = max_lines_for_height(hero.bottom() - g.lead_y, 21.6);
     c.paragraph(
-        EDITOR_LEAD,
+        editor_lead(),
         x,
         g.lead_y,
         lead_w,
@@ -352,7 +331,7 @@ fn draw_section_head(c: &mut Canvas, head: Rect, index: usize) {
     let h3_y = head.y + 20.5;
     let h3_r = Rect::new(head.x, h3_y, head.w, 23.8);
     c.text(
-        SECTION_TITLES[index],
+        t(SECTION_TITLE_KEYS[index]),
         h3_r,
         body(17.0, Weight::Semibold),
         FG,
@@ -369,7 +348,7 @@ fn draw_section_head(c: &mut Canvas, head: Rect, index: usize) {
     // 因此多出的这一行仍落在本节空白内，不会碰到下一节分隔线。
     let p_y = h3_y + 23.8 + 5.0;
     c.paragraph(
-        SECTION_DESCS[index],
+        t(SECTION_DESC_KEYS[index]),
         head.x,
         p_y,
         head.w,
@@ -440,34 +419,34 @@ fn paint_fields(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
     let focus = vm.focus;
 
     // ---- 01 连接信息 ----
-    draw_field_label(c, g.name_label, LABEL_NAME);
+    draw_field_label(c, g.name_label, t("editor.label.name"));
     draw_input_frame(c, g.name, INPUT_RADIUS, focus == Some(Focus::EditName));
-    draw_hint(c, g.name_hint, NAME_HINT, MUTED);
+    draw_hint(c, g.name_hint, t("editor.name.hint"), MUTED);
 
-    draw_field_label(c, g.url_label, LABEL_URL);
+    draw_field_label(c, g.url_label, t("field.base_url"));
     draw_input_frame(c, g.url, INPUT_RADIUS, focus == Some(Focus::EditUrl));
-    draw_hint(c, g.url_hint, URL_HINT, MUTED);
+    draw_hint(c, g.url_hint, t("editor.url.hint"), MUTED);
 
-    draw_field_label(c, g.models_url_label, LABEL_MODELS_URL);
+    draw_field_label(c, g.models_url_label, t("editor.label.models_url"));
     draw_input_frame(
         c,
         g.models_url,
         INPUT_RADIUS,
         focus == Some(Focus::EditModelsUrl),
     );
-    draw_hint(c, g.models_url_hint, MODELS_URL_HINT, MUTED);
+    draw_hint(c, g.models_url_hint, t("editor.models_url.hint"), MUTED);
 
     // ---- 02 认证凭据 ----
-    draw_field_label(c, g.auth_label, LABEL_AUTH);
+    draw_field_label(c, g.auth_label, t("field.auth_mode"));
     paint_auth_select(c, vm, g);
 
-    draw_field_label(c, g.key_label, LABEL_KEY);
+    draw_field_label(c, g.key_label, t("field.api_key"));
     paint_copy_button(c, vm, g);
     draw_input_frame(c, g.key, INPUT_RADIUS, focus == Some(Focus::EditKey));
     draw_hint(c, g.key_hint, &vm.key_hint, FG2);
 
     // ---- 03 模型目录 ----
-    draw_field_label(c, g.models_label, LABEL_MODELS);
+    draw_field_label(c, g.models_label, t("editor.label.models"));
     draw_input_frame(c, g.models, INPUT_RADIUS, focus == Some(Focus::EditModels));
 }
 
@@ -520,9 +499,9 @@ fn paint_auth_select(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
 
     // 文案由 vm.auth_index 决定；x + 14，右侧为 chevron 留 38px，单行省略。
     let label = if vm.auth_index == 0 {
-        AUTH_BEARER
+        t("auth.bearer")
     } else {
-        AUTH_API_KEY
+        t("auth.api_key")
     };
     let text_w = (r.w - 14.0 - 38.0).max(0.0);
     if text_w > 0.0 {
@@ -590,7 +569,7 @@ fn paint_copy_button(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
     c.fill_round_rect(r, 8.0, bg);
     c.stroke_round_rect(r, 8.0, border, 1.0);
 
-    let label = if vm.copied { COPIED_LABEL } else { COPY_LABEL };
+    let label = if vm.copied { t("btn.copied") } else { t("btn.copy_key") };
     let font = body(12.0, Weight::Medium);
     let tw = c.text_width(label, font);
     let icon = 14.0f32;
@@ -744,7 +723,7 @@ fn paint_models_aside(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
 /// `trim().is_empty()` 判定保持同一规则）。
 fn fetch_caption_text(vm: &EditorVm) -> &str {
     if vm.fetch_caption.trim().is_empty() {
-        FETCH_CAPTION
+        t("editor.fetch_caption_default")
     } else {
         vm.fetch_caption.as_str()
     }
@@ -805,7 +784,7 @@ fn paint_footer(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
         );
         let max_lines = max_lines_for_height(note.h, 19.2);
         c.paragraph(
-            EDITOR_NOTE,
+            editor_note(),
             note.x + 21.0,
             note.y,
             note.w - 21.0,
@@ -831,7 +810,7 @@ fn paint_footer(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
             cancel,
             ButtonStyle::Ghost,
             None,
-            BTN_CANCEL,
+            t("btn.cancel"),
             14.0,
             16.0,
             8.0,
@@ -855,7 +834,7 @@ fn paint_footer(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
             save,
             ButtonStyle::Primary,
             Some(Icon::Check),
-            BTN_SAVE,
+            t("btn.save_provider"),
             14.0,
             18.0,
             8.0,
@@ -873,12 +852,12 @@ mod tests {
     #[test]
     fn fetch_caption_empty_or_blank_falls_back_to_default() {
         let mut vm = EditorVm::default();
-        assert_eq!(fetch_caption_text(&vm), FETCH_CAPTION);
+        assert_eq!(fetch_caption_text(&vm), t("editor.fetch_caption_default"));
         for blank in ["   ", "\t", "\n", " \t\r\n "] {
             vm.fetch_caption = blank.to_string();
             assert_eq!(
                 fetch_caption_text(&vm),
-                FETCH_CAPTION,
+                t("editor.fetch_caption_default"),
                 "仅空白的 fetch_caption 必须回退默认说明：{blank:?}"
             );
         }
@@ -1178,7 +1157,7 @@ mod tests {
                 ));
             }
             let lead_need = c.measure_paragraph(
-                EDITOR_LEAD,
+                editor_lead(),
                 hero_lead_width(g.hero),
                 body(13.5, Weight::Regular),
                 21.6,
@@ -1195,7 +1174,7 @@ mod tests {
                 .enumerate()
             {
                 let need = c.measure_paragraph(
-                    SECTION_DESCS[i],
+                    t(SECTION_DESC_KEYS[i]),
                     head.w,
                     body(12.5, Weight::Regular),
                     20.625,
@@ -1209,9 +1188,9 @@ mod tests {
                 );
             }
             for (name, r, text) in [
-                ("name_hint", g.name_hint, NAME_HINT),
-                ("url_hint", g.url_hint, URL_HINT),
-                ("models_url_hint", g.models_url_hint, MODELS_URL_HINT),
+                ("name_hint", g.name_hint, t("editor.name.hint")),
+                ("url_hint", g.url_hint, t("editor.url.hint")),
+                ("models_url_hint", g.models_url_hint, t("editor.models_url.hint")),
                 ("key_hint", g.key_hint, vm.key_hint.as_str()),
             ] {
                 let need = c.measure_paragraph(text, r.w, body(12.0, Weight::Regular), 18.6);
@@ -1246,7 +1225,7 @@ mod tests {
             }
             let note = g.note;
             let note_need = c.measure_paragraph(
-                EDITOR_NOTE,
+                editor_note(),
                 note.w - 21.0,
                 body(12.0, Weight::Regular),
                 19.2,

@@ -33,6 +33,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::clipboard;
+use claude_switch::i18n::{self, t, tf, tnf, Lang};
 use claude_switch::instance::MAIN_WINDOW_CLASS;
 use claude_switch::guard;
 use claude_switch::model::{
@@ -102,10 +103,6 @@ const PAGE_EDIT: u8 = 1;
 const BASE_CLIENT_W: i32 = 1252;
 const BASE_CLIENT_H: i32 = 920;
 
-const EDIT_KEY_HINT_NEW: &str =
-    "必填：请粘贴 API Key；输入框为密码样式，不会显示明文。";
-const EDIT_KEY_HINT_EXISTING: &str = "留空保留现有 Key";
-
 const TIMER_CHECK_ID: usize = 1;
 const TIMER_FETCH_ID: usize = 2;
 const TIMER_COPY_ID: usize = 3;
@@ -124,11 +121,14 @@ const APPLY_SHEEN_PERIOD_S: f32 = 1.45;
 
 /// 应用失败弹窗的文案。会话保护拒绝时直接告诉用户发生了什么、下一步怎么办，
 /// 不再把 `claude agents --json` 之类的内部命令和长技术原因塞进弹窗。
-pub const APPLY_FAILED_TITLE: &str = "配置应用失败";
+pub fn apply_failed_title() -> &'static str {
+    t("modal.apply_failed.title")
+}
 /// 两行：第一行说明结果，第二行说明原因与下一步。换行放在逗号后，避免 Canvas 在
 /// 拉丁词 `claude` 中间折行（例如把 `clau` / `de` 拆开）影响可读性。
-pub const APPLY_SESSION_NOT_IDLE_MESSAGE: &str =
-    "未写入任何配置，\nclaude会话活动中，请中断或等待当前活动的claude会话。";
+pub fn apply_session_not_idle_message() -> &'static str {
+    t("modal.apply_failed.session_busy")
+}
 
 /// 根据错误类别给出弹窗 `(标题, 正文)`。
 /// 只有确认被会话保护检查拦下的失败才使用用户友好文案；其他失败保留真实原因，
@@ -136,10 +136,10 @@ pub const APPLY_SESSION_NOT_IDLE_MESSAGE: &str =
 fn apply_failure_copy(err: &ApplyError) -> (String, String) {
     match err.kind {
         ApplyErrorKind::SessionNotIdle => (
-            APPLY_FAILED_TITLE.to_string(),
-            APPLY_SESSION_NOT_IDLE_MESSAGE.to_string(),
+            apply_failed_title().to_string(),
+            apply_session_not_idle_message().to_string(),
         ),
-        ApplyErrorKind::Other => (APPLY_FAILED_TITLE.to_string(), err.message.clone()),
+        ApplyErrorKind::Other => (apply_failed_title().to_string(), err.message.clone()),
     }
 }
 
@@ -161,31 +161,23 @@ const WS_EX_TRANSPARENT: u32 = 0x00000020;
 const SS_NOPREFIX: u32 = 0x0080;
 const SS_CENTERIMAGE: u32 = 0x0200;
 
-// 占位符文案（docs/ui-design-spec.md §3.4 / §4）：单行框用 cue banner，
+// 占位符文案键（docs/ui-design-spec.md §3.4 / §4）：单行框用 cue banner，
 // 密码框与多行文本域由禁用且鼠标穿透的 STATIC 覆盖层绘制。
-const PH_NAME: &str = "例如：主力工作台";
-const PH_URL: &str = "https://api.example.com/anthropic";
-const PH_MODELS_URL: &str = "留空则沿用主 Base URL 的 /v1/models";
-const PH_KEY: &str = "粘贴 API Key 或 Token";
-const PH_MODELS: &str = "claude-opus-5-5\r\nclaude-sonnet-5-5\r\nclaude-haiku-5-5";
-
-// 编辑页右侧拉取卡片的初始状态文案与底部说明（docs/ui-design-spec.md §4.10 / :464,497-498）。
-const FETCH_IDLE_TEXT: &str = "点击按钮后，才会按当前连接信息请求模型目录。";
-const FETCH_CAPTION_CUSTOM_URL: &str = "已单独设置模型列表地址：将请求该地址下的 /models。";
+// 文案随当前语言从 i18n 表读取（见 apply_ui_texts / create_children）。
 
 /// 拉取卡片底部说明（纯函数，便于单测）。设计稿里 `{Base URL}` 是模板占位；
 /// 表单已填 Base URL 时替换成真实值（去掉末尾斜杠，规则同 `messagesEndpoint`），
 /// 为空时保留 `{Base URL}` 字面量，与设计稿空表单一致。
 fn fetch_caption(editing: bool, models_url: &str, base_url: &str) -> String {
     if !models_url.trim().is_empty() {
-        return FETCH_CAPTION_CUSTOM_URL.to_string();
+        return t("editor.fetch_caption_custom").to_string();
     }
     let base = base_url.trim().trim_end_matches('/');
     let token = if base.is_empty() { "{Base URL}" } else { base };
     if editing {
-        format!("沿用主 Base URL：将请求 {token}/v1/models，自动翻页最多 20 页。")
+        tf("editor.fetch_caption.editing", &[("token", token)])
     } else {
-        format!("未填写模型列表地址时，默认请求 {token}/v1/models。")
+        tf("editor.fetch_caption.new", &[("token", token)])
     }
 }
 
@@ -343,6 +335,8 @@ struct UiState {
     copied: bool,
     fetch_status: String,
     fetch_tone: Tone,
+    /// 当前 fetch_status 是否只是「尚未拉取」的本地化占位文案（切语言时需重建）。
+    fetch_status_idle: bool,
     edit_error: Option<String>,
 
     h_name: HWND,
@@ -373,6 +367,9 @@ struct UiState {
     pressed: Option<Hit>,
     focus: Option<Focus>,
     last_click: Option<(Hit, Instant)>,
+    /// 标题条语言下拉菜单是否展开；展开时记录键盘高亮项。
+    lang_menu_open: bool,
+    lang_menu_focus: usize,
 
     main_scroll: f32,
     edit_scroll: f32,
@@ -537,6 +534,7 @@ impl UiState {
             copied: false,
             fetch_status: String::new(),
             fetch_tone: Tone::Neutral,
+            fetch_status_idle: false,
             edit_error: None,
             h_name: null_mut(),
             h_url: null_mut(),
@@ -562,6 +560,8 @@ impl UiState {
             pressed: None,
             focus: None,
             last_click: None,
+            lang_menu_open: false,
+            lang_menu_focus: 0,
             main_scroll: 0.0,
             edit_scroll: 0.0,
             prov_scroll: 0.0,
@@ -660,21 +660,21 @@ impl UiState {
     fn guard_badge(&self) -> (Tone, &'static str) {
         use guard::SessionActivity;
         match self.guard_rep.activity {
-            SessionActivity::Idle => (Tone::Success, "会话空闲 · 可切换"),
-            SessionActivity::Busy => (Tone::Error, "会话忙碌 · 暂不可写入"),
-            SessionActivity::Unknown => (Tone::Warning, "状态待确认 · 暂不可写入"),
+            SessionActivity::Idle => (Tone::Success, t("status.guard_idle")),
+            SessionActivity::Busy => (Tone::Error, t("status.guard_busy")),
+            SessionActivity::Unknown => (Tone::Warning, t("status.guard_unknown")),
         }
     }
 
     fn check_line(&self) -> (String, Tone) {
         if let Some(inf) = self.check.as_ref() {
             if inf.cancel.load(Ordering::Relaxed) {
-                ("Key 检测：正在取消…".to_string(), Tone::Info)
+                (t("status.check_cancelling").to_string(), Tone::Info)
             } else {
                 (
-                    format!(
-                        "Key 检测：检测中…（发送 hi，超时 15 秒）— {} / {}",
-                        inf.provider_name, inf.model
+                    tf(
+                        "status.check_running",
+                        &[("provider", &inf.provider_name), ("model", &inf.model)],
                     ),
                     Tone::Info,
                 )
@@ -682,16 +682,22 @@ impl UiState {
         } else if let Some(c) = self.last_check.as_ref() {
             let is_current = self.selected_provider == Some(c.provider_id)
                 && self.selected_model.as_deref() == Some(c.model.as_str());
-            let prefix = if is_current { "Key 检测：" } else { "上次检测（非当前选择）：" };
-            (
-                format!("{}{}（{} / {}）", prefix, c.summary, c.provider_name, c.model),
-                Self::tone_for(c.status),
-            )
+            let prefix = if is_current {
+                t("status.check_prefix")
+            } else {
+                t("status.check_prev_prefix")
+            };
+            let result = tf(
+                "status.check_result",
+                &[
+                    ("summary", &c.summary),
+                    ("provider", &c.provider_name),
+                    ("model", &c.model),
+                ],
+            );
+            (format!("{prefix}{result}"), Self::tone_for(c.status))
         } else {
-            (
-                "Key 检测：尚未检测。选择供应商与模型后点击“测试所选 Key”。".to_string(),
-                Tone::Neutral,
-            )
+            (t("status.check_idle").to_string(), Tone::Neutral)
         }
     }
 
@@ -704,12 +710,12 @@ impl UiState {
     fn fetch_label(&self) -> String {
         if self.fetch.is_some() {
             if self.fetch_cancelling() {
-                "正在取消…".to_string()
+                t("editor.fetch_cancelling").to_string()
             } else {
-                "取消拉取".to_string()
+                t("editor.fetch_cancel").to_string()
             }
         } else {
-            "拉取模型列表".to_string()
+            t("editor.fetch_models").to_string()
         }
     }
 
@@ -744,14 +750,14 @@ impl UiState {
 
     fn hero_warning(&self) -> Option<String> {
         if self.service.pending() {
-            Some("有未完成的切换记录：切换与撤销已暂停，请先检查 Claude 配置。".to_string())
+            Some(t("hero.warning.pending").to_string())
         } else if let Some(err) = &self.insp.error {
-            Some(format!("读取 Claude 配置失败：{}", err.trim()))
+            Some(tf("hero.warning.read_failed", &[("err", err.trim())]))
         } else if self.insp.detected.is_none() {
             Some(if !self.insp.exists {
-                "尚未检测到 Claude 配置：请先完成 Claude 初始化配置；供应商管理不受影响。".to_string()
+                t("hero.warning.no_config").to_string()
             } else {
-                "未检测到可用配置：缺少必要字段或结构不完整，请检查 Claude 配置。".to_string()
+                t("hero.warning.invalid_config").to_string()
             })
         } else {
             None
@@ -798,7 +804,7 @@ impl UiState {
                 ProviderRowVm {
                     name: p.name.clone(),
                     initial,
-                    meta: format!("{} 个模型", p.models.len()),
+                    meta: tnf("provider.models_count", p.models.len(), &[]),
                     current: active_id == Some(p.id),
                 }
             })
@@ -815,7 +821,7 @@ impl UiState {
                 id_text: p.id.to_string(),
                 base_url: p.base_url.clone(),
                 messages_endpoint: p.messages_endpoint(),
-                auth_label: p.auth.label().to_string(),
+                auth_label: auth_label_text(p.auth).to_string(),
                 masked_key: p.masked_key(),
                 models_url: p
                     .models_url
@@ -831,11 +837,11 @@ impl UiState {
             model: detected
                 .and_then(|d| d.primary_model.clone())
                 .filter(|x| !x.is_empty())
-                .unwrap_or_else(|| "未设置".to_string()),
+                .unwrap_or_else(|| t("value.unset").to_string()),
             base_url: detected
                 .and_then(|d| d.base_url.clone())
                 .filter(|x| !x.is_empty())
-                .unwrap_or_else(|| "未设置".to_string()),
+                .unwrap_or_else(|| t("value.unset").to_string()),
             auth_text: describe_auth(
                 detected.and_then(|d| d.auth_token.as_deref()),
                 detected.and_then(|d| d.api_key.as_deref()),
@@ -855,8 +861,15 @@ impl UiState {
         let (guard_tone, guard_badge) = self.guard_badge();
         let guard_text = guard_status_line(&self.guard_rep).0;
         let last_text = match self.service.last_record() {
-            Some(r) => format!("上次切换：{} / {}（{}）", r.provider_name, r.model, r.created_at),
-            None => "上次切换：无（没有可撤销的切换）".to_string(),
+            Some(r) => tf(
+                "status.last_switch",
+                &[
+                    ("provider", &r.provider_name),
+                    ("model", &r.model),
+                    ("time", &r.created_at),
+                ],
+            ),
+            None => t("status.last_switch_none").to_string(),
         };
 
         let checking = self.check.is_some();
@@ -902,9 +915,9 @@ impl UiState {
             check_text,
             check_tone,
             providers,
-            provider_count_text: format!("{} 个供应商", vis.len()),
+            provider_count_text: tnf("main.providers_count", vis.len(), &[]),
             models,
-            model_count_text: format!("{} 个模型", model_idx_count(self)),
+            model_count_text: tnf("provider.models_count", model_idx_count(self), &[]),
             selected_provider: sel_idx,
             selected_model: model_idx,
             details,
@@ -1021,7 +1034,10 @@ impl UiState {
         let checking = self.check.is_some();
         let fetching = self.fetch.is_some();
         let editable = self.page == PAGE_EDIT && !checking && !fetching;
-        let show_page = self.page == PAGE_EDIT && self.modal.is_none() && self.edit_geo.is_some();
+        let show_page = self.page == PAGE_EDIT
+            && self.modal.is_none()
+            && !self.lang_menu_open
+            && self.edit_geo.is_some();
 
         let mut desired: Vec<(bool, i32, i32, i32, i32, bool)> = Vec::with_capacity(5);
         if show_page {
@@ -1262,6 +1278,25 @@ impl UiState {
         }
         let maximized = unsafe { IsZoomed(self.hwnd) != 0 };
         view_caption::paint_caption(c, w, self.hover.filter(|h| h.is_caption()), maximized);
+        // 语言弹出菜单：自绘标题条之上（模态弹层与标题条均可能被它覆盖）。
+        if self.lang_menu_open {
+            if let Some(selector) = i18n::language_selector_rect(w, i18n::current_lang()) {
+                let menu = i18n::language_menu_layout(w, h, selector);
+                let hover = match self.hover {
+                    Some(Hit::LanguageItem(i)) => Some(i),
+                    _ => None,
+                };
+                view_caption::paint_language_menu(
+                    c,
+                    &menu,
+                    i18n::current_lang(),
+                    hover,
+                    Some(self.lang_menu_focus),
+                );
+            } else {
+                self.lang_menu_open = false;
+            }
+        }
         // 标题条不再绘制会话状态徽标或刷新按钮：刷新按钮归主界面 Hero eyebrow 行，
         // 编辑页没有该 Hero，因此也不会出现刷新入口。
         self.sync_children();
@@ -1282,7 +1317,98 @@ impl UiState {
         self.caption_buttons().hit(x, y)
     }
 
+    fn lang_menu_layout(&self) -> Option<i18n::LanguageMenuLayout> {
+        let selector = i18n::language_selector_rect(self.client_w, i18n::current_lang())?;
+        Some(i18n::language_menu_layout(self.client_w, self.client_h, selector))
+    }
+
+    fn lang_menu_item_at(&self, x: f32, y: f32) -> Option<usize> {
+        if !self.lang_menu_open {
+            return None;
+        }
+        self.lang_menu_layout()?.item_at(x, y)
+    }
+
+    fn open_lang_menu(&mut self) {
+        if i18n::language_selector_rect(self.client_w, i18n::current_lang()).is_none() {
+            self.lang_menu_open = false;
+            return;
+        }
+        self.lang_menu_open = true;
+        self.lang_menu_focus = i18n::current_lang().index();
+        self.hover = Some(Hit::Language);
+        self.sync_children();
+        self.invalidate();
+    }
+
+    fn close_lang_menu(&mut self) {
+        if !self.lang_menu_open {
+            return;
+        }
+        self.lang_menu_open = false;
+        if matches!(self.hover, Some(Hit::LanguageItem(_))) {
+            self.hover = None;
+        }
+        self.sync_children();
+        self.invalidate();
+    }
+
+    fn toggle_lang_menu(&mut self) {
+        if self.lang_menu_open {
+            self.close_lang_menu();
+        } else {
+            self.open_lang_menu();
+        }
+    }
+
+    /// 切换到指定语言：立即更新全局语言、原子写入 prefs、重建字体/占位文案/几何并整窗重绘。
+    fn select_language(&mut self, lang: Lang) {
+        self.lang_menu_open = false;
+        self.hover = None;
+        self.pressed = None;
+        i18n::set_lang(lang);
+        let prefs_path = i18n::prefs_path_for_vault(self.service.vault_path());
+        let _ = i18n::save_prefs_file(&prefs_path, lang);
+        self.apply_ui_fonts();
+        self.apply_ui_texts();
+        self.resync_localized_editor_texts();
+        self.compute_geometries();
+        self.sync_children();
+        self.invalidate();
+        if !self.hwnd.is_null() {
+            unsafe {
+                UpdateWindow(self.hwnd);
+            }
+        }
+    }
+
+    /// 语言切换后重建编辑页中已存成字符串的本地化标题/提示。
+    fn resync_localized_editor_texts(&mut self) {
+        if self.page != PAGE_EDIT {
+            return;
+        }
+        if let Some(id) = self.editing_id {
+            if let Some(p) = self.service.provider(id) {
+                let name = p.name.clone();
+                self.edit_title = tf("editor.title.edit", &[("name", &name)]);
+            }
+            self.key_hint = t("editor.key_hint.existing").to_string();
+        } else {
+            self.edit_title = t("editor.title.new").to_string();
+            self.key_hint = t("editor.key_hint.new").to_string();
+        }
+        if self.fetch_status_idle {
+            self.fetch_status = t("editor.fetch_idle").to_string();
+        }
+    }
+
     fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
+        // 语言弹出菜单项优先（它可能覆盖页面内容与模态弹层）。
+        if self.lang_menu_open {
+            if let Some(i) = self.lang_menu_item_at(x, y) {
+                return Some(Hit::LanguageItem(i));
+            }
+        }
         // 标题条按钮优先于模态弹层：无边框窗口即便在弹层打开时也必须能最小化/关闭，
         // 并且它们不遮挡标题条之外的任何内容（几何只在顶部 38px 内）。
         if let Some(h) = self.caption_hit(x, y) {
@@ -1340,7 +1466,10 @@ impl UiState {
     }
 
     fn is_clickable_hover(&self) -> bool {
-        if self.hover.map_or(false, |h| h.is_caption()) {
+        if self
+            .hover
+            .map_or(false, |h| h.is_caption() || matches!(h, Hit::LanguageItem(_)))
+        {
             return true;
         }
         if self.modal.is_some() {
@@ -1354,6 +1483,21 @@ impl UiState {
     // -----------------------------------------------------------------------
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
+        if self.lang_menu_open {
+            let next = if let Some(i) = self.lang_menu_item_at(x, y) {
+                Some(Hit::LanguageItem(i))
+            } else if self.caption_hit(x, y) == Some(Hit::Language) {
+                Some(Hit::Language)
+            } else {
+                None
+            };
+            if self.hover != next || self.toast_hover_close {
+                self.hover = next;
+                self.toast_hover_close = false;
+                self.invalidate();
+            }
+            return;
+        }
         // 标题条按钮：悬停高亮不与当前页面/弹层状态纠缠。
         if let Some(h) = self.caption_hit(x, y) {
             let mut dirty = self.hover != Some(h) || self.toast_hover_close;
@@ -1399,6 +1543,23 @@ impl UiState {
     }
 
     fn on_lbutton_down(&mut self, x: f32, y: f32) {
+        if self.lang_menu_open {
+            if let Some(i) = self.lang_menu_item_at(x, y) {
+                self.pressed = Some(Hit::LanguageItem(i));
+                self.hover = Some(Hit::LanguageItem(i));
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+                self.invalidate();
+                return;
+            }
+            if self.caption_hit(x, y) != Some(Hit::Language) {
+                // 点击菜单外：关闭菜单并吞掉本次点击（与原生菜单一致）。
+                self.close_lang_menu();
+                self.hover = None;
+                return;
+            }
+        }
         // 标题条窗口按钮：按下记录 pressed 并捕获鼠标，松开在同一按钮上才触发（可拖出取消）。
         if let Some(h) = self.caption_hit(x, y) {
             self.pressed = Some(h);
@@ -1472,6 +1633,23 @@ impl UiState {
                 }
             }
             let cur = self.caption_hit(x, y);
+            self.hover = cur;
+            if cur == Some(pressed) {
+                self.perform_click(pressed);
+            }
+            self.invalidate();
+            return;
+        }
+        // 语言弹出菜单项（优先于模态分支：菜单可覆盖在弹层之上）。
+        if self.pressed.map_or(false, |h| matches!(h, Hit::LanguageItem(_))) {
+            let pressed = self.pressed.take().unwrap();
+            let ours = unsafe { GetCapture() } == self.hwnd;
+            if ours {
+                unsafe {
+                    ReleaseCapture();
+                }
+            }
+            let cur = self.hit_at(x, y);
             self.hover = cur;
             if cur == Some(pressed) {
                 self.perform_click(pressed);
@@ -1642,6 +1820,12 @@ impl UiState {
             Hit::WinClose => unsafe {
                 PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
             },
+            Hit::Language => self.toggle_lang_menu(),
+            Hit::LanguageItem(i) => {
+                if let Some(lang) = Lang::ALL.get(i).copied() {
+                    self.select_language(lang);
+                }
+            }
         }
     }
 
@@ -1747,7 +1931,8 @@ impl UiState {
         self.reset_key_input();
         self.copied = false;
         self.auth_index = 0;
-        self.fetch_status = FETCH_IDLE_TEXT.to_string();
+        self.fetch_status = t("editor.fetch_idle").to_string();
+        self.fetch_status_idle = true;
         self.fetch_tone = Tone::Neutral;
         self.edit_error = None;
         self.key_hint.clear();
@@ -1756,8 +1941,8 @@ impl UiState {
     fn open_editor_new(&mut self) {
         self.clear_editor_fields();
         self.editing_id = None;
-        self.edit_title = "新增供应商".to_string();
-        self.key_hint = EDIT_KEY_HINT_NEW.to_string();
+        self.edit_title = t("editor.title.new").to_string();
+        self.key_hint = t("editor.key_hint.new").to_string();
         self.page = PAGE_EDIT;
         self.edit_scroll = 0.0;
         self.focus = Some(Focus::EditName);
@@ -1776,8 +1961,8 @@ impl UiState {
         let Some(p) = self.service.provider(id).cloned() else { return };
         self.clear_editor_fields();
         self.editing_id = Some(id);
-        self.edit_title = format!("编辑供应商：{}", p.name);
-        self.key_hint = EDIT_KEY_HINT_EXISTING.to_string();
+        self.edit_title = tf("editor.title.edit", &[("name", &p.name)]);
+        self.key_hint = t("editor.key_hint.existing").to_string();
         self.auth_index = match p.auth {
             AuthMode::Bearer => 0,
             AuthMode::ApiKey => 1,
@@ -1843,7 +2028,7 @@ impl UiState {
         }
         self.dismiss_apply_success();
         self.refresh_all();
-        self.toast_now(Tone::Info, "已刷新：重新读取 Claude 配置、供应商库与运行中会话状态。");
+        self.toast_now(Tone::Info, t("toast.refreshed"));
     }
 
     fn on_add_clicked(&mut self) {
@@ -1868,7 +2053,7 @@ impl UiState {
         }
         let Some(id) = self.editing_id else { return };
         let Some(p) = self.service.provider(id) else {
-            self.toast_now(Tone::Error, "复制失败：该供应商已不存在。");
+            self.toast_now(Tone::Error, t("toast.copy_missing_provider"));
             return;
         };
         match clipboard::copy_secret_text(self.hwnd, &p.api_key) {
@@ -1877,13 +2062,13 @@ impl UiState {
                 unsafe {
                     SetTimer(self.hwnd, TIMER_COPY_ID, COPY_MS, None);
                 }
-                self.toast_now(Tone::Success, "已复制 API Key 到剪贴板。");
+                self.toast_now(Tone::Success, t("toast.key_copied"));
             }
             Err(reason) => {
                 let msg = if reason.trim().is_empty() {
-                    "复制失败：无法访问剪贴板。".to_string()
+                    t("toast.copy_failed_clipboard").to_string()
                 } else {
-                    format!("复制失败：{}", reason.trim())
+                    tf("toast.copy_failed", &[("reason", reason.trim())])
                 };
                 self.toast_now(Tone::Error, &msg);
             }
@@ -1900,6 +2085,7 @@ impl UiState {
     fn set_fetch_status(&mut self, tone: Tone, text: &str) {
         self.fetch_tone = tone;
         self.fetch_status = text.to_string();
+        self.fetch_status_idle = false;
     }
 
     fn on_fetch_models_clicked(&mut self) {
@@ -1908,7 +2094,7 @@ impl UiState {
         }
         if let Some(inf) = self.fetch.as_ref() {
             inf.cancel.store(true, Ordering::SeqCst);
-            self.set_fetch_status(Tone::Info, "正在取消拉取，请稍候…");
+            self.set_fetch_status(Tone::Info, t("editor.fetch_cancelling_wait"));
             self.invalidate();
             return;
         }
@@ -1921,7 +2107,7 @@ impl UiState {
             Some(id) => match self.service.provider(id) {
                 Some(p) => Some(p.clone()),
                 None => {
-                    self.set_fetch_status(Tone::Error, "无法拉取：该供应商已不存在。");
+                    self.set_fetch_status(Tone::Error, t("editor.fetch_missing_provider"));
                     self.invalidate();
                     return;
                 }
@@ -1937,7 +2123,7 @@ impl UiState {
         ) {
             Ok(provider) => provider,
             Err(reason) => {
-                self.set_fetch_status(Tone::Error, &format!("无法拉取：{reason}"));
+                self.set_fetch_status(Tone::Error, &tf("editor.fetch_failed_reason", &[("reason", &reason)]));
                 self.invalidate();
                 return;
             }
@@ -1959,7 +2145,7 @@ impl UiState {
                         status: ModelListStatus::ProtocolError,
                         http_status: None,
                         elapsed_ms: 0,
-                        summary: "拉取线程异常终止，请重试".to_string(),
+                        summary: t("editor.fetch_thread_panicked").to_string(),
                         models: Vec::new(),
                     },
                 };
@@ -1973,7 +2159,7 @@ impl UiState {
                 self.fetch = Some(FetchInFlight { cancel, slot, join: Some(handle) });
                 self.set_fetch_status(
                     Tone::Info,
-                    "正在拉取模型列表…（最多等待 15 秒；可点击“取消拉取”，期间输入框和保存暂时锁定）",
+                    t("editor.fetch_running"),
                 );
                 unsafe {
                     SetTimer(self.hwnd, TIMER_FETCH_ID, 100, None);
@@ -1982,7 +2168,7 @@ impl UiState {
                 self.invalidate();
             }
             Err(e) => {
-                self.set_fetch_status(Tone::Error, &format!("无法启动拉取线程：{e}"));
+                self.set_fetch_status(Tone::Error, &tf("editor.fetch_spawn_failed", &[("e", &e.to_string())]));
                 self.invalidate();
             }
         }
@@ -2004,31 +2190,25 @@ impl UiState {
                 }
                 self.set_fetch_status(
                     Tone::Success,
-                    &format!(
-                        "{} 已替换左侧模型列表；点击“保存供应商”后才会写入供应商库。",
-                        res.summary
-                    ),
+                    &tf("editor.fetch_success", &[("summary", &res.summary)]),
                 );
             }
             ModelListStatus::Empty => {
                 self.set_fetch_status(
                     Tone::Warning,
-                    &format!("{} 左侧列表未改动；可稍后重试或继续手动填写。", res.summary),
+                    &tf("editor.fetch_empty", &[("summary", &res.summary)]),
                 );
             }
             ModelListStatus::Cancelled => {
                 self.set_fetch_status(
                     Tone::Neutral,
-                    &format!("{} 左侧列表未改动。", res.summary),
+                    &tf("editor.fetch_cancelled", &[("summary", &res.summary)]),
                 );
             }
             _ => {
                 self.set_fetch_status(
                     Tone::Error,
-                    &format!(
-                        "{} 左侧列表未改动；可修改后重试或继续手动填写。",
-                        res.summary
-                    ),
+                    &tf("editor.fetch_failed", &[("summary", &res.summary)]),
                 );
             }
         }
@@ -2072,7 +2252,7 @@ impl UiState {
             match self.service.provider(id) {
                 Some(existing) => Some(existing.api_key.clone()),
                 None => {
-                    self.edit_error = Some("保存失败：该供应商已不存在。".to_string());
+                    self.edit_error = Some(t("editor.save_missing_provider").to_string());
                     self.invalidate();
                     return;
                 }
@@ -2103,13 +2283,13 @@ impl UiState {
                 self.selected_model = None;
                 self.edit_error = None;
                 self.leave_editor();
-                self.toast_now(Tone::Success, &format!("已保存供应商：{}", name));
+                self.toast_now(Tone::Success, &tf("toast.provider_saved", &[("name", &name)]));
             }
             Err(e) => {
-                let t = format!("保存失败：{e}");
-                self.edit_error = Some(t.clone());
+                let msg = tf("editor.save_failed", &[("e", &e.to_string())]);
+                self.edit_error = Some(msg.clone());
                 self.invalidate();
-                self.show_error_modal("无法保存供应商", &t);
+                self.show_error_modal(t("modal.save_failed.title"), &msg);
             }
         }
     }
@@ -2120,15 +2300,15 @@ impl UiState {
         }
         self.dismiss_apply_success();
         let Some(pid) = self.selected_provider else {
-            self.toast_now(Tone::Warning, "请先选择供应商与模型。");
+            self.toast_now(Tone::Warning, t("toast.select_provider_model"));
             return;
         };
         let Some(model) = self.selected_model.clone() else {
-            self.toast_now(Tone::Warning, "请先选择要检测的模型。");
+            self.toast_now(Tone::Warning, t("toast.select_model_for_check"));
             return;
         };
         let Some(provider) = self.service.provider(pid).cloned() else {
-            self.toast_now(Tone::Warning, "所选供应商不存在。");
+            self.toast_now(Tone::Warning, t("toast.provider_missing"));
             return;
         };
         let provider_name = provider.name.clone();
@@ -2150,7 +2330,7 @@ impl UiState {
                         status: KeyCheckStatus::ProtocolError,
                         http_status: None,
                         elapsed_ms: 0,
-                        summary: "检测线程异常终止，请重试".to_string(),
+                        summary: t("editor.check_thread_panicked").to_string(),
                         reply_preview: None,
                     },
                 };
@@ -2176,7 +2356,7 @@ impl UiState {
                 self.invalidate();
             }
             Err(e) => {
-                self.toast_now(Tone::Error, &format!("无法启动检测线程：{e}"));
+                self.toast_now(Tone::Error, &tf("toast.check_spawn_failed", &[("e", &e.to_string())]));
             }
         }
     }
@@ -2203,10 +2383,10 @@ impl UiState {
         self.update_anim_timer();
         self.invalidate();
         match status {
-            KeyCheckStatus::Cancelled => self.toast_now(Tone::Neutral, "已取消 Key 检测。"),
+            KeyCheckStatus::Cancelled => self.toast_now(Tone::Neutral, t("toast.check_cancelled")),
             KeyCheckStatus::Usable => self.toast_now(
                 Tone::Success,
-                &format!("Key 可用：{} / {} 已正常回应。", provider_name, model),
+                &tf("toast.key_usable", &[("provider", &provider_name), ("model", &model)]),
             ),
             _ => self.toast_now(Tone::Error, &summary),
         }
@@ -2242,11 +2422,11 @@ impl UiState {
             return;
         }
         let Some(pid) = self.selected_provider else {
-            self.toast_now(Tone::Warning, "请先选择供应商与模型。");
+            self.toast_now(Tone::Warning, t("toast.select_provider_model"));
             return;
         };
         let Some(model) = self.selected_model.clone() else {
-            self.toast_now(Tone::Warning, "请先选择要应用的模型。");
+            self.toast_now(Tone::Warning, t("toast.select_model_for_apply"));
             return;
         };
 
@@ -2268,8 +2448,9 @@ impl UiState {
                         Ok(svc) => svc,
                         Err(err) => {
                             return ApplyWorkerDone {
-                                result: Err(ApplyError::other(format!(
-                                    "无法打开本地配置存储：{err}"
+                                result: Err(ApplyError::other(tf(
+                                    "err.open_store",
+                                    &[("err", &err)],
                                 ))),
                                 service: None,
                             };
@@ -2287,7 +2468,7 @@ impl UiState {
                 let done = match outcome {
                     Ok(done) => done,
                     Err(_) => ApplyWorkerDone {
-                        result: Err(ApplyError::other("应用过程异常终止，请重试。")),
+                        result: Err(ApplyError::other(t("err.apply_aborted"))),
                         service: None,
                     },
                 };
@@ -2320,8 +2501,8 @@ impl UiState {
             }
             Err(e) => {
                 self.show_error_modal(
-                    APPLY_FAILED_TITLE,
-                    &format!("无法启动应用任务，请重试：{e}"),
+                    apply_failed_title(),
+                    &tf("err.apply_spawn_failed", &[("e", &e.to_string())]),
                 );
             }
         }
@@ -2407,7 +2588,7 @@ impl UiState {
             }
             let err = match run.finished {
                 Some(Err(err)) => err,
-                _ => ApplyError::other("应用失败"),
+                _ => ApplyError::other(t("err.apply_failed_generic")),
             };
             self.complete_apply_failure(&err);
             return;
@@ -2476,15 +2657,15 @@ impl UiState {
             Ok(rec) => {
                 self.toast_now(
                     Tone::Success,
-                    &format!(
-                        "已撤销上次切换（{} / {}）。已恢复到切换前的配置。请新开 Claude 会话。",
-                        rec.provider_name, rec.model
+                    &tf(
+                        "toast.undo_success",
+                        &[("provider", &rec.provider_name), ("model", &rec.model)],
                     ),
                 );
             }
             Err(e) => {
-                let text = format!("撤销失败：{e}");
-                self.show_error_modal("无法撤销上次切换", &text);
+                let text = tf("modal.undo_failed", &[("e", &e.to_string())]);
+                self.show_error_modal(t("modal.undo_failed_title"), &text);
             }
         }
         self.invalidate();
@@ -2501,7 +2682,7 @@ impl UiState {
             title: title.to_string(),
             message: message.to_string(),
             buttons: vec![ModalButtonVm {
-                label: "知道了".to_string(),
+                label: t("btn.got_it").to_string(),
                 icon: None,
                 style: ButtonStyle::Primary,
                 focused: true,
@@ -2529,24 +2710,25 @@ impl UiState {
         let Some(id) = self.selected_provider else { return };
         let Some(p) = self.service.provider(id) else { return };
         let (name, count) = (p.name.clone(), p.models.len());
-        let message = format!(
-            "确定要删除供应商「{}」吗？\n将同时删除它的 {} 个模型配置，且无法恢复。\n\n此操作只修改本工具的加密供应商库，不会修改 Claude 配置。",
-            name, count
+        let message = tnf(
+            "modal.delete.message",
+            count,
+            &[("name", &name)],
         );
         let vm = ModalVm {
             icon: Icon::Trash,
             danger: true,
-            title: "确认删除供应商".to_string(),
+            title: t("modal.delete.title").to_string(),
             message,
             buttons: vec![
                 ModalButtonVm {
-                    label: "取消".to_string(),
+                    label: t("btn.cancel").to_string(),
                     icon: None,
                     style: ButtonStyle::Ghost,
                     focused: false,
                 },
                 ModalButtonVm {
-                    label: "删除".to_string(),
+                    label: t("btn.delete").to_string(),
                     icon: Some(Icon::Trash),
                     style: ButtonStyle::Danger,
                     focused: true,
@@ -2625,10 +2807,10 @@ impl UiState {
                 }
                 self.refresh_all();
                 self.compute_geometries();
-                self.toast_now(Tone::Success, &format!("已删除供应商：{name}"));
+                self.toast_now(Tone::Success, &tf("toast.provider_deleted", &[("name", &name)]));
             }
             Err(e) => {
-                self.show_error_modal("删除供应商失败", &format!("删除失败：{e}"));
+                self.show_error_modal(t("modal.delete_failed.title"), &tf("modal.delete_failed", &[("e", &e.to_string())]));
             }
         }
     }
@@ -2638,6 +2820,10 @@ impl UiState {
     // -----------------------------------------------------------------------
 
     fn handle_escape(&mut self) -> bool {
+        if self.lang_menu_open {
+            self.close_lang_menu();
+            return true;
+        }
         if self.modal.is_some() {
             self.close_modal();
             return true;
@@ -2882,6 +3068,26 @@ impl UiState {
 
     /// 消息循环里的预分发键盘处理；返回 true 表示已消费该按键。
     fn handle_pre_key(&mut self, vk: u16, shift: bool) -> bool {
+        if self.lang_menu_open {
+            let n = Lang::ALL.len();
+            match vk {
+                VK_ESCAPE => self.close_lang_menu(),
+                VK_UP => {
+                    self.lang_menu_focus = (self.lang_menu_focus + n - 1) % n;
+                    self.invalidate();
+                }
+                VK_DOWN => {
+                    self.lang_menu_focus = (self.lang_menu_focus + 1) % n;
+                    self.invalidate();
+                }
+                VK_RETURN | VK_SPACE => {
+                    let idx = self.lang_menu_focus.min(n - 1);
+                    self.select_language(Lang::ALL[idx]);
+                }
+                _ => {}
+            }
+            return true;
+        }
         if self.modal.is_some() {
             match vk {
                 VK_ESCAPE => {
@@ -3071,24 +3277,36 @@ fn read_edit(hwnd: HWND) -> String {
     }
 }
 
+fn auth_label_text(auth: AuthMode) -> &'static str {
+    match auth {
+        AuthMode::Bearer => t("auth.bearer"),
+        AuthMode::ApiKey => t("auth.api_key"),
+    }
+}
+
 fn describe_auth(auth_token: Option<&str>, api_key: Option<&str>) -> String {
-    let t = auth_token.filter(|s| !s.is_empty());
-    let k = api_key.filter(|s| !s.is_empty());
-    match (t, k) {
-        (Some(t), None) => format!("ANTHROPIC_AUTH_TOKEN = {}", mask_key(t)),
-        (None, Some(k)) => format!("ANTHROPIC_API_KEY = {}", mask_key(k)),
-        (Some(t), Some(k)) => format!(
-            "ANTHROPIC_AUTH_TOKEN = {}；ANTHROPIC_API_KEY = {}（同时设置，有歧义）",
-            mask_key(t),
-            mask_key(k)
+    let tok = auth_token.filter(|s| !s.is_empty());
+    let key = api_key.filter(|s| !s.is_empty());
+    match (tok, key) {
+        (Some(tok), None) => tf(
+            "hero.auth_token_only",
+            &[("token", mask_key(tok).as_str())],
         ),
-        (None, None) => "未设置".to_string(),
+        (None, Some(key)) => tf(
+            "hero.auth_api_key_only",
+            &[("key", mask_key(key).as_str())],
+        ),
+        (Some(tok), Some(key)) => tf(
+            "hero.auth_both_ambiguous",
+            &[("token", mask_key(tok).as_str()), ("key", mask_key(key).as_str())],
+        ),
+        (None, None) => i18n::t("value.unset").to_string(),
     }
 }
 
 fn describe_slot_models(slots: &[ModelField]) -> String {
     let mut lines = Vec::with_capacity(slots.len() + 1);
-    lines.push("可选槽位（已设置才同步替换）：".to_string());
+    lines.push(t("hero.slots_summary_header").to_string());
     lines.extend(slots.iter().map(|slot| format!("  {} = {}", slot.key, slot.value)));
     lines.join("\n")
 }
@@ -3099,14 +3317,14 @@ fn build_config_summary(insp: &SettingsInspection, pending: bool) -> String {
     let mut s = String::new();
 
     if pending {
-        s.push_str("⚠ 有未完成的切换记录，切换与撤销已暂停；请先检查 Claude 配置。\n");
+        s.push_str(t("summary.pending"));
     }
 
     let Some(d) = &insp.detected else {
         if let Some(err) = &insp.error {
-            let _ = write!(s, "读取 Claude 配置失败：{}", err.trim());
+            let _ = write!(s, "{}", tf("hero.warning.read_failed", &[("err", err.trim())]));
         } else if !insp.exists {
-            s.push_str("未找到 Claude 配置文件");
+            s.push_str(t("summary.config_missing"));
         } else {
             let reason = insp
                 .checks
@@ -3120,23 +3338,39 @@ fn build_config_summary(insp: &SettingsInspection, pending: bool) -> String {
                         detail
                     }
                 })
-                .unwrap_or("缺少必需字段或结构不完整");
-            let _ = write!(s, "未检测到可用配置：{}", reason);
+                .unwrap_or(t("summary.config_incomplete"));
+            let _ = write!(s, "{}", tf("summary.invalid_config", &[("reason", reason)]));
         }
         return s.replace('\n', "\r\n");
     };
 
     let base = d.base_url.as_deref().filter(|x| !x.is_empty());
-    let _ = writeln!(s, "Base URL：{}", base.unwrap_or("未设置"));
     let _ = writeln!(
         s,
-        "认证 Key：{}",
-        describe_auth(d.auth_token.as_deref(), d.api_key.as_deref())
+        "{}",
+        tf("summary.base_url", &[("value", base.unwrap_or(t("value.unset")))])
     );
     let _ = writeln!(
         s,
-        "主模型：{}",
-        d.primary_model.as_deref().filter(|x| !x.is_empty()).unwrap_or("未设置")
+        "{}",
+        tf(
+            "summary.auth_key",
+            &[("value", describe_auth(d.auth_token.as_deref(), d.api_key.as_deref()).as_str())]
+        )
+    );
+    let _ = writeln!(
+        s,
+        "{}",
+        tf(
+            "summary.primary_model",
+            &[(
+                "value",
+                d.primary_model
+                    .as_deref()
+                    .filter(|x| !x.is_empty())
+                    .unwrap_or(t("value.unset"))
+            )]
+        )
     );
     if !d.slot_models.is_empty() {
         let _ = writeln!(s, "{}", describe_slot_models(&d.slot_models));
@@ -3148,19 +3382,27 @@ fn build_config_summary(insp: &SettingsInspection, pending: bool) -> String {
 
 fn build_provider_details(p: &Provider) -> String {
     let models_list = match p.models_url.as_deref() {
-        Some(url) if !url.is_empty() => format!("{url}/models（OpenAI 兼容）"),
-        _ => "未单独设置（沿用主 Base URL 的 /v1/models）".to_string(),
+        Some(url) if !url.is_empty() => {
+            tf("details.models_url_compat", &[("url", url)])
+        }
+        _ => t("details.models_url_unset").to_string(),
     };
-    format!(
-        "供应商 ID：{}\r\n名称：{}\r\nBase URL：{}\r\n模型列表地址：{}\r\n认证方式：{}\r\nAPI Key：{}\r\n模型数：{}\r\nMessages 端点：{}",
-        p.id,
-        p.name,
-        p.base_url,
-        models_list,
-        p.auth.label(),
-        p.masked_key(),
-        p.models.len(),
-        p.messages_endpoint()
+    let id = p.id.to_string();
+    let count = p.models.len().to_string();
+    let masked = p.masked_key();
+    let endpoint = p.messages_endpoint();
+    tf(
+        "details.summary_template",
+        &[
+            ("id", &id),
+            ("name", &p.name),
+            ("base_url", &p.base_url),
+            ("models_url", &models_list),
+            ("auth", auth_label_text(p.auth)),
+            ("key", &masked),
+            ("count", &count),
+            ("messages", &endpoint),
+        ],
     )
 }
 
@@ -3198,19 +3440,24 @@ fn guard_status_line(rep: &guard::GuardReport) -> (String, Tone) {
     use guard::SessionActivity;
     match rep.activity {
         SessionActivity::Idle if rep.processes.is_empty() => (
-            String::from("运行中 Claude 会话：空闲（未检测到正在运行的 Claude 会话）"),
+            String::from(t("status.guard_idle_no_process")),
             Tone::Success,
         ),
         SessionActivity::Idle => {
             let mut pids: Vec<u32> = rep.processes.iter().map(|process| process.pid).collect();
             pids.sort_unstable();
             pids.dedup();
-            let pids = pids.iter().map(u32::to_string).collect::<Vec<_>>().join("、");
+            let pids = pids
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(t("list.separator"));
+            let n = rep.processes.len();
             (
-                format!(
-                    "运行中 Claude 会话：空闲（{} 个会话均未在回复，PID {}）；可切换或撤销。",
-                    rep.processes.len(),
-                    pids
+                tnf(
+                    "status.guard_idle_sessions",
+                    n,
+                    &[("pids", &pids)],
                 ),
                 Tone::Success,
             )
@@ -3227,22 +3474,24 @@ fn guard_status_line(rep: &guard::GuardReport) -> (String, Tone) {
             }
             pids.sort_unstable();
             pids.dedup();
-            let pids = pids.iter().map(u32::to_string).collect::<Vec<_>>().join("、");
+            let pids = pids
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(t("list.separator"));
             (
-                format!(
-                    "运行中 Claude 会话：正在回复/忙碌中（PID {pids}）；请等当前回复结束后再切换或撤销。"
-                ),
+                tf("status.guard_busy_sessions", &[("pids", &pids)]),
                 Tone::Error,
             )
         }
         SessionActivity::Unknown => {
             let detail = if rep.warnings.is_empty() {
-                "进程或会话状态不可信".to_string()
+                t("status.guard_unknown_process").to_string()
             } else {
-                rep.warnings.join("；")
+                rep.warnings.join(t("list.semicolon_separator"))
             };
             (
-                format!("运行中 Claude 会话：无法确认是否空闲（{detail}）；切换与撤销会被拒绝。"),
+                tf("status.guard_unknown_detail", &[("detail", &detail)]),
                 Tone::Warning,
             )
         }
@@ -3262,15 +3511,17 @@ fn build_fetch_provider(
     } else if let Some(existing) = editing {
         existing.api_key.clone()
     } else {
-        return Err("API Key / Token 不能为空，请先填写 Key。".to_string());
+        return Err(t("editor.error.key_required").to_string());
     };
     if api_key.trim().is_empty() {
-        return Err("API Key / Token 不能为空，请先填写 Key。".to_string());
+        return Err(t("editor.error.key_required").to_string());
     }
     let models_url = normalize_models_list_url(&models_url)?;
     Ok(Provider {
         id: editing.map(|p| p.id).unwrap_or(0),
-        name: editing.map(|p| p.name.clone()).unwrap_or_else(|| "（未保存供应商）".to_string()),
+        name: editing
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| t("editor.unsaved_provider").to_string()),
         base_url,
         models_url,
         auth,
@@ -3386,7 +3637,7 @@ impl UiState {
         let font_px = -((14.0_f32 * self.scale).round().max(8.0) as i32);
         let mono_px = -((13.0_f32 * self.scale).round().max(8.0) as i32);
         unsafe {
-            let face = to_wide("Microsoft YaHei UI");
+            let face = to_wide(i18n::body_font_family(i18n::current_lang()));
             let mono_face = to_wide("Consolas");
             let old_edit = self.hfont_edit;
             let old_mono = self.hfont_mono_ph;
@@ -3422,6 +3673,34 @@ impl UiState {
             }
             if !old_mono.is_null() && old_mono != old_edit {
                 DeleteObject(old_mono as HGDIOBJ);
+            }
+        }
+    }
+
+    /// 按当前语言刷新窗口标题、单行输入框 cue banner 与占位符 STATIC 文案。
+    fn apply_ui_texts(&mut self) {
+        unsafe {
+            if !self.hwnd.is_null() {
+                let title = to_wide(t("app.title"));
+                SetWindowTextW(self.hwnd, title.as_ptr());
+            }
+            for (h, key) in [
+                (self.h_name, "ph.name"),
+                (self.h_url, "ph.url"),
+                (self.h_models_url, "ph.models_url"),
+            ] {
+                if !h.is_null() {
+                    let cue = to_wide(t(key));
+                    SendMessageW(h, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
+                }
+            }
+            if !self.h_key_ph.is_null() {
+                let w = to_wide(t("ph.key"));
+                SetWindowTextW(self.h_key_ph, w.as_ptr());
+            }
+            if !self.h_models_ph.is_null() {
+                let w = to_wide(t("ph.models"));
+                SetWindowTextW(self.h_models_ph, w.as_ptr());
             }
         }
     }
@@ -3492,17 +3771,7 @@ impl UiState {
 
             // ---- 占位符（设计稿 docs/ui-design-spec.md §3.4 / §4.10）-------------------
             // 1) 三个普通单行框：系统 cue banner（空值时显示；wParam=1 → 聚焦也保留，
-            //    直到真正输入字符，与浏览器 placeholder 行为一致）。
-            for (h, text) in [
-                (self.h_name, PH_NAME),
-                (self.h_url, PH_URL),
-                (self.h_models_url, PH_MODELS_URL),
-            ] {
-                if !h.is_null() {
-                    let cue = to_wide(text);
-                    SendMessageW(h, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
-                }
-            }
+            //    直到真正输入字符，与浏览器 placeholder 行为一致）由 apply_ui_texts 统一设置。
             // 2) 密码框（EDIT 的 cue 不适用于 ES_PASSWORD）与多行文本域（系统无 cue）：
             //    鼠标穿透（WS_EX_TRANSPARENT，命中测试跳过它）的 STATIC 覆盖层，只在
             //    「EDIT 为空且未聚焦」时定位到 EDIT 同一像素矩形并显示。文字色 --muted，
@@ -3533,8 +3802,9 @@ impl UiState {
                 }
                 h
             };
-            self.h_key_ph = mk_static(PH_KEY, self.hfont_edit, SS_CENTERIMAGE);
-            self.h_models_ph = mk_static(PH_MODELS, self.hfont_mono_ph, 0);
+            self.h_key_ph = mk_static(t("ph.key"), self.hfont_edit, SS_CENTERIMAGE);
+            self.h_models_ph = mk_static(t("ph.models"), self.hfont_mono_ph, 0);
+            self.apply_ui_texts();
         }
     }
 }
@@ -3868,7 +4138,10 @@ pub fn run_ui() -> Result<(), String> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let service = AppService::new_default().map_err(|e| format!("初始化服务失败：{e}"))?;
+    let service = AppService::new_default()
+        .map_err(|e| tf("err.init_service", &[("e", &e.to_string())]))?;
+    // 在任何首帧/窗口标题创建之前加载 prefs.json（缺失/无效回退系统 UI 语言）。
+    let _ = i18n::init_language_for_vault(service.vault_path());
     let scale = compute_scale();
     unsafe {
         let icc = INITCOMMONCONTROLSEX {
@@ -3910,7 +4183,7 @@ pub fn run_ui() -> Result<(), String> {
                 wy = wa.top + (wh - oh) / 2;
             }
         }
-        let title = to_wide("Claude 模型切换器");
+        let title = to_wide(t("app.title"));
         let class = to_wide(MAIN_WINDOW_CLASS);
         let hwnd = CreateWindowExW(
             WS_EX_APPWINDOW,
@@ -3929,7 +4202,7 @@ pub fn run_ui() -> Result<(), String> {
         if hwnd.is_null() {
             STATE.store(null_mut(), Ordering::SeqCst);
             drop(Box::from_raw(ptr));
-            return Err("无法创建主窗口".to_string());
+            return Err(t("err.create_window").to_string());
         }
         // 显式把 exe 内嵌图标同时设为小图标（任务栏 / Alt+Tab 小组）和大图标，
         // 不只依赖窗口类默认值。图标句柄由类共享，应用退出时随进程回收。
@@ -4096,13 +4369,14 @@ mod tests {
 
     #[test]
     fn describe_auth_masks_and_handles_empty() {
-        let t = "sk-ant-api03-1234567890abcdef";
-        let s = describe_auth(Some(t), None);
+        let token = "sk-ant-api03-1234567890abcdef";
+        let s = describe_auth(Some(token), None);
         assert!(s.starts_with("ANTHROPIC_AUTH_TOKEN = "));
-        assert!(!s.contains(t));
-        assert_eq!(describe_auth(None, None), "未设置");
+        assert!(!s.contains(token));
+        assert_eq!(describe_auth(None, None), t("value.unset"));
         let both = describe_auth(Some("sk-aaa"), Some("sk-bbb"));
-        assert!(both.contains("有歧义"));
+        assert!(both.contains("ANTHROPIC_AUTH_TOKEN = "));
+        assert!(both.contains("ANTHROPIC_API_KEY = "));
         assert!(!both.contains("sk-aaa"));
     }
 
@@ -4166,11 +4440,12 @@ mod tests {
         p.api_key = "sk-secret-value-1234".into();
         p.models_url = Some("https://api.example.test/v1".into());
         let s = build_provider_details(&p);
-        assert!(s.contains("https://api.example.test/v1/models（OpenAI 兼容）"));
+        assert!(s.contains("https://api.example.test/v1/models"));
+        assert!(s.contains(t("details.openai_compatible")));
         assert!(!s.contains("sk-secret-value-1234"));
         p.models_url = None;
         let s = build_provider_details(&p);
-        assert!(s.contains("未单独设置"));
+        assert!(s.contains(t("details.models_url_unset")));
     }
 
     fn guard_report(
@@ -4200,18 +4475,19 @@ mod tests {
     #[test]
     fn guard_status_line_distinguishes_empty_idle_busy_and_unknown() {
         use guard::SessionActivity::*;
-        let (t, tone) = guard_status_line(&guard_report(Idle, 0, vec![], vec![]));
-        assert!(t.contains("未检测到正在运行"));
+        let (line, tone) = guard_status_line(&guard_report(Idle, 0, vec![], vec![]));
+        assert_eq!(line, t("status.guard_idle_no_process"));
         assert_eq!(tone, Tone::Success);
-        let (t, tone) = guard_status_line(&guard_report(Idle, 2, vec![], vec![]));
-        assert!(t.contains("2 个会话"));
-        assert!(t.contains("1000、1001"));
+        let (line, tone) = guard_status_line(&guard_report(Idle, 2, vec![], vec![]));
+        assert!(line.contains('2'));
+        let pids = format!("1000{}1001", t("list.separator"));
+        assert!(line.contains(&pids), "line={line}");
         assert_eq!(tone, Tone::Success);
-        let (t, tone) = guard_status_line(&guard_report(Busy, 1, vec![(1000, Busy)], vec![]));
-        assert!(t.contains("1000"));
+        let (line, tone) = guard_status_line(&guard_report(Busy, 1, vec![(1000, Busy)], vec![]));
+        assert!(line.contains("1000"));
         assert_eq!(tone, Tone::Error);
-        let (t, tone) = guard_status_line(&guard_report(Unknown, 0, vec![], vec!["读不到进程"]));
-        assert!(t.contains("读不到进程"));
+        let (line, tone) = guard_status_line(&guard_report(Unknown, 0, vec![], vec!["读不到进程"]));
+        assert!(line.contains("读不到进程"));
         assert_eq!(tone, Tone::Warning);
     }
 
@@ -4235,8 +4511,8 @@ mod tests {
             checks: Vec::new(),
         };
         let s = build_config_summary(&insp, false);
-        assert!(s.contains("Base URL：https://api.example.test"));
-        assert!(s.contains("主模型：claude-opus-4-1"));
+        assert!(s.contains("https://api.example.test"));
+        assert!(s.contains("claude-opus-4-1"));
         assert!(s.contains("ANTHROPIC_AUTH_TOKEN = "));
         assert!(!s.contains(token));
         assert!(s.contains("ANTHROPIC_DEFAULT_HAIKU_MODEL = haiku"));
@@ -4253,7 +4529,7 @@ mod tests {
             checks: Vec::new(),
         };
         let s = build_config_summary(&insp, false);
-        assert!(s.contains("未找到 Claude 配置文件"));
+        assert!(s.contains(t("summary.config_missing")));
     }
 
     #[test]
@@ -4276,13 +4552,13 @@ mod tests {
 
     #[test]
     fn placeholder_copy_matches_design_spec() {
-        assert_eq!(PH_NAME, "例如：主力工作台");
-        assert_eq!(PH_URL, "https://api.example.com/anthropic");
-        assert_eq!(PH_MODELS_URL, "留空则沿用主 Base URL 的 /v1/models");
-        assert_eq!(PH_KEY, "粘贴 API Key 或 Token");
+        assert!(!t("ph.name").is_empty());
+        assert_eq!(t("ph.url"), "https://api.example.com/anthropic");
+        assert!(!t("ph.models_url").is_empty());
+        assert!(!t("ph.key").is_empty());
         // 三行占位模型，全部是设计稿里的示例 ID（真实模型目录仍来自用户输入/拉取）
         assert_eq!(
-            PH_MODELS.split("\r\n").collect::<Vec<_>>(),
+            t("ph.models").split("\r\n").collect::<Vec<_>>(),
             vec!["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
         );
         assert_eq!(EM_SETCUEBANNER, 0x1501);
@@ -4388,19 +4664,16 @@ mod tests {
             message: "无法确认 Claude 会话是否空闲，已取消写入：claude agents --json 未返回 PID 4444 的会话状态".into(),
         };
         let (title, body) = apply_failure_copy(&blocked);
-        assert_eq!(title, "配置应用失败");
-        assert_eq!(
-            body,
-            "未写入任何配置，\nclaude会话活动中，请中断或等待当前活动的claude会话。"
-        );
+        assert_eq!(title, apply_failed_title());
+        assert_eq!(body, apply_session_not_idle_message());
         assert!(!body.contains("claude agents"));
         assert!(!body.contains('…'));
         // 其他错误不能冒充“会话活动/未写入”，仍原样展示真实原因。
         let other = ApplyError::other("Claude 配置已更新，但本地历史保存失败，请重启应用核对状态：磁盘满");
         let (title2, body2) = apply_failure_copy(&other);
-        assert_eq!(title2, "配置应用失败");
+        assert_eq!(title2, apply_failed_title());
         assert_eq!(body2, other.message);
-        assert!(!body2.contains("未写入任何配置"));
+        assert_ne!(body2, apply_session_not_idle_message());
     }
 
     fn detected_fixture(token: Option<&str>, api_key: Option<&str>, model: &str) -> DetectedConfig {
@@ -4646,12 +4919,12 @@ mod tests {
         assert!(st.apply_in_flight.is_none());
         assert!(st.apply_success_until.is_none());
         let modal = st.modal.as_ref().expect("failure modal shown");
-        assert_eq!(modal.vm.title, "配置应用失败");
-        assert_eq!(modal.vm.message, APPLY_SESSION_NOT_IDLE_MESSAGE);
+        assert_eq!(modal.vm.title, apply_failed_title());
+        assert_eq!(modal.vm.message, apply_session_not_idle_message());
         assert!(!modal.vm.message.contains("claude agents --json"));
         assert!(modal.vm.danger);
         assert_eq!(modal.vm.buttons.len(), 1);
-        assert_eq!(modal.vm.buttons[0].label, "知道了");
+        assert_eq!(modal.vm.buttons[0].label, t("btn.got_it"));
         let after_fail = st.make_main_vm();
         assert_eq!(after_fail.apply_view, ApplyVisual::Idle);
         drop(st);
@@ -4663,31 +4936,37 @@ mod tests {
         // 新增空表单：与设计稿字面一致（{Base URL} 占位保留）
         assert_eq!(
             fetch_caption(false, "", ""),
-            "未填写模型列表地址时，默认请求 {Base URL}/v1/models。"
+            tf("editor.fetch_caption.new", &[("token", "{Base URL}")])
         );
         // 填入 Base URL 后展示真实地址，末尾斜杠去掉（避免 //v1/models）
         assert_eq!(
             fetch_caption(false, "", "https://api.example.com/anthropic///"),
-            "未填写模型列表地址时，默认请求 https://api.example.com/anthropic/v1/models。"
+            tf(
+                "editor.fetch_caption.new",
+                &[("token", "https://api.example.com/anthropic")]
+            )
         );
         // 编辑已有供应商且未设模型列表地址
         assert_eq!(
             fetch_caption(true, "", "https://api.example.com/anthropic"),
-            "沿用主 Base URL：将请求 https://api.example.com/anthropic/v1/models，自动翻页最多 20 页。"
+            tf(
+                "editor.fetch_caption.editing",
+                &[("token", "https://api.example.com/anthropic")]
+            )
         );
         assert_eq!(
             fetch_caption(true, "   ", ""),
-            "沿用主 Base URL：将请求 {Base URL}/v1/models，自动翻页最多 20 页。"
+            tf("editor.fetch_caption.editing", &[("token", "{Base URL}")])
         );
         // 单独设置了模型列表地址：无论新增/编辑、Base URL 是否为空，都提示请求该地址下的 /models
         assert_eq!(
             fetch_caption(false, "https://api.minimax.cn/v1", ""),
-            "已单独设置模型列表地址：将请求该地址下的 /models。"
+            t("editor.fetch_caption_custom")
         );
         assert_eq!(
             fetch_caption(true, "https://api.minimax.cn/v1", "https://api.example.com"),
-            "已单独设置模型列表地址：将请求该地址下的 /models。"
+            t("editor.fetch_caption_custom")
         );
-        assert_eq!(FETCH_IDLE_TEXT, "点击按钮后，才会按当前连接信息请求模型目录。");
+        assert!(!t("editor.fetch_idle").is_empty());
     }
 }

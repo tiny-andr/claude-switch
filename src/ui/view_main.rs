@@ -10,10 +10,11 @@ use super::icons::{self, Icon};
 use super::paint::{self, Canvas, Family, Font, HAlign, VAlign, Weight};
 use super::theme::*;
 use super::view::{
-    hero_stacked, ApplyVisual, ButtonStyle, DetailsVm, Focus, Hit, MainGeometry, MainVm, ProviderRowVm, Tone,
-    HERO_DETAIL_GAP, HERO_DETAIL_LABEL_W, HERO_DETAIL_ROW_H, HERO_DETAIL_VALUE_GAP, HERO_EYEBROW_H,
-    HERO_SLOTS_LABEL_W, HERO_SLOT_H, HERO_SLOTS_TOP_GAP,
+    hero_detail_label_w, hero_slots_label_w, hero_stacked, ApplyVisual, ButtonStyle, DetailsVm, Focus, Hit,
+    MainGeometry, MainVm, ProviderRowVm, Tone, HERO_DETAIL_GAP, HERO_DETAIL_ROW_H, HERO_DETAIL_VALUE_GAP,
+    HERO_EYEBROW_H, HERO_SLOT_H, HERO_SLOTS_TOP_GAP,
 };
+use claude_switch::i18n::{t, tf, tnf};
 use super::view_common::{apply_opacity, draw_button, draw_focus_ring, draw_hero_backdrop, on_dark, BtnState};
 
 const HERO_RADIUS: f32 = 24.0;
@@ -325,7 +326,7 @@ fn paint_refresh_button(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
     c.fill_round_rect(r, radius, bg);
     c.stroke_round_rect(r, radius, border, 1.0);
 
-    let label = "刷新";
+    let label = t("btn.refresh");
     let tw = c.text_width(label, label_font);
     let content_w = ICON_SIZE + GAP + tw;
     let start_x = r.x + (PAD_X - 1.0).max((r.w - content_w) / 2.0);
@@ -359,15 +360,15 @@ fn paint_hero_content(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
     c.fill_round_rect(Rect::new(inner_x, eb_y + eb_h / 2.0 - 0.75, 18.0, 1.5), 0.75, on_dark(148));
     let eb_font = Font::new(Family::Body, 11.5, Weight::Medium);
     let eb_x = inner_x + 18.0 + 9.0;
-    let eb_w = tracked_line(c, "当前 Claude 配置", eb_x, eb_y, eb_h, eb_font, on_dark(222), 1.05);
+    let eb_w = tracked_line(c, t("hero.current_config"), eb_x, eb_y, eb_h, eb_font, on_dark(222), 1.05);
     let pill_font = Font::new(Family::Body, 10.5, Weight::Medium);
-    let pill_tw = line_advance(c, "只读", pill_font, 0.8);
+    let pill_tw = line_advance(c, t("tag.read_only"), pill_font, 0.8);
     let pill_w = pill_tw + 17.0;
     let pill_h = 19.0f32;
     let pill = Rect::new(eb_x + eb_w + 10.0, eb_y + (eb_h - pill_h) / 2.0, pill_w, pill_h);
     c.fill_round_rect(pill, pill_h / 2.0, on_dark(20));
     c.stroke_round_rect(pill, pill_h / 2.0, on_dark(61), 1.0);
-    tracked_line(c, "只读", pill.x + 8.5, pill.y, pill.h, pill_font, on_dark(215), 0.8);
+    tracked_line(c, t("tag.read_only"), pill.x + 8.5, pill.y, pill.h, pill_font, on_dark(215), 0.8);
 
     // 刷新按钮紧跟在只读胶囊右侧，位于同一条 eyebrow 行上。
     paint_refresh_button(c, vm, g);
@@ -449,10 +450,10 @@ fn paint_hero_content(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
         let label_font = Font::new(Family::Body, 11.0, Weight::Medium);
         let value_font = Font::new(Family::Mono, 11.5, Weight::Regular);
         let label_track = 0.33f32;
-        let value_x = d.x + HERO_DETAIL_LABEL_W + HERO_DETAIL_VALUE_GAP;
+        let value_x = d.x + hero_detail_label_w() + HERO_DETAIL_VALUE_GAP;
         let value_w = (d.right() - value_x).max(40.0);
         let mut fy = d.y;
-        tracked_line(c, "Base URL", d.x, fy, HERO_DETAIL_ROW_H, label_font, on_dark(168), label_track);
+        tracked_line(c, t("field.base_url"), d.x, fy, HERO_DETAIL_ROW_H, label_font, on_dark(168), label_track);
         let (n_base, _) = tracked_paragraph(
             c,
             &vm.hero.base_url,
@@ -466,7 +467,7 @@ fn paint_hero_content(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
             usize::MAX,
         );
         fy += n_base.max(1) as f32 * HERO_DETAIL_ROW_H + HERO_DETAIL_GAP;
-        tracked_line(c, "认证 Key", d.x, fy, HERO_DETAIL_ROW_H, label_font, on_dark(168), label_track);
+        tracked_line(c, t("hero.auth_key"), d.x, fy, HERO_DETAIL_ROW_H, label_font, on_dark(168), label_track);
         tracked_paragraph(
             c,
             &vm.hero.auth_text,
@@ -490,16 +491,17 @@ fn paint_hero_content(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
         );
         let f_strong = Font::new(Family::Body, 12.0, Weight::Medium);
         let strong_lh = 17.0f32;
-        tracked_line(c, "可选槽位", area.x, area.y, strong_lh, f_strong, on_dark(224), 0.0);
+        tracked_line(c, t("hero.optional_slots"), area.x, area.y, strong_lh, f_strong, on_dark(224), 0.0);
         let f_small = Font::new(Family::Body, 10.5, Weight::Regular);
         let small_lh = 15.0f32;
         let small_y = area.y + strong_lh + 1.0;
-        let label_avail = HERO_SLOTS_LABEL_W;
-        if c.text_width("已设置才同步替换", f_small) <= label_avail {
-            tracked_line(c, "已设置才同步替换", area.x, small_y, small_lh, f_small, on_dark(150), 0.0);
+        let label_avail = hero_slots_label_w();
+        let hint = t("hero.optional_slots_hint");
+        if c.text_width(hint, f_small) <= label_avail {
+            tracked_line(c, hint, area.x, small_y, small_lh, f_small, on_dark(150), 0.0);
         } else {
             let sr = Rect::new(area.x, small_y, label_avail, small_lh);
-            c.text_ellipsis("已设置才同步替换", sr, f_small, on_dark(150), HAlign::Left, VAlign::Middle);
+            c.text_ellipsis(hint, sr, f_small, on_dark(150), HAlign::Left, VAlign::Middle);
         }
 
         let f_key = Font::new(Family::Mono, 10.0, Weight::Regular);
@@ -571,7 +573,7 @@ fn paint_wb_head(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
     let df = Font::new(Family::Body, 13.0, Weight::Regular);
     let avail = (g.add_btn.x - 16.0 - hx).max(0.0);
 
-    let title = "供应商与模型";
+    let title = t("main.title");
     if avail > 1.0 {
         let title_w = line_advance(c, title, h2, 0.095);
         if title_w <= avail + 0.01 {
@@ -582,7 +584,7 @@ fn paint_wb_head(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
         }
     }
 
-    let desc = "选择供应商与模型，再检测或应用到 Claude。";
+    let desc = t("main.subtitle");
     if avail > 1.0 {
         if c.text_width(desc, df) <= avail {
             tracked_line(c, desc, hx, desc_y, desc_lh, df, MUTED, 0.0);
@@ -603,7 +605,7 @@ fn paint_wb_head(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
         g.add_btn,
         ButtonStyle::Soft,
         Some(Icon::Plus),
-        "新增供应商",
+        t("btn.add_provider"),
         14.0,
         18.0,
         8.0,
@@ -651,7 +653,7 @@ fn draw_column_header(c: &mut Canvas, rect: Rect, title: &str, count: &str) {
 fn paint_providers(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
     let head = g.prov_head;
     // 列头计数按设计规范由当前库实时生成：`${n} 家`，右对齐到列右缘。
-    draw_column_header(c, head, "供应商列表", &format!("{} 家", vm.providers.len()));
+    draw_column_header(c, head, t("main.providers_header"), &tnf("main.providers_count", vm.providers.len(), &[]));
 
     let list = g.prov_list;
     if vm.providers.is_empty() {
@@ -659,9 +661,8 @@ fn paint_providers(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
             c,
             list,
             Icon::Inbox,
-            "还没有供应商",
-            // 两行各自成句且长度相近：窄列（约 200–240px）也不会把标点或一个「供应商」孤零零甩到下一行。
-            "点击“新增供应商”\n创建第一个供应商。",
+            t("main.empty_providers_title"),
+            t("main.empty_providers_body"),
         );
     } else {
         c.push_clip(list);
@@ -693,7 +694,7 @@ fn paint_providers(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
         st.hover = vm.hover == Some(Hit::EditProvider) && !st.disabled;
         st.pressed = vm.pressed == Some(Hit::EditProvider) && !st.disabled;
         st.focused = vm.focus == Some(Focus::EditProvider);
-        draw_button(c, g.edit_btn, ButtonStyle::Ghost, Some(Icon::Pencil), "编辑", 13.0, 16.0, 6.0, 10.0, 10.0, &st);
+        draw_button(c, g.edit_btn, ButtonStyle::Ghost, Some(Icon::Pencil), t("btn.edit"), 13.0, 16.0, 6.0, 10.0, 10.0, &st);
     }
     // 删除
     {
@@ -702,12 +703,12 @@ fn paint_providers(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
         st.hover = vm.hover == Some(Hit::DeleteProvider) && !st.disabled;
         st.pressed = vm.pressed == Some(Hit::DeleteProvider) && !st.disabled;
         st.focused = vm.focus == Some(Focus::DeleteProvider);
-        draw_button(c, g.delete_btn, ButtonStyle::Ghost, Some(Icon::Trash), "删除", 13.0, 16.0, 6.0, 10.0, 10.0, &st);
+        draw_button(c, g.delete_btn, ButtonStyle::Ghost, Some(Icon::Trash), t("btn.delete"), 13.0, 16.0, 6.0, 10.0, 10.0, &st);
     }
     // 右侧提示：仅当删除按钮右侧还剩 ≥70px 时才画（窄列优先保证按钮本身）。
     let remaining = act.right() - g.delete_btn.right() - 8.0;
     if remaining >= 70.0 {
-        let hint = "双击可编辑";
+        let hint = t("main.double_click_hint");
         let hf = Font::new(Family::Body, 11.0, Weight::Regular);
         let hw = c.text_width(hint, hf);
         if hw <= remaining + 0.5 {
@@ -798,7 +799,7 @@ fn paint_provider_row(c: &mut Canvas, vm: &MainVm, i: usize, p: &ProviderRowVm, 
     // 第二行：当前配置显示绿色状态胶囊；其他行保留中性的模型数量说明。
     let sub_y = bg_r.y + 21.5;
     if current {
-        let label = "当前配置";
+        let label = t("provider.current_badge");
         let f = Font::new(Family::Body, 11.0, Weight::Medium);
         let tw = c.text_width(label, f);
         let pad_l = 8.0f32;
@@ -891,17 +892,17 @@ fn paint_models(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
     let head = g.model_head;
     // `${n} 个`；未选供应商时为单个破折号「—」。
     let count_text = match vm.selected_provider {
-        Some(_) => format!("{} 个", vm.models.len()),
+        Some(_) => tnf("main.models_count", vm.models.len(), &[]),
         None => "—".to_string(),
     };
-    draw_column_header(c, head, "模型列表", &count_text);
+    draw_column_header(c, head, t("main.models_header"), &count_text);
 
     let list = g.model_list;
     if vm.models.is_empty() {
         if vm.selected_provider.is_none() {
-            draw_empty_state(c, list, Icon::Inbox, "等待选择供应商", "模型列表会随所选供应商更新。");
+            draw_empty_state(c, list, Icon::Inbox, t("main.models_empty_wait_title"), t("main.models_empty_wait_body"));
         } else {
-            draw_empty_state(c, list, Icon::Inbox, "还没有模型", "可在“编辑”中手动填写或拉取模型 ID。");
+            draw_empty_state(c, list, Icon::Inbox, t("main.models_empty_title"), t("main.models_empty_body"));
         }
         return;
     }
@@ -967,18 +968,18 @@ fn paint_details(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
     // 先量标签组宽度，标题只在剩余宽度内截断，两者永不重叠。
     let tag_font = Font::new(Family::Body, 11.5, Weight::Medium);
     let tag_track = 0.345f32;
-    let tag_w = line_advance(c, "只读", tag_font, tag_track);
+    let tag_w = line_advance(c, t("tag.read_only"), tag_font, tag_track);
     let group_w = 13.0 + 5.0 + tag_w;
     let show_tag = head.w >= group_w + 4.0;
     let gx = head.right() - group_w;
     let title_w = if show_tag { (gx - 8.0 - head.x).max(0.0) } else { head.w };
     if title_w > 1.0 {
-        draw_column_title(c, Rect::new(head.x, head.y, title_w, head.h), "连接档案");
+        draw_column_title(c, Rect::new(head.x, head.y, title_w, head.h), t("main.details_title"));
     }
     if show_tag {
         let lock_r = Rect::new(gx, head.cy() - 6.5, 13.0, 13.0);
         icons::draw(c, Icon::Lock, lock_r, MUTED, 1.8);
-        tracked_line(c, "只读", gx + 18.0, head.y, head.h, tag_font, MUTED, tag_track);
+        tracked_line(c, t("tag.read_only"), gx + 18.0, head.y, head.h, tag_font, MUTED, tag_track);
     }
 
     let body = g.details_body;
@@ -987,8 +988,8 @@ fn paint_details(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
             c,
             body,
             Icon::Inbox,
-            "未选择供应商",
-            "可点击“新增供应商”开始创建。",
+            t("main.details_empty_title"),
+            t("main.details_empty_body"),
         );
         return;
     };
@@ -1008,7 +1009,7 @@ fn paint_details_content(c: &mut Canvas, d: &DetailsVm, body: Rect) {
 
     // ---- headline：名称 + id-chip ----
     let chip_font = Font::new(Family::Mono, 11.0, Weight::Regular);
-    let chip_text = format!("供应商 ID · {}", d.id_text);
+    let chip_text = tf("details.provider_id", &[("id", d.id_text.as_str())]);
     let chip_tw = c.text_width(&chip_text, chip_font);
     let chip_h = 22.5f32;
     let chip_w = (chip_tw + 20.0).min((w * 0.62).max(72.0)).min(w.max(0.0));
@@ -1016,7 +1017,7 @@ fn paint_details_content(c: &mut Canvas, d: &DetailsVm, body: Rect) {
 
     let label_font = Font::new(Family::Body, 11.0, Weight::Regular);
     let label_lh = 16.5f32;
-    tracked_line(c, "名称", x, body.y, label_lh, label_font, MUTED, 0.88);
+    tracked_line(c, t("details.label.name"), x, body.y, label_lh, label_font, MUTED, 0.88);
 
     let name_font = Font::new(Family::Body, 19.0, Weight::Medium);
     let name_lh = 25.65f32;
@@ -1067,7 +1068,7 @@ fn paint_details_content(c: &mut Canvas, d: &DetailsVm, body: Rect) {
     let mut y = dl_top;
 
     // 1) Base URL（跨两列）
-    tracked_line(c, "Base URL", x, y, dt_lh, dt_font, MUTED, dt_track);
+    tracked_line(c, t("field.base_url"), x, y, dt_lh, dt_font, MUTED, dt_track);
     let dd_y = y + dt_lh + dt_mb;
     let (nb, _) = tracked_paragraph(
         c,
@@ -1084,7 +1085,7 @@ fn paint_details_content(c: &mut Canvas, d: &DetailsVm, body: Rect) {
     y = dd_y + nb.max(1) as f32 * code_lh + item_gap;
 
     // 2) Messages 端点（跨两列）
-    tracked_line(c, "Messages 端点", x, y, dt_lh, dt_font, MUTED, dt_track);
+    tracked_line(c, t("field.messages_endpoint"), x, y, dt_lh, dt_font, MUTED, dt_track);
     let dd_y = y + dt_lh + dt_mb;
     let (nm, _) = tracked_paragraph(
         c,
@@ -1101,8 +1102,8 @@ fn paint_details_content(c: &mut Canvas, d: &DetailsVm, body: Rect) {
     y = dd_y + nm.max(1) as f32 * code_lh + item_gap;
 
     // 3) 认证方式 | API Key（同一行两列）
-    tracked_line(c, "认证方式", x, y, dt_lh, dt_font, MUTED, dt_track);
-    tracked_line(c, "API Key", col2_x, y, dt_lh, dt_font, MUTED, dt_track);
+    tracked_line(c, t("field.auth_mode"), x, y, dt_lh, dt_font, MUTED, dt_track);
+    tracked_line(c, t("field.api_key"), col2_x, y, dt_lh, dt_font, MUTED, dt_track);
     let dd_y = y + dt_lh + dt_mb;
     let (na, _) = tracked_paragraph(
         c,
@@ -1122,7 +1123,7 @@ fn paint_details_content(c: &mut Canvas, d: &DetailsVm, body: Rect) {
     y = dd_y + left_h.max(code_lh) + item_gap;
 
     // 4) 模型数（半栏宽，左列；13.5 Regular / 1.55 FG）
-    tracked_line(c, "模型数", x, y, dt_lh, dt_font, MUTED, dt_track);
+    tracked_line(c, t("field.model_count"), x, y, dt_lh, dt_font, MUTED, dt_track);
     let dd_y = y + dt_lh + dt_mb;
     let count_text = d.model_count.to_string();
     let count_r = Rect::new(x, dd_y, col_w, dd_lh);
@@ -1130,12 +1131,12 @@ fn paint_details_content(c: &mut Canvas, d: &DetailsVm, body: Rect) {
     y = dd_y + dd_lh + item_gap;
 
     // 5) 模型列表地址（跨两列；Some 时跟 OpenAI 兼容 inline-tag）
-    tracked_line(c, "模型列表地址", x, y, dt_lh, dt_font, MUTED, dt_track);
+    tracked_line(c, t("field.models_url"), x, y, dt_lh, dt_font, MUTED, dt_track);
     let dd_y = y + dt_lh + dt_mb;
     match d.models_url.as_deref().filter(|s| !s.is_empty()) {
         Some(base) => {
             let url = format!("{base}/models");
-            let tag_text = "OpenAI 兼容";
+            let tag_text = t("details.openai_compatible");
             let tag_font = Font::new(Family::Body, 11.0, Weight::Medium);
             let tag_tw = c.text_width(tag_text, tag_font);
             let tag_w = tag_tw + 14.0;
@@ -1168,7 +1169,7 @@ fn paint_details_content(c: &mut Canvas, d: &DetailsVm, body: Rect) {
         None => {
             tracked_paragraph(
                 c,
-                "未单独设置（沿用主 Base URL 的 /v1/models）",
+                t("details.models_url_unset"),
                 x,
                 dd_y,
                 w,
@@ -1246,7 +1247,7 @@ fn paint_deck(c: &mut Canvas, vm: &MainVm, g: &MainGeometry, d_bg: u32) {
             g.undo_btn,
             ButtonStyle::Ghost,
             Some(Icon::Undo),
-            "撤销上次切换",
+            t("btn.undo"),
             14.0,
             18.0,
             8.0,
@@ -1273,7 +1274,7 @@ fn paint_test_button(c: &mut Canvas, vm: &MainVm, g: &MainGeometry, d_bg: u32) {
         bs.hover = vm.hover == Some(Hit::Test) && !bs.disabled;
         bs.pressed = vm.pressed == Some(Hit::Test) && !bs.disabled;
         bs.focused = vm.focus == Some(Focus::Test);
-        let label = "取消检测";
+        let label = t("btn.cancel_check");
         if !cancelling {
             draw_button(c, r, ButtonStyle::Soft, Some(Icon::X), label, 14.0, 18.0, 8.0, 14.0, 16.0, &bs);
         } else {
@@ -1301,7 +1302,7 @@ fn paint_test_button(c: &mut Canvas, vm: &MainVm, g: &MainGeometry, d_bg: u32) {
             r,
             ButtonStyle::Outline,
             Some(Icon::Key),
-            "测试所选 Key",
+            t("btn.test_key"),
             14.0,
             18.0,
             8.0,
@@ -1355,7 +1356,7 @@ fn paint_apply_idle(c: &mut Canvas, vm: &MainVm, r: Rect, d_bg: u32) {
 
     let fg = if disabled { apply_opacity(ACCENT_ON, d_bg, 0.42) } else { ACCENT_ON };
     let f = Font::new(Family::Body, 14.0, Weight::Medium);
-    let text = "应用所选模型到 Claude";
+    let text = t("btn.apply");
     let tw = c.text_width(text, f);
     let gap = 8.0f32;
     let arrow_w = 18.0f32;
@@ -1444,7 +1445,7 @@ fn paint_apply_progress(c: &mut Canvas, r: Rect, progress: f32, sheen: f32) {
 
     // 文案保持原动作名称：按钮形状和文字不变，改变的是它自身的底色与光效。
     let f = Font::new(Family::Body, 14.0, Weight::Medium);
-    let text = "应用所选模型到 Claude";
+    let text = t("btn.apply");
     let tw = c.text_width(text, f);
     let gap = 8.0f32;
     let arrow_w = 18.0f32;
@@ -1467,7 +1468,7 @@ fn paint_apply_success(c: &mut Canvas, r: Rect) {
     c.fill_round_rect(r, radius, SUCCESS_BTN);
 
     let f = Font::new(Family::Body, 14.0, Weight::Medium);
-    let text = "应用成功";
+    let text = t("btn.apply_success");
     let tw = c.text_width(text, f);
     let icon = 18.0f32;
     let gap = 8.0f32;

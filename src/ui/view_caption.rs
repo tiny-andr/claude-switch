@@ -10,10 +10,8 @@
 use super::icons::{self, Icon};
 use super::paint::{Canvas, Family, Font, HAlign, VAlign, Weight};
 use super::theme::*;
-use super::view::{caption_badge_reserve, caption_refresh_width, CaptionButtons, Hit, CAPTION_STRIP_H};
-
-/// 标题文字：与传给 `CreateWindowExW` 的窗口标题一致（任务栏、Alt-Tab 仍旧显示它）。
-pub const WINDOW_TITLE: &str = "Claude 模型切换器";
+use super::view::{CaptionButtons, Hit, CAPTION_STRIP_H};
+use claude_switch::i18n::{self, Lang};
 
 const BRAND_X: f32 = 14.0;
 const BRAND_SIZE: f32 = 20.0;
@@ -39,12 +37,13 @@ pub fn paint_caption(c: &mut Canvas, width: f32, hover: Option<Hit>, maximized: 
         return;
     }
     let cb = CaptionButtons::new(width);
+    let lang = i18n::current_lang();
+    let layout = i18n::caption_layout(width, lang);
     // ---- 品牌标记 + 标题 ----
     let title_left = BRAND_X + BRAND_SIZE + BRAND_GAP;
-    // 标题条中段还放着会话状态徽章与「刷新」按钮；标题可占宽度在它们左侧截止，
-    // 窄窗口时宁可省略标题也不与控件叠字。预留宽度与几何层使用同一组函数计算。
-    let controls_left = cb.minimize.x - 10.0 - caption_refresh_width() - 8.0 - caption_badge_reserve();
-    let title_right = (controls_left - 12.0).max(0.0);
+    // 标题条中段预留给语言选择器、会话状态徽章与「刷新」按钮；标题可占宽度在它们左侧截止，
+    // 窄窗口时宁可省略标题也不与控件叠字。预留宽度与命中几何同源（i18n::caption_layout）。
+    let title_right = layout.title_right;
     if width >= 68.0 {
         let brand = Rect::new(
             BRAND_X,
@@ -58,7 +57,7 @@ pub fn paint_caption(c: &mut Canvas, width: f32, hover: Option<Hit>, maximized: 
         if title_rect.w > 12.0 {
             let f = Font::new(Family::Body, TITLE_FONT, Weight::Medium);
             c.text_ellipsis(
-                WINDOW_TITLE,
+                i18n::t("app.title"),
                 title_rect,
                 f,
                 argb(0xD8, FG),
@@ -66,6 +65,10 @@ pub fn paint_caption(c: &mut Canvas, width: f32, hover: Option<Hit>, maximized: 
                 VAlign::Middle,
             );
         }
+    }
+    // ---- 语言选择器（位于窗口按钮左侧） ----
+    if let Some(r) = cb.language {
+        paint_language_selector(c, r, lang, width, hover == Some(Hit::Language));
     }
     // ---- 窗口按钮 ----
     paint_button(c, cb.minimize, ButtonKind::Minimize, hover == Some(Hit::WinMinimize));
@@ -119,6 +122,101 @@ fn paint_button(c: &mut Canvas, r: Rect, kind: ButtonKind, hovered: bool) {
             c.line(cx - 4.6, cy - 4.6, cx + 4.6, cy + 4.6, icon_col, GLYPH_W);
             c.line(cx + 4.6, cy - 4.6, cx - 4.6, cy + 4.6, icon_col, GLYPH_W);
         }
+    }
+}
+
+/// 标题条上的语言选择胶囊：暖色圆角底 + 细边 + 悬停态，右侧小 chevron。
+/// 宽度由 `i18n::caption_layout` 按当前文案实测估算，绘制与命中共用同一矩形。
+fn paint_language_selector(c: &mut Canvas, r: Rect, lang: Lang, window_w: f32, hovered: bool) {
+    if r.w <= 2.0 || r.h <= 2.0 {
+        return;
+    }
+    let mode = i18n::language_selector_mode(window_w);
+    let Some(label) = i18n::language_selector_label(lang, mode) else {
+        return;
+    };
+    let radius = r.h / 2.0;
+    let bg = if hovered {
+        SURFACE_WARM
+    } else {
+        mix(SURFACE_WARM, SURFACE, 140)
+    };
+    let border = if hovered {
+        mix(FG, BORDER, 58)
+    } else {
+        BORDER
+    };
+    c.fill_round_rect(r, radius, bg);
+    c.stroke_round_rect(r, radius, border, 1.0);
+
+    let font = Font::new(Family::Body, i18n::LANGUAGE_SELECTOR_FONT, Weight::Medium);
+    let chev_w = 10.0f32;
+    let chev_gap = 6.0f32;
+    let text_x = r.x + 10.0;
+    let text_w = (r.right() - 10.0 - chev_gap - chev_w - text_x).max(4.0);
+    c.text_ellipsis(
+        label,
+        Rect::new(text_x, r.y, text_w, r.h),
+        font,
+        FG2,
+        HAlign::Left,
+        VAlign::Middle,
+    );
+    let chev = Rect::new(r.right() - 10.0 - chev_w, r.cy() - chev_w / 2.0, chev_w, chev_w);
+    icons::draw(c, Icon::ChevronDown, chev, MUTED, 1.6);
+}
+
+/// 语言弹出菜单：自绘圆角面板 + 7 个原生语言名，活动项左侧画 check。
+/// `menu` 由 `i18n::language_menu_layout` 生成，绘制项与命中项是同一组矩形。
+pub fn paint_language_menu(
+    c: &mut Canvas,
+    menu: &i18n::LanguageMenuLayout,
+    active: Lang,
+    hover: Option<usize>,
+    focus: Option<usize>,
+) {
+    let p = Rect::new(menu.panel.x, menu.panel.y, menu.panel.w, menu.panel.h);
+    if p.w <= 2.0 || p.h <= 2.0 {
+        return;
+    }
+    for i in 0..3 {
+        let off = 3.0 + i as f32 * 2.0;
+        let sh = Rect::new(p.x + 1.0, p.y + off, p.w - 2.0, p.h);
+        c.fill_round_rect(sh, 12.0, argb(14 - i as u8 * 4, FG));
+    }
+    c.fill_round_rect(p, 12.0, SURFACE);
+    c.stroke_round_rect(p, 12.0, BORDER, 1.0);
+
+    let font = Font::new(Family::Body, i18n::LANG_MENU_FONT, Weight::Medium);
+    let font_regular = Font::new(Family::Body, i18n::LANG_MENU_FONT, Weight::Regular);
+    let check_pad = i18n::LANG_MENU_SIDE_PAD - i18n::LANG_MENU_PAD;
+    for (i, item) in menu.items.iter().enumerate() {
+        let r = Rect::new(item.x, item.y + 1.0, item.w, (item.h - 2.0).max(1.0));
+        let highlighted = hover == Some(i) || focus == Some(i);
+        if highlighted {
+            c.fill_round_rect(r, 8.0, mix(SURFACE_WARM, SURFACE, 170));
+        }
+        let is_active = i == active.index();
+        let check_cx = r.x + check_pad + i18n::LANG_MENU_CHECK_W / 2.0;
+        if is_active {
+            icons::draw(
+                c,
+                Icon::Check,
+                Rect::new(check_cx - 7.0, r.cy() - 7.0, 14.0, 14.0),
+                FG,
+                2.0,
+            );
+        }
+        let text_x = r.x + check_pad + i18n::LANG_MENU_CHECK_W + i18n::LANG_MENU_GAP;
+        let text_w = (r.right() - check_pad - text_x).max(4.0);
+        c.text_ellipsis(
+            Lang::ALL[i].native_name(),
+            Rect::new(text_x, r.y, text_w, r.h),
+            if is_active { font } else { font_regular },
+            if is_active { FG } else { FG2 },
+            HAlign::Left,
+            VAlign::Middle,
+        );
     }
 }
 
@@ -182,6 +280,27 @@ mod tests {
         let hot_min = render(800.0, Some(Hit::WinMinimize), false);
         assert_ne!(hot_min[min_idx] & 0x00FF_FFFF, cold[min_idx] & 0x00FF_FFFF, "最小化按钮悬停应有底色");
         let _ = CAPTION_BTN_H;
+    }
+
+    #[test]
+    fn language_selector_and_popup_paint_without_panic() {
+        for w in [700.0f32, 800.0, 1000.0, 1280.0] {
+            let px = render(w, Some(Hit::Language), false);
+            let base = render(w, None, false);
+            assert_ne!(px, base, "{w}: hovered language selector must paint");
+        }
+        let selector = i18n::language_selector_rect(1280.0, i18n::current_lang()).unwrap();
+        let menu = i18n::language_menu_layout(1280.0, 900.0, selector);
+        let mut c = Canvas::new(1280, 900, 1.0);
+        c.clear(BG);
+        paint_language_menu(&mut c, &menu, i18n::current_lang(), Some(2), Some(2));
+        // Every painted item row has ink in its label area.
+        for (i, item) in menu.items.iter().enumerate() {
+            let y = item.y + item.h / 2.0;
+            let has_ink = (item.x as i32..item.right() as i32)
+                .any(|x| c.pixel(x, y as i32) != BG);
+            assert!(has_ink, "menu item {i} should be painted");
+        }
     }
 
     #[test]

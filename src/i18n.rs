@@ -1,0 +1,1880 @@
+//! Phase 1 localization infrastructure.
+//!
+//! - Seven target locales: English (default / source language), Simplified Chinese,
+//!   Spanish, French, German, Japanese, and Brazilian Portuguese.
+//! - English and zh-CN tables are complete; the remaining five tables are empty and
+//!   transparently fall back to English.
+//! - Lookup is a small static `&[(&str, &str)]` scan (no external crate). Tables use
+//!   stable identifier keys, never the English text itself.
+//! - Simple `{name}` placeholder interpolation plus a plural helper keyed by
+//!   `<base>.one` / `<base>.other` (zh-CN/ja use a single form stored under both keys).
+//! - Active language lives in an [`AtomicU8`] so UI code can re-render immediately.
+//! - Preferences live in `prefs.json` next to the vault (`state.dat`), never inside
+//!   the vault and never exported/imported.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+// ---------------------------------------------------------------------------
+// Language enum
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Lang {
+    En = 0,
+    ZhCn = 1,
+    Es = 2,
+    Fr = 3,
+    De = 4,
+    Ja = 5,
+    PtBr = 6,
+}
+
+impl Lang {
+    pub const ALL: [Lang; 7] = [
+        Lang::En,
+        Lang::ZhCn,
+        Lang::Es,
+        Lang::Fr,
+        Lang::De,
+        Lang::Ja,
+        Lang::PtBr,
+    ];
+
+    /// Native display name shown in the language selector and popup menu.
+    pub fn native_name(self) -> &'static str {
+        match self {
+            Lang::En => "English",
+            Lang::ZhCn => "简体中文",
+            Lang::Es => "Español",
+            Lang::Fr => "Français",
+            Lang::De => "Deutsch",
+            Lang::Ja => "日本語",
+            Lang::PtBr => "Português (Brasil)",
+        }
+    }
+
+    /// Short code for narrow caption layouts.
+    pub fn short_code(self) -> &'static str {
+        match self {
+            Lang::En => "EN",
+            Lang::ZhCn => "中",
+            Lang::Es => "ES",
+            Lang::Fr => "FR",
+            Lang::De => "DE",
+            Lang::Ja => "JA",
+            Lang::PtBr => "PT",
+        }
+    }
+
+    /// Stable code used in `prefs.json` and locale matching.
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::En => "en",
+            Lang::ZhCn => "zh-CN",
+            Lang::Es => "es",
+            Lang::Fr => "fr",
+            Lang::De => "de",
+            Lang::Ja => "ja",
+            Lang::PtBr => "pt-BR",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Lang> {
+        let lower = code.trim().replace('_', "-").to_ascii_lowercase();
+        match lower.as_str() {
+            "en" | "en-us" | "en-gb" => Some(Lang::En),
+            "zh-cn" | "zh-hans" | "zh-sg" => Some(Lang::ZhCn),
+            "zh" | "zh-tw" | "zh-hk" | "zh-hant" => Some(Lang::ZhCn),
+            "es" | "es-es" | "es-mx" => Some(Lang::Es),
+            "fr" | "fr-fr" | "fr-ca" => Some(Lang::Fr),
+            "de" | "de-de" | "de-at" | "de-ch" => Some(Lang::De),
+            "ja" | "ja-jp" => Some(Lang::Ja),
+            "pt-br" | "pt" | "pt-pt" => Some(Lang::PtBr),
+            _ => None,
+        }
+    }
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    /// zh-CN and ja do not distinguish singular/plural forms.
+    pub fn uses_single_plural(self) -> bool {
+        matches!(self, Lang::ZhCn | Lang::Ja)
+    }
+
+    /// Body font family for this locale.
+    pub fn body_font(self) -> BodyFont {
+        match self {
+            Lang::ZhCn => BodyFont::YaHeiUi,
+            Lang::Ja => BodyFont::YuGothicUi,
+            Lang::En | Lang::Es | Lang::Fr | Lang::De | Lang::PtBr => BodyFont::SegoeUi,
+        }
+    }
+
+    pub fn table(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Lang::En => TABLE_EN,
+            Lang::ZhCn => TABLE_ZH_CN,
+            Lang::Es => TABLE_ES,
+            Lang::Fr => TABLE_FR,
+            Lang::De => TABLE_DE,
+            Lang::Ja => TABLE_JA,
+            Lang::PtBr => TABLE_PT_BR,
+        }
+    }
+}
+
+impl Default for Lang {
+    fn default() -> Self {
+        Lang::En
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BodyFont {
+    SegoeUi,
+    YaHeiUi,
+    YuGothicUi,
+}
+
+impl BodyFont {
+    pub fn face_name(self) -> &'static str {
+        match self {
+            BodyFont::SegoeUi => "Segoe UI",
+            BodyFont::YaHeiUi => "Microsoft YaHei UI",
+            BodyFont::YuGothicUi => "Yu Gothic UI",
+        }
+    }
+}
+
+/// Pure font-family selection per locale (tested on every platform).
+pub fn body_font_family(lang: Lang) -> &'static str {
+    lang.body_font().face_name()
+}
+
+// ---------------------------------------------------------------------------
+// Active language global
+// ---------------------------------------------------------------------------
+
+static CURRENT_LANG: AtomicU8 = AtomicU8::new(Lang::En as u8);
+
+pub fn current_lang() -> Lang {
+    match CURRENT_LANG.load(Ordering::SeqCst) {
+        1 => Lang::ZhCn,
+        2 => Lang::Es,
+        3 => Lang::Fr,
+        4 => Lang::De,
+        5 => Lang::Ja,
+        6 => Lang::PtBr,
+        _ => Lang::En,
+    }
+}
+
+pub fn set_lang(lang: Lang) {
+    CURRENT_LANG.store(lang as u8, Ordering::SeqCst);
+}
+
+// ---------------------------------------------------------------------------
+// Lookup / interpolation / plural
+// ---------------------------------------------------------------------------
+
+fn lookup_in(table: &'static [(&'static str, &'static str)], key: &str) -> Option<&'static str> {
+    table
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, value)| *value)
+}
+
+/// Look up `key` for an explicit locale; falls back to English, then to the key.
+pub fn t_for(lang: Lang, key: &'static str) -> &'static str {
+    lookup_in(lang.table(), key)
+        .or_else(|| lookup_in(TABLE_EN, key))
+        .unwrap_or(key)
+}
+
+/// Look up `key` in the active locale.
+pub fn t(key: &'static str) -> &'static str {
+    t_for(current_lang(), key)
+}
+
+/// Replace `{name}` placeholders in `template` with the matching argument value.
+/// Unknown or malformed placeholders are left untouched. Replacement values are
+/// never re-scanned, so a value containing braces is safe.
+pub fn interpolate(template: &str, args: &[(&str, &str)]) -> String {
+    if args.is_empty() || !template.contains('{') {
+        return template.to_string();
+    }
+    let mut out = String::with_capacity(template.len() + 8);
+    let bytes = template.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if let Some(rel_end) = template[i + 1..].find('}') {
+                let end = i + 1 + rel_end;
+                let name = &template[i + 1..end];
+                if let Some((_, value)) = args.iter().find(|(k, _)| *k == name) {
+                    out.push_str(value);
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = template[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub fn tf_for(lang: Lang, key: &'static str, args: &[(&str, &str)]) -> String {
+    interpolate(t_for(lang, key), args)
+}
+
+pub fn tf(key: &'static str, args: &[(&str, &str)]) -> String {
+    interpolate(t(key), args)
+}
+
+/// Plural form lookup for a count. Tables store `<base>.one` and `<base>.other`;
+/// zh-CN/ja always use `.other` (both entries hold the same single form there).
+pub fn tn_for(lang: Lang, base: &'static str, n: usize) -> &'static str {
+    let suffix = if lang.uses_single_plural() || n != 1 {
+        ".other"
+    } else {
+        ".one"
+    };
+    let key = format!("{base}{suffix}");
+    t_for_dynamic(lang, &key)
+}
+
+fn t_for_dynamic(lang: Lang, key: &str) -> &'static str {
+    lookup_in(lang.table(), key)
+        .or_else(|| lookup_in(TABLE_EN, key))
+        .unwrap_or_else(|| {
+            // All keys in the tables are &'static str; dynamic plural keys always exist.
+            // If one is missing, fall back to the base key handed to tn() by the caller
+            // only through the static key path, so a missing entry returns a stable "".
+            ""
+        })
+}
+
+pub fn tn(base: &'static str, n: usize) -> &'static str {
+    tn_for(current_lang(), base, n)
+}
+
+/// Plural lookup + interpolation with `{n}` automatically supplied.
+pub fn tnf_for(lang: Lang, base: &'static str, n: usize, args: &[(&str, &str)]) -> String {
+    let template = tn_for(lang, base, n);
+    let n_str = n.to_string();
+    let mut all: Vec<(&str, &str)> = Vec::with_capacity(args.len() + 1);
+    all.push(("n", n_str.as_str()));
+    all.extend_from_slice(args);
+    interpolate(template, &all)
+}
+
+pub fn tnf(base: &'static str, n: usize, args: &[(&str, &str)]) -> String {
+    tnf_for(current_lang(), base, n, args)
+}
+
+// ---------------------------------------------------------------------------
+// String tables
+// ---------------------------------------------------------------------------
+
+pub const TABLE_EN: &[(&str, &str)] = &[
+    // Application / startup
+    ("app.title", "Claude Model Switcher"),
+    (
+        "start.already_running",
+        "Another ClaudeSwitch window or ClaudeSwitchCli command is already running. Please wait for it to finish and try again.",
+    ),
+    (
+        "err.lock_failed",
+        "Claude Model Switcher could not start:\nCould not create the application lock ({err}).",
+    ),
+    ("err.start_failed", "Claude Model Switcher could not start:\n{err}"),
+    ("err.init_service", "Failed to initialize service: {e}"),
+    ("err.create_window", "Could not create the main window"),
+    // Buttons
+    ("btn.refresh", "Refresh"),
+    ("btn.add_provider", "Add provider"),
+    ("btn.edit", "Edit"),
+    ("btn.delete", "Delete"),
+    ("btn.apply", "Apply selected model to Claude"),
+    ("btn.apply_success", "Applied"),
+    ("btn.cancel_check", "Cancel check"),
+    ("btn.test_key", "Test selected key"),
+    ("btn.undo", "Undo last switch"),
+    ("btn.save_provider", "Save provider"),
+    ("btn.cancel", "Cancel"),
+    ("btn.copied", "Copied"),
+    ("btn.copy_key", "Copy key"),
+    ("btn.got_it", "Got it"),
+    // Common tags / values / fields
+    ("tag.read_only", "Read-only"),
+    ("value.unset", "Not set"),
+    ("field.base_url", "Base URL"),
+    ("field.api_key", "API Key"),
+    ("field.auth_mode", "Authentication"),
+    ("field.messages_endpoint", "Messages endpoint"),
+    ("field.model_count", "Models"),
+    ("field.models_url", "Models URL"),
+    ("list.separator", ", "),
+    ("list.semicolon_separator", "; "),
+    // Hero
+    ("hero.current_config", "Current Claude config"),
+    ("hero.auth_key", "Auth key"),
+    ("hero.optional_slots", "Optional slots"),
+    ("hero.optional_slots_hint", "Replaced when set"),
+    ("hero.auth_token_only", "ANTHROPIC_AUTH_TOKEN = {token}"),
+    ("hero.auth_api_key_only", "ANTHROPIC_API_KEY = {key}"),
+    (
+        "hero.auth_both_ambiguous",
+        "ANTHROPIC_AUTH_TOKEN = {token}; ANTHROPIC_API_KEY = {key} (both set, ambiguous)",
+    ),
+    (
+        "hero.slots_summary_header",
+        "Optional slots (replaced only when set):",
+    ),
+    (
+        "hero.warning.pending",
+        "An unfinished switch record exists: switching and undo are paused. Check your Claude configuration first.",
+    ),
+    (
+        "hero.warning.read_failed",
+        "Failed to read Claude configuration: {err}",
+    ),
+    (
+        "hero.warning.no_config",
+        "No Claude configuration detected yet. Complete Claude setup first; provider management is unaffected.",
+    ),
+    (
+        "hero.warning.invalid_config",
+        "No usable configuration detected: required fields are missing or malformed. Check your Claude configuration.",
+    ),
+    // Status lines
+    ("status.guard_idle", "Session idle · safe to switch"),
+    ("status.guard_busy", "Session busy · read-only"),
+    ("status.guard_unknown", "Status uncertain · read-only"),
+    ("status.check_cancelling", "Key check: cancelling…"),
+    (
+        "status.check_running",
+        "Key check: running… (sending hi, 15s timeout) — {provider} / {model}",
+    ),
+    ("status.check_prefix", "Key check: "),
+    (
+        "status.check_prev_prefix",
+        "Last check (not current selection): ",
+    ),
+    ("status.check_result", "{summary} ({provider} / {model})"),
+    (
+        "status.check_idle",
+        "Key check: not run yet. Select a provider and model, then click \"Test selected key\".",
+    ),
+    (
+        "status.last_switch",
+        "Last switch: {provider} / {model} ({time})",
+    ),
+    (
+        "status.last_switch_none",
+        "Last switch: none (nothing to undo)",
+    ),
+    (
+        "status.guard_idle_no_process",
+        "Running Claude sessions: idle (no running Claude session detected)",
+    ),
+    (
+        "status.guard_idle_sessions.one",
+        "Running Claude sessions: idle ({n} session not replying, PID {pids}); safe to switch or undo.",
+    ),
+    (
+        "status.guard_idle_sessions.other",
+        "Running Claude sessions: idle ({n} sessions not replying, PID {pids}); safe to switch or undo.",
+    ),
+    (
+        "status.guard_busy_sessions",
+        "Running Claude sessions: replying/busy (PID {pids}); wait for the current reply to finish before switching or undoing.",
+    ),
+    (
+        "status.guard_unknown_process",
+        "Process or session status is unreliable",
+    ),
+    (
+        "status.guard_unknown_detail",
+        "Running Claude sessions: unable to confirm idle ({detail}); switching and undo will be refused.",
+    ),
+    // Main page
+    ("main.title", "Providers & Models"),
+    (
+        "main.subtitle",
+        "Choose a provider and model, then test or apply to Claude.",
+    ),
+    ("main.providers_header", "Providers"),
+    ("main.providers_count.one", "{n} provider"),
+    ("main.providers_count.other", "{n} providers"),
+    ("main.empty_providers_title", "No providers yet"),
+    (
+        "main.empty_providers_body",
+        "Click \"Add provider\"\nto create your first provider.",
+    ),
+    ("main.double_click_hint", "Double-click to edit"),
+    ("main.models_header", "Models"),
+    ("main.models_count.one", "{n} model"),
+    ("main.models_count.other", "{n} models"),
+    ("main.models_empty_wait_title", "Select a provider"),
+    (
+        "main.models_empty_wait_body",
+        "The model list updates with the selected provider.",
+    ),
+    ("main.models_empty_title", "No models yet"),
+    (
+        "main.models_empty_body",
+        "Click \"Edit\" to enter model IDs manually or fetch them.",
+    ),
+    ("main.details_title", "Connection profile"),
+    ("main.details_empty_title", "No provider selected"),
+    (
+        "main.details_empty_body",
+        "Click \"Add provider\" to get started.",
+    ),
+    ("details.provider_id", "Provider ID · {id}"),
+    ("details.label.name", "Name"),
+    ("details.openai_compatible", "OpenAI-compatible"),
+    (
+        "details.models_url_unset",
+        "Not set (uses main Base URL's /v1/models)",
+    ),
+    (
+        "details.models_url_compat",
+        "{url}/models (OpenAI-compatible)",
+    ),
+    (
+        "details.summary_template",
+        "Provider ID: {id}\r\nName: {name}\r\nBase URL: {base_url}\r\nModels URL: {models_url}\r\nAuth mode: {auth}\r\nAPI Key: {key}\r\nModels: {count}\r\nMessages endpoint: {messages}",
+    ),
+    // Provider rows
+    ("provider.current_badge", "Current"),
+    ("provider.models_count.one", "{n} model"),
+    ("provider.models_count.other", "{n} models"),
+    // Editor
+    ("editor.eyebrow", "Providers & Models"),
+    ("editor.eyebrow_pill", "Edit details"),
+    ("editor.section1.title", "Connection"),
+    ("editor.section2.title", "Credentials"),
+    ("editor.section3.title", "Model catalog"),
+    (
+        "editor.section1.desc",
+        "Give the provider a name and enter the compatible endpoint that Claude Code will use.",
+    ),
+    (
+        "editor.section2.desc",
+        "Choose an authentication mode and enter the matching credentials according to the provider's Anthropic-compatible docs.",
+    ),
+    (
+        "editor.section3.desc",
+        "Maintain the list manually or fetch it from the provider's API. The first model becomes this provider's default.",
+    ),
+    ("editor.label.name", "Provider name"),
+    (
+        "editor.label.models_url",
+        "Models URL (OpenAI-compatible, optional)",
+    ),
+    (
+        "editor.label.models",
+        "Model IDs (one per line; first is default)",
+    ),
+    ("auth.bearer", "Bearer auth (AUTH_TOKEN)"),
+    ("auth.api_key", "API Key auth (x-api-key)"),
+    (
+        "editor.name.hint",
+        "Used to distinguish providers; stored locally only.",
+    ),
+    (
+        "editor.url.hint",
+        "Do not end with /v1; Claude Code appends /v1/messages.",
+    ),
+    (
+        "editor.models_url.hint",
+        "Can be a base URL (e.g. https://api.minimax.cn/v1) or a full /v1/models URL; used only by this tool to fetch the model catalog, never written to Claude configuration.",
+    ),
+    (
+        "editor.lead",
+        "Update connection info and model catalog. Saving only writes to this tool's provider library and never changes Claude configuration.",
+    ),
+    (
+        "editor.note",
+        "Fetched results only fill the editor fields; saving only updates this tool's provider library and never changes Claude configuration.",
+    ),
+    (
+        "editor.fetch_caption_default",
+        "Reads at most 1 MiB per response and waits up to 15 seconds.",
+    ),
+    (
+        "editor.fetch_idle",
+        "Click the button to request the model catalog using the current connection info.",
+    ),
+    (
+        "editor.fetch_caption_custom",
+        "Custom models URL set: will request /models under that URL.",
+    ),
+    (
+        "editor.fetch_caption.editing",
+        "Using main Base URL: will request {token}/v1/models, paging up to 20 pages automatically.",
+    ),
+    (
+        "editor.fetch_caption.new",
+        "When no models URL is set, requests {token}/v1/models by default.",
+    ),
+    (
+        "editor.key_hint.new",
+        "Required: paste your API key. The field is masked and never shows plain text.",
+    ),
+    (
+        "editor.key_hint.existing",
+        "Leave blank to keep the existing key",
+    ),
+    ("editor.title.new", "Add provider"),
+    ("editor.title.edit", "Edit provider: {name}"),
+    ("editor.unsaved_provider", "(unsaved provider)"),
+    (
+        "editor.error.key_required",
+        "API Key / Token is required. Please enter a key.",
+    ),
+    ("ph.name", "e.g. Main workspace"),
+    ("ph.url", "https://api.example.com/anthropic"),
+    (
+        "ph.models_url",
+        "Leave blank to use /v1/models from the main Base URL",
+    ),
+    ("ph.key", "Paste API Key or Token"),
+    (
+        "ph.models",
+        "claude-opus-5-5\r\nclaude-sonnet-5-5\r\nclaude-haiku-5-5",
+    ),
+    ("editor.fetch_cancelling", "Cancelling…"),
+    ("editor.fetch_cancel", "Cancel fetch"),
+    ("editor.fetch_models", "Fetch models"),
+    (
+        "editor.fetch_cancelling_wait",
+        "Cancelling fetch, please wait…",
+    ),
+    (
+        "editor.fetch_missing_provider",
+        "Could not fetch: this provider no longer exists.",
+    ),
+    ("editor.fetch_failed_reason", "Could not fetch: {reason}"),
+    (
+        "editor.fetch_thread_panicked",
+        "The fetch thread terminated unexpectedly. Please retry.",
+    ),
+    (
+        "editor.fetch_running",
+        "Fetching model list… (up to 15 seconds; you can click \"Cancel fetch\"; fields and save are temporarily locked)",
+    ),
+    (
+        "editor.fetch_spawn_failed",
+        "Could not start fetch thread: {e}",
+    ),
+    (
+        "editor.fetch_success",
+        "{summary} replaced the model list on the left; it is written to the provider library only after you click \"Save provider\".",
+    ),
+    (
+        "editor.fetch_empty",
+        "{summary} The list on the left was not changed; retry later or continue editing manually.",
+    ),
+    (
+        "editor.fetch_cancelled",
+        "{summary} The list on the left was not changed.",
+    ),
+    (
+        "editor.fetch_failed",
+        "{summary} The list on the left was not changed; adjust and retry or continue editing manually.",
+    ),
+    (
+        "editor.save_missing_provider",
+        "Save failed: this provider no longer exists.",
+    ),
+    ("editor.save_failed", "Save failed: {e}"),
+    // Toasts / modals
+    ("toast.provider_saved", "Provider saved: {name}"),
+    ("modal.save_failed.title", "Unable to save provider"),
+    (
+        "toast.select_provider_model",
+        "Select a provider and model first.",
+    ),
+    (
+        "toast.select_model_for_check",
+        "Select a model to test first.",
+    ),
+    ("toast.provider_missing", "The selected provider does not exist."),
+    (
+        "editor.check_thread_panicked",
+        "The check thread terminated unexpectedly. Please retry.",
+    ),
+    (
+        "toast.check_spawn_failed",
+        "Could not start check thread: {e}",
+    ),
+    ("toast.check_cancelled", "Key check cancelled."),
+    (
+        "toast.key_usable",
+        "Key usable: {provider} / {model} responded normally.",
+    ),
+    (
+        "toast.select_model_for_apply",
+        "Select a model to apply first.",
+    ),
+    (
+        "err.open_store",
+        "Could not open local configuration storage: {err}",
+    ),
+    (
+        "err.apply_aborted",
+        "The apply process terminated unexpectedly. Please retry.",
+    ),
+    (
+        "err.apply_spawn_failed",
+        "Could not start apply task, please retry: {e}",
+    ),
+    ("err.apply_failed_generic", "Apply failed"),
+    (
+        "toast.undo_success",
+        "Undid last switch ({provider} / {model}). Previous configuration restored. Please start a new Claude session.",
+    ),
+    ("modal.undo_failed", "Undo failed: {e}"),
+    ("modal.undo_failed_title", "Unable to undo last switch"),
+    ("modal.apply_failed.title", "Failed to apply configuration"),
+    (
+        "modal.apply_failed.session_busy",
+        "No configuration was written.\nA Claude session is active; please interrupt it or wait for the active Claude session.",
+    ),
+    ("modal.delete.title", "Delete provider?"),
+    (
+        "modal.delete.message.one",
+        "Delete provider \"{name}\"?\nIts {n} model configuration will also be removed and cannot be recovered.\n\nThis only modifies this tool's encrypted provider library and does not change Claude configuration.",
+    ),
+    (
+        "modal.delete.message.other",
+        "Delete provider \"{name}\"?\nIts {n} model configurations will also be removed and cannot be recovered.\n\nThis only modifies this tool's encrypted provider library and does not change Claude configuration.",
+    ),
+    (
+        "toast.refreshed",
+        "Refreshed: re-read Claude configuration, provider library, and running session status.",
+    ),
+    (
+        "toast.copy_missing_provider",
+        "Copy failed: this provider no longer exists.",
+    ),
+    ("toast.key_copied", "API key copied to clipboard."),
+    (
+        "toast.copy_failed_clipboard",
+        "Copy failed: cannot access the clipboard.",
+    ),
+    ("toast.copy_failed", "Copy failed: {reason}"),
+    ("toast.provider_deleted", "Provider deleted: {name}"),
+    ("modal.delete_failed.title", "Failed to delete provider"),
+    ("modal.delete_failed", "Delete failed: {e}"),
+    // Summary helpers
+    (
+        "summary.pending",
+        "⚠ An unfinished switch record exists; switching and undo are paused. Check Claude configuration first.\n",
+    ),
+    (
+        "summary.config_missing",
+        "Claude configuration file not found",
+    ),
+    (
+        "summary.config_incomplete",
+        "Required fields are missing or the structure is incomplete",
+    ),
+    ("summary.base_url", "Base URL: {value}"),
+    ("summary.auth_key", "Auth key: {value}"),
+    ("summary.primary_model", "Primary model: {value}"),
+    (
+        "summary.invalid_config",
+        "No usable configuration detected: {reason}",
+    ),
+];
+
+pub const TABLE_ZH_CN: &[(&str, &str)] = &[
+    // Application / startup
+    ("app.title", "Claude 模型切换器"),
+    (
+        "start.already_running",
+        "另一个 ClaudeSwitch 窗口或 ClaudeSwitchCli 命令正在运行，请等待其完成后重试。",
+    ),
+    (
+        "err.lock_failed",
+        "Claude 模型切换器无法启动：\n无法创建程序运行锁（{err}）",
+    ),
+    ("err.start_failed", "Claude 模型切换器无法启动：\n{err}"),
+    ("err.init_service", "初始化服务失败：{e}"),
+    ("err.create_window", "无法创建主窗口"),
+    // Buttons
+    ("btn.refresh", "刷新"),
+    ("btn.add_provider", "新增供应商"),
+    ("btn.edit", "编辑"),
+    ("btn.delete", "删除"),
+    ("btn.apply", "应用所选模型到 Claude"),
+    ("btn.apply_success", "应用成功"),
+    ("btn.cancel_check", "取消检测"),
+    ("btn.test_key", "测试所选 Key"),
+    ("btn.undo", "撤销上次切换"),
+    ("btn.save_provider", "保存供应商"),
+    ("btn.cancel", "取消"),
+    ("btn.copied", "已复制"),
+    ("btn.copy_key", "复制 Key"),
+    ("btn.got_it", "知道了"),
+    // Common tags / values / fields
+    ("tag.read_only", "只读"),
+    ("value.unset", "未设置"),
+    ("field.base_url", "Base URL"),
+    ("field.api_key", "API Key"),
+    ("field.auth_mode", "认证方式"),
+    ("field.messages_endpoint", "Messages 端点"),
+    ("field.model_count", "模型数"),
+    ("field.models_url", "模型列表地址"),
+    ("list.separator", "、"),
+    ("list.semicolon_separator", "；"),
+    // Hero
+    ("hero.current_config", "当前 Claude 配置"),
+    ("hero.auth_key", "认证 Key"),
+    ("hero.optional_slots", "可选槽位"),
+    ("hero.optional_slots_hint", "已设置才同步替换"),
+    ("hero.auth_token_only", "ANTHROPIC_AUTH_TOKEN = {token}"),
+    ("hero.auth_api_key_only", "ANTHROPIC_API_KEY = {key}"),
+    (
+        "hero.auth_both_ambiguous",
+        "ANTHROPIC_AUTH_TOKEN = {token}；ANTHROPIC_API_KEY = {key}（同时设置，有歧义）",
+    ),
+    (
+        "hero.slots_summary_header",
+        "可选槽位（已设置才同步替换）：",
+    ),
+    (
+        "hero.warning.pending",
+        "有未完成的切换记录：切换与撤销已暂停，请先检查 Claude 配置。",
+    ),
+    (
+        "hero.warning.read_failed",
+        "读取 Claude 配置失败：{err}",
+    ),
+    (
+        "hero.warning.no_config",
+        "尚未检测到 Claude 配置：请先完成 Claude 初始化配置；供应商管理不受影响。",
+    ),
+    (
+        "hero.warning.invalid_config",
+        "未检测到可用配置：缺少必要字段或结构不完整，请检查 Claude 配置。",
+    ),
+    // Status lines
+    ("status.guard_idle", "会话空闲 · 可切换"),
+    ("status.guard_busy", "会话忙碌 · 暂不可写入"),
+    ("status.guard_unknown", "状态待确认 · 暂不可写入"),
+    ("status.check_cancelling", "Key 检测：正在取消…"),
+    (
+        "status.check_running",
+        "Key 检测：检测中…（发送 hi，超时 15 秒）— {provider} / {model}",
+    ),
+    ("status.check_prefix", "Key 检测："),
+    (
+        "status.check_prev_prefix",
+        "上次检测（非当前选择）：",
+    ),
+    ("status.check_result", "{summary}（{provider} / {model}）"),
+    (
+        "status.check_idle",
+        "Key 检测：尚未检测。选择供应商与模型后点击“测试所选 Key”。",
+    ),
+    (
+        "status.last_switch",
+        "上次切换：{provider} / {model}（{time}）",
+    ),
+    (
+        "status.last_switch_none",
+        "上次切换：无（没有可撤销的切换）",
+    ),
+    (
+        "status.guard_idle_no_process",
+        "运行中 Claude 会话：空闲（未检测到正在运行的 Claude 会话）",
+    ),
+    (
+        "status.guard_idle_sessions.one",
+        "运行中 Claude 会话：空闲（{n} 个会话均未在回复，PID {pids}）；可切换或撤销。",
+    ),
+    (
+        "status.guard_idle_sessions.other",
+        "运行中 Claude 会话：空闲（{n} 个会话均未在回复，PID {pids}）；可切换或撤销。",
+    ),
+    (
+        "status.guard_busy_sessions",
+        "运行中 Claude 会话：正在回复/忙碌中（PID {pids}）；请等当前回复结束后再切换或撤销。",
+    ),
+    (
+        "status.guard_unknown_process",
+        "进程或会话状态不可信",
+    ),
+    (
+        "status.guard_unknown_detail",
+        "运行中 Claude 会话：无法确认是否空闲（{detail}）；切换与撤销会被拒绝。",
+    ),
+    // Main page
+    ("main.title", "供应商与模型"),
+    (
+        "main.subtitle",
+        "选择供应商与模型，再检测或应用到 Claude。",
+    ),
+    ("main.providers_header", "供应商列表"),
+    ("main.providers_count.one", "{n} 家"),
+    ("main.providers_count.other", "{n} 家"),
+    ("main.empty_providers_title", "还没有供应商"),
+    (
+        "main.empty_providers_body",
+        "点击“新增供应商”\n创建第一个供应商。",
+    ),
+    ("main.double_click_hint", "双击可编辑"),
+    ("main.models_header", "模型列表"),
+    ("main.models_count.one", "{n} 个"),
+    ("main.models_count.other", "{n} 个"),
+    ("main.models_empty_wait_title", "等待选择供应商"),
+    (
+        "main.models_empty_wait_body",
+        "模型列表会随所选供应商更新。",
+    ),
+    ("main.models_empty_title", "还没有模型"),
+    (
+        "main.models_empty_body",
+        "可在“编辑”中手动填写或拉取模型 ID。",
+    ),
+    ("main.details_title", "连接档案"),
+    ("main.details_empty_title", "未选择供应商"),
+    (
+        "main.details_empty_body",
+        "可点击“新增供应商”开始创建。",
+    ),
+    ("details.provider_id", "供应商 ID · {id}"),
+    ("details.label.name", "名称"),
+    ("details.openai_compatible", "OpenAI 兼容"),
+    (
+        "details.models_url_unset",
+        "未单独设置（沿用主 Base URL 的 /v1/models）",
+    ),
+    (
+        "details.models_url_compat",
+        "{url}/models（OpenAI 兼容）",
+    ),
+    (
+        "details.summary_template",
+        "供应商 ID：{id}\r\n名称：{name}\r\nBase URL：{base_url}\r\n模型列表地址：{models_url}\r\n认证方式：{auth}\r\nAPI Key：{key}\r\n模型数：{count}\r\nMessages 端点：{messages}",
+    ),
+    // Provider rows
+    ("provider.current_badge", "当前配置"),
+    ("provider.models_count.one", "{n} 个模型"),
+    ("provider.models_count.other", "{n} 个模型"),
+    // Editor
+    ("editor.eyebrow", "供应商与模型"),
+    ("editor.eyebrow_pill", "资料编辑"),
+    ("editor.section1.title", "连接信息"),
+    ("editor.section2.title", "认证凭据"),
+    ("editor.section3.title", "模型目录"),
+    (
+        "editor.section1.desc",
+        "给供应商起个名字，并填写 Claude Code 要访问的兼容地址。",
+    ),
+    (
+        "editor.section2.desc",
+        "按供应商的 Anthropic 兼容文档，选择认证方式并填写对应凭据。",
+    ),
+    (
+        "editor.section3.desc",
+        "手动维护，或从供应商接口拉取列表。第一行模型将作为该供应商的默认选择。",
+    ),
+    ("editor.label.name", "供应商名称"),
+    (
+        "editor.label.models_url",
+        "模型列表地址（OpenAI 兼容，可选）",
+    ),
+    (
+        "editor.label.models",
+        "模型 ID（每行一个；第一行为默认选择）",
+    ),
+    ("auth.bearer", "Bearer 认证（AUTH_TOKEN）"),
+    ("auth.api_key", "API Key 认证（x-api-key）"),
+    (
+        "editor.name.hint",
+        "用于区分不同供应商，仅保存在本地。",
+    ),
+    (
+        "editor.url.hint",
+        "勿以 /v1 结尾；Claude Code 会追加 /v1/messages。",
+    ),
+    (
+        "editor.models_url.hint",
+        "可填基址（如 https://api.minimax.cn/v1）或完整 /v1/models；只用于本工具拉取模型目录，不会写入 Claude 配置。",
+    ),
+    (
+        "editor.lead",
+        "更新连接信息与模型目录。保存只写入本工具的供应商库，不会改动 Claude 配置。",
+    ),
+    (
+        "editor.note",
+        "拉取结果只填入当前编辑框；保存只会更新本工具的供应商库，不会修改 Claude 配置。",
+    ),
+    (
+        "editor.fetch_caption_default",
+        "单次响应最多读取 1 MiB，最长等待 15 秒。",
+    ),
+    (
+        "editor.fetch_idle",
+        "点击按钮后，才会按当前连接信息请求模型目录。",
+    ),
+    (
+        "editor.fetch_caption_custom",
+        "已单独设置模型列表地址：将请求该地址下的 /models。",
+    ),
+    (
+        "editor.fetch_caption.editing",
+        "沿用主 Base URL：将请求 {token}/v1/models，自动翻页最多 20 页。",
+    ),
+    (
+        "editor.fetch_caption.new",
+        "未填写模型列表地址时，默认请求 {token}/v1/models。",
+    ),
+    (
+        "editor.key_hint.new",
+        "必填：请粘贴 API Key；输入框为密码样式，不会显示明文。",
+    ),
+    (
+        "editor.key_hint.existing",
+        "留空保留现有 Key",
+    ),
+    ("editor.title.new", "新增供应商"),
+    ("editor.title.edit", "编辑供应商：{name}"),
+    ("editor.unsaved_provider", "（未保存供应商）"),
+    (
+        "editor.error.key_required",
+        "API Key / Token 不能为空，请先填写 Key。",
+    ),
+    ("ph.name", "例如：主力工作台"),
+    ("ph.url", "https://api.example.com/anthropic"),
+    (
+        "ph.models_url",
+        "留空则沿用主 Base URL 的 /v1/models",
+    ),
+    ("ph.key", "粘贴 API Key 或 Token"),
+    (
+        "ph.models",
+        "claude-opus-5-5\r\nclaude-sonnet-5-5\r\nclaude-haiku-5-5",
+    ),
+    ("editor.fetch_cancelling", "正在取消…"),
+    ("editor.fetch_cancel", "取消拉取"),
+    ("editor.fetch_models", "拉取模型列表"),
+    (
+        "editor.fetch_cancelling_wait",
+        "正在取消拉取，请稍候…",
+    ),
+    (
+        "editor.fetch_missing_provider",
+        "无法拉取：该供应商已不存在。",
+    ),
+    ("editor.fetch_failed_reason", "无法拉取：{reason}"),
+    (
+        "editor.fetch_thread_panicked",
+        "拉取线程异常终止，请重试",
+    ),
+    (
+        "editor.fetch_running",
+        "正在拉取模型列表…（最多等待 15 秒；可点击“取消拉取”，期间输入框和保存暂时锁定）",
+    ),
+    (
+        "editor.fetch_spawn_failed",
+        "无法启动拉取线程：{e}",
+    ),
+    (
+        "editor.fetch_success",
+        "{summary} 已替换左侧模型列表；点击“保存供应商”后才会写入供应商库。",
+    ),
+    (
+        "editor.fetch_empty",
+        "{summary} 左侧列表未改动；可稍后重试或继续手动填写。",
+    ),
+    (
+        "editor.fetch_cancelled",
+        "{summary} 左侧列表未改动。",
+    ),
+    (
+        "editor.fetch_failed",
+        "{summary} 左侧列表未改动；可修改后重试或继续手动填写。",
+    ),
+    (
+        "editor.save_missing_provider",
+        "保存失败：该供应商已不存在。",
+    ),
+    ("editor.save_failed", "保存失败：{e}"),
+    // Toasts / modals
+    ("toast.provider_saved", "已保存供应商：{name}"),
+    ("modal.save_failed.title", "无法保存供应商"),
+    (
+        "toast.select_provider_model",
+        "请先选择供应商与模型。",
+    ),
+    (
+        "toast.select_model_for_check",
+        "请先选择要检测的模型。",
+    ),
+    ("toast.provider_missing", "所选供应商不存在。"),
+    (
+        "editor.check_thread_panicked",
+        "检测线程异常终止，请重试",
+    ),
+    (
+        "toast.check_spawn_failed",
+        "无法启动检测线程：{e}",
+    ),
+    ("toast.check_cancelled", "已取消 Key 检测。"),
+    (
+        "toast.key_usable",
+        "Key 可用：{provider} / {model} 已正常回应。",
+    ),
+    (
+        "toast.select_model_for_apply",
+        "请先选择要应用的模型。",
+    ),
+    (
+        "err.open_store",
+        "无法打开本地配置存储：{err}",
+    ),
+    (
+        "err.apply_aborted",
+        "应用过程异常终止，请重试。",
+    ),
+    (
+        "err.apply_spawn_failed",
+        "无法启动应用任务，请重试：{e}",
+    ),
+    ("err.apply_failed_generic", "应用失败"),
+    (
+        "toast.undo_success",
+        "已撤销上次切换（{provider} / {model}）。已恢复到切换前的配置。请新开 Claude 会话。",
+    ),
+    ("modal.undo_failed", "撤销失败：{e}"),
+    ("modal.undo_failed_title", "无法撤销上次切换"),
+    ("modal.apply_failed.title", "配置应用失败"),
+    (
+        "modal.apply_failed.session_busy",
+        "未写入任何配置，\nclaude会话活动中，请中断或等待当前活动的claude会话。",
+    ),
+    ("modal.delete.title", "确认删除供应商"),
+    (
+        "modal.delete.message.one",
+        "确定要删除供应商「{name}」吗？\n将同时删除它的 {n} 个模型配置，且无法恢复。\n\n此操作只修改本工具的加密供应商库，不会修改 Claude 配置。",
+    ),
+    (
+        "modal.delete.message.other",
+        "确定要删除供应商「{name}」吗？\n将同时删除它的 {n} 个模型配置，且无法恢复。\n\n此操作只修改本工具的加密供应商库，不会修改 Claude 配置。",
+    ),
+    (
+        "toast.refreshed",
+        "已刷新：重新读取 Claude 配置、供应商库与运行中会话状态。",
+    ),
+    (
+        "toast.copy_missing_provider",
+        "复制失败：该供应商已不存在。",
+    ),
+    ("toast.key_copied", "已复制 API Key 到剪贴板。"),
+    (
+        "toast.copy_failed_clipboard",
+        "复制失败：无法访问剪贴板。",
+    ),
+    ("toast.copy_failed", "复制失败：{reason}"),
+    ("toast.provider_deleted", "已删除供应商：{name}"),
+    ("modal.delete_failed.title", "删除供应商失败"),
+    ("modal.delete_failed", "删除失败：{e}"),
+    // Summary helpers
+    (
+        "summary.pending",
+        "⚠ 有未完成的切换记录，切换与撤销已暂停；请先检查 Claude 配置。\n",
+    ),
+    (
+        "summary.config_missing",
+        "未找到 Claude 配置文件",
+    ),
+    (
+        "summary.config_incomplete",
+        "缺少必需字段或结构不完整",
+    ),
+    ("summary.base_url", "Base URL：{value}"),
+    ("summary.auth_key", "认证 Key：{value}"),
+    ("summary.primary_model", "主模型：{value}"),
+    ("summary.invalid_config", "未检测到可用配置：{reason}"),
+];
+
+// Phase 2 fills these; empty tables fall back to English.
+pub const TABLE_ES: &[(&str, &str)] = &[];
+pub const TABLE_FR: &[(&str, &str)] = &[];
+pub const TABLE_DE: &[(&str, &str)] = &[];
+pub const TABLE_JA: &[(&str, &str)] = &[];
+pub const TABLE_PT_BR: &[(&str, &str)] = &[];
+
+// ---------------------------------------------------------------------------
+// Preferences + system language
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+struct PrefsFile {
+    language: String,
+}
+
+/// `prefs.json` lives next to the vault (`state.dat`).
+pub fn prefs_path_for_vault(vault_path: &Path) -> PathBuf {
+    vault_path
+        .parent()
+        .map(|p| p.join("prefs.json"))
+        .unwrap_or_else(|| PathBuf::from("prefs.json"))
+}
+
+/// Parse `{"language":"..."}`. Missing or invalid content returns `None`.
+pub fn parse_prefs(json: &str) -> Option<Lang> {
+    let file: PrefsFile = serde_json::from_str(json).ok()?;
+    match file.language.as_str() {
+        "en" => Some(Lang::En),
+        "zh-CN" => Some(Lang::ZhCn),
+        "es" => Some(Lang::Es),
+        "fr" => Some(Lang::Fr),
+        "de" => Some(Lang::De),
+        "ja" => Some(Lang::Ja),
+        "pt-BR" => Some(Lang::PtBr),
+        _ => None,
+    }
+}
+
+pub fn load_prefs_file(path: &Path) -> Option<Lang> {
+    let text = fs::read_to_string(path).ok()?;
+    parse_prefs(&text)
+}
+
+/// Persist the language choice atomically (write temp file, then rename).
+/// Never panics; returns `Err` on I/O failures so callers can ignore it.
+pub fn save_prefs_file(path: &Path, lang: Lang) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("create prefs dir: {e}"))?;
+        }
+    }
+    let json = serde_json::to_string(&PrefsFile {
+        language: lang.code().to_string(),
+    })
+    .map_err(|e| format!("serialize prefs: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json.as_bytes()).map_err(|e| format!("write prefs: {e}"))?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("replace prefs: {e}"));
+    }
+    Ok(())
+}
+
+/// Map a system locale tag (BCP-47-ish) to one of the seven target locales.
+/// Unrecognized locales fall back to English.
+pub fn lang_from_locale(tag: &str) -> Lang {
+    let lower = tag.trim().replace('_', "-").to_ascii_lowercase();
+    if lower == "zh" || lower.starts_with("zh-") {
+        Lang::ZhCn
+    } else if lower == "ja" || lower.starts_with("ja-") {
+        Lang::Ja
+    } else if lower == "es" || lower.starts_with("es-") {
+        Lang::Es
+    } else if lower == "fr" || lower.starts_with("fr-") {
+        Lang::Fr
+    } else if lower == "de" || lower.starts_with("de-") {
+        Lang::De
+    } else if lower == "pt" || lower.starts_with("pt-") {
+        // Only pt-BR is shipped; map any Portuguese locale to it.
+        Lang::PtBr
+    } else {
+        Lang::En
+    }
+}
+
+/// Map a Windows LANGID (primary language id in the low 10 bits) to a locale.
+pub fn lang_from_langid(langid: u16) -> Lang {
+    match langid & 0x03FF {
+        0x04 => Lang::ZhCn, // LANG_CHINESE (any sublanguage)
+        0x11 => Lang::Ja,   // LANG_JAPANESE
+        0x0A => Lang::Es,   // LANG_SPANISH
+        0x0C => Lang::Fr,   // LANG_FRENCH
+        0x07 => Lang::De,   // LANG_GERMAN
+        0x16 => Lang::PtBr, // LANG_PORTUGUESE
+        _ => Lang::En,
+    }
+}
+
+/// Resolve the OS UI language. Windows uses `GetUserDefaultUILanguage`; other
+/// platforms fall back to English (the GUI only runs on Windows).
+pub fn system_language() -> Lang {
+    #[cfg(windows)]
+    {
+        let id = unsafe {
+            windows_sys::Win32::Globalization::GetUserDefaultUILanguage()
+        };
+        lang_from_langid(id)
+    }
+    #[cfg(not(windows))]
+    {
+        Lang::En
+    }
+}
+
+/// Load `prefs.json` beside `vault_path`; missing/invalid falls back to the system UI language.
+pub fn load_language_for_vault(vault_path: &Path) -> Lang {
+    load_prefs_file(&prefs_path_for_vault(vault_path)).unwrap_or_else(system_language)
+}
+
+pub fn init_language_for_vault(vault_path: &Path) -> Lang {
+    let lang = load_language_for_vault(vault_path);
+    set_lang(lang);
+    lang
+}
+
+/// Load language at startup using the default vault directory. Used before the
+/// first window/frame so the caption/title bar uses the selected language.
+pub fn init_default_language() -> Lang {
+    let lang = match crate::vault::default_vault_path() {
+        Ok(vault_path) => load_language_for_vault(&vault_path),
+        Err(_) => system_language(),
+    };
+    set_lang(lang);
+    lang
+}
+
+// ---------------------------------------------------------------------------
+// Pure text measurement + caption language selector / popup geometry
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn is_wide(c: char) -> bool {
+    let u = c as u32;
+    u >= 0x2E80 || (0x2018..=0x201F).contains(&u) || u == 0x2026 || u == 0x2014
+}
+
+/// Rough single-line text width estimate (logical px), shared by layout geometry.
+pub fn estimate_text_width(s: &str, size: f32) -> f32 {
+    let mut w = 0.0f32;
+    for c in s.chars() {
+        w += match c {
+            ' ' => 0.30,
+            'i' | 'l' | 'I' | '!' | '.' | ',' | ':' | ';' | '\'' | '|' | '`' => 0.30,
+            'j' | 't' | 'f' | 'r' | '(' | ')' | '[' | ']' | '-' | '/' | '\\' => 0.40,
+            'm' | 'w' | 'M' | 'W' => 0.85,
+            'A'..='Z' => 0.66,
+            '0'..='9' => 0.58,
+            c if is_wide(c) => 1.0,
+            c if c.is_ascii() => 0.56,
+            _ => 0.62,
+        } * size;
+    }
+    w
+}
+
+/// Button width estimation shared by geometry and tests.
+pub fn button_width(label: &str, icon: Option<f32>, pad_x: f32, font: f32, gap: f32) -> f32 {
+    let text = estimate_text_width(label, font).ceil();
+    let icon_w = icon.map(|i| i + gap).unwrap_or(0.0);
+    (text + icon_w + pad_x * 2.0 + 2.0).ceil()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RectF {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl RectF {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+    pub fn cx(&self) -> f32 {
+        self.x + self.w / 2.0
+    }
+    pub fn cy(&self) -> f32 {
+        self.y + self.h / 2.0
+    }
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.right() && py >= self.y && py <= self.bottom()
+    }
+}
+
+pub const CAPTION_STRIP_H: f32 = 38.0;
+pub const CAPTION_BTN_W: f32 = 44.0;
+pub const CAPTION_BTN_H: f32 = 30.0;
+pub const CAPTION_BTN_RIGHT: f32 = 8.0;
+pub const LANGUAGE_SELECTOR_H: f32 = 26.0;
+pub const LANGUAGE_SELECTOR_GAP: f32 = 8.0;
+pub const LANGUAGE_SELECTOR_FONT: f32 = 12.5;
+pub const LANGUAGE_SELECTOR_FULL_MIN_W: f32 = 820.0;
+pub const LANGUAGE_SELECTOR_HIDE_BELOW: f32 = 700.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectorMode {
+    Full,
+    Short,
+    Hidden,
+}
+
+/// Degrade full native name → short code → hidden as caption width shrinks.
+pub fn language_selector_mode(window_w: f32) -> SelectorMode {
+    if window_w < LANGUAGE_SELECTOR_HIDE_BELOW {
+        SelectorMode::Hidden
+    } else if window_w < LANGUAGE_SELECTOR_FULL_MIN_W {
+        SelectorMode::Short
+    } else {
+        SelectorMode::Full
+    }
+}
+
+pub fn language_selector_label(lang: Lang, mode: SelectorMode) -> Option<&'static str> {
+    match mode {
+        SelectorMode::Full => Some(lang.native_name()),
+        SelectorMode::Short => Some(lang.short_code()),
+        SelectorMode::Hidden => None,
+    }
+}
+
+/// Width of the caption language capsule derived from its measured label.
+pub fn language_selector_width_for(lang: Lang, mode: SelectorMode) -> f32 {
+    let Some(label) = language_selector_label(lang, mode) else {
+        return 0.0;
+    };
+    let text = estimate_text_width(label, LANGUAGE_SELECTOR_FONT).ceil();
+    // left pad 10 + text + gap 6 + chevron 10 + right pad 10
+    (10.0 + text + 6.0 + 10.0 + 10.0).ceil().max(44.0)
+}
+
+pub fn language_selector_width(lang: Lang, window_w: f32) -> f32 {
+    language_selector_width_for(lang, language_selector_mode(window_w))
+}
+
+/// Refresh capsule width in the caption (kept for title/badge reservation).
+pub fn caption_refresh_width_for(lang: Lang) -> f32 {
+    button_width(t_for(lang, "btn.refresh"), Some(16.0), 12.0, 13.0, 6.0).max(68.0)
+}
+
+/// Reserve width for the widest session-guard badge in the caption.
+pub fn caption_badge_reserve_for(lang: Lang) -> f32 {
+    ["status.guard_idle", "status.guard_busy", "status.guard_unknown"]
+        .iter()
+        .map(|k| estimate_text_width(t_for(lang, k), 13.0).ceil() + 56.0)
+        .fold(44.0f32, f32::max)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CaptionLayout {
+    pub minimize: RectF,
+    pub maximize: RectF,
+    pub close: RectF,
+    /// `None` when the window is too narrow (< ~700 px) or the selector is hidden.
+    pub language: Option<RectF>,
+    /// Reserved refresh pill slot (left of the language selector).
+    pub refresh: RectF,
+    /// Reserved session badge slot (left of refresh).
+    pub badge: RectF,
+    /// Right edge available to the window title.
+    pub title_right: f32,
+}
+
+/// Shared caption-strip geometry: window buttons, language selector, reserved
+/// badge/refresh slots, and the title's right boundary.
+pub fn caption_layout(window_w: f32, lang: Lang) -> CaptionLayout {
+    let width = window_w.max(0.0);
+    let top = ((CAPTION_STRIP_H - CAPTION_BTN_H) / 2.0).round();
+    let right = width - CAPTION_BTN_RIGHT;
+    let close = RectF::new(right - CAPTION_BTN_W, top, CAPTION_BTN_W, CAPTION_BTN_H);
+    let maximize = RectF::new(
+        close.x - CAPTION_BTN_W,
+        top,
+        CAPTION_BTN_W,
+        CAPTION_BTN_H,
+    );
+    let minimize = RectF::new(
+        maximize.x - CAPTION_BTN_W,
+        top,
+        CAPTION_BTN_W,
+        CAPTION_BTN_H,
+    );
+
+    let mode = language_selector_mode(width);
+    let language = if mode == SelectorMode::Hidden {
+        None
+    } else {
+        let w = language_selector_width_for(lang, mode);
+        let sel_right = minimize.x - LANGUAGE_SELECTOR_GAP;
+        let sel_y = ((CAPTION_STRIP_H - LANGUAGE_SELECTOR_H) / 2.0).round();
+        Some(RectF::new(sel_right - w, sel_y, w, LANGUAGE_SELECTOR_H))
+    };
+
+    let refresh_w = caption_refresh_width_for(lang);
+    let refresh_right = match language {
+        Some(sel) => sel.x - LANGUAGE_SELECTOR_GAP,
+        // Preserve the pre-localization geometry when the selector is hidden.
+        None => minimize.x - 10.0,
+    };
+    let refresh_y = ((CAPTION_STRIP_H - LANGUAGE_SELECTOR_H) / 2.0).round();
+    let refresh = RectF::new(
+        refresh_right - refresh_w,
+        refresh_y,
+        refresh_w,
+        LANGUAGE_SELECTOR_H,
+    );
+
+    let badge_w = caption_badge_reserve_for(lang);
+    let badge = RectF::new(
+        refresh.x - 8.0 - badge_w,
+        refresh_y + 1.0,
+        badge_w,
+        LANGUAGE_SELECTOR_H - 2.0,
+    );
+    let title_right = (badge.x - 12.0).max(0.0);
+
+    CaptionLayout {
+        minimize,
+        maximize,
+        close,
+        language,
+        refresh,
+        badge,
+        title_right,
+    }
+}
+
+/// Selector rect for the current window width / locale, if visible.
+pub fn language_selector_rect(window_w: f32, lang: Lang) -> Option<RectF> {
+    caption_layout(window_w, lang).language
+}
+
+pub const LANG_MENU_PAD: f32 = 6.0;
+pub const LANG_MENU_ITEM_H: f32 = 30.0;
+pub const LANG_MENU_SIDE_PAD: f32 = 12.0;
+pub const LANG_MENU_CHECK_W: f32 = 18.0;
+pub const LANG_MENU_GAP: f32 = 8.0;
+pub const LANG_MENU_FONT: f32 = 13.0;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LanguageMenuLayout {
+    pub panel: RectF,
+    pub items: Vec<RectF>,
+}
+
+impl LanguageMenuLayout {
+    pub fn item_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.items.iter().position(|r| r.contains(x, y))
+    }
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        self.panel.contains(x, y)
+    }
+}
+
+/// Popup menu geometry anchored under the caption language selector.
+/// Painted item rects and hit-test rects are the same list.
+pub fn language_menu_layout(window_w: f32, window_h: f32, selector: RectF) -> LanguageMenuLayout {
+    let max_name_w = Lang::ALL
+        .iter()
+        .map(|l| estimate_text_width(l.native_name(), LANG_MENU_FONT).ceil())
+        .fold(0.0f32, f32::max);
+    let panel_w = (LANG_MENU_SIDE_PAD
+        + LANG_MENU_CHECK_W
+        + LANG_MENU_GAP
+        + max_name_w
+        + LANG_MENU_SIDE_PAD)
+        .max(160.0);
+    let panel_h =
+        LANG_MENU_PAD * 2.0 + Lang::ALL.len() as f32 * LANG_MENU_ITEM_H;
+
+    let max_x = (window_w - panel_w - 4.0).max(4.0);
+    let x = (selector.right() - panel_w).clamp(4.0, max_x);
+    let below = selector.bottom() + 4.0;
+    let y = if below + panel_h <= window_h - 4.0 || below < 4.0 {
+        below
+    } else {
+        (selector.y - 4.0 - panel_h).max(4.0)
+    };
+    let panel = RectF::new(x, y, panel_w, panel_h);
+    let mut items = Vec::with_capacity(Lang::ALL.len());
+    for i in 0..Lang::ALL.len() {
+        items.push(RectF::new(
+            panel.x + LANG_MENU_PAD,
+            panel.y + LANG_MENU_PAD + i as f32 * LANG_MENU_ITEM_H,
+            panel.w - LANG_MENU_PAD * 2.0,
+            LANG_MENU_ITEM_H,
+        ));
+    }
+    LanguageMenuLayout { panel, items }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    fn placeholders(s: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let bytes = s.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'{' {
+                if let Some(rel) = s[i + 1..].find('}') {
+                    let end = i + 1 + rel;
+                    let name = &s[i + 1..end];
+                    if !name.is_empty()
+                        && name
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        out.push(name.to_string());
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn every_en_key_exists_in_zh_cn_and_no_duplicates() {
+        let en = TABLE_EN;
+        let zh: HashMap<&str, &str> = TABLE_ZH_CN.iter().copied().collect();
+        assert_eq!(zh.len(), TABLE_ZH_CN.len(), "duplicate keys in zh-CN table");
+        let en_set: HashSet<&str> = en.iter().map(|(k, _)| *k).collect();
+        assert_eq!(en_set.len(), en.len(), "duplicate keys in English table");
+        for (key, _) in en {
+            assert!(zh.contains_key(key), "missing zh-CN key: {key}");
+        }
+        for (key, _) in TABLE_ZH_CN {
+            assert!(en_set.contains(key), "zh-CN key not in en: {key}");
+        }
+        // Every key is a stable identifier, not English prose.
+        for (key, _) in en {
+            assert!(
+                key.chars().all(|c| c.is_ascii_lowercase() || c == '.' || c == '_' || c == '-' || c.is_ascii_digit()),
+                "key must be an identifier: {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn placeholder_sets_match_between_en_and_zh_cn() {
+        let zh: HashMap<&str, &str> = TABLE_ZH_CN.iter().copied().collect();
+        for (key, en_text) in TABLE_EN {
+            let zh_text = zh.get(key).unwrap_or_else(|| panic!("missing zh-CN key: {key}"));
+            let en_ph = placeholders(en_text);
+            let zh_ph = placeholders(zh_text);
+            assert_eq!(en_ph, zh_ph, "placeholder mismatch for key {key}");
+        }
+    }
+
+    #[test]
+    fn other_locales_fall_back_to_english_without_failing() {
+        for lang in [Lang::Es, Lang::Fr, Lang::De, Lang::Ja, Lang::PtBr] {
+            let en_apply = lookup_in(TABLE_EN, "btn.apply").unwrap();
+            assert_eq!(t_for(lang, "btn.apply"), en_apply);
+            assert_eq!(t_for(lang, "missing.key"), "missing.key");
+        }
+    }
+
+    #[test]
+    fn interpolation_and_plural_helpers_work() {
+        assert_eq!(
+            interpolate("Edit provider: {name}", &[("name", "Demo")]),
+            "Edit provider: Demo"
+        );
+        assert_eq!(
+            interpolate("base {x} and {y}", &[("x", "{Base URL}"), ("y", "ok")]),
+            "base {Base URL} and ok"
+        );
+        assert_eq!(interpolate("{unknown}", &[("x", "1")]), "{unknown}");
+
+        // English: one vs n. zh-CN / ja: single form.
+        assert_eq!(tn_for(Lang::En, "provider.models_count", 1), "{n} model");
+        assert_eq!(tn_for(Lang::En, "provider.models_count", 2), "{n} models");
+        assert_eq!(
+            tnf_for(Lang::En, "provider.models_count", 3, &[]),
+            "3 models"
+        );
+        assert_eq!(
+            tnf_for(Lang::ZhCn, "provider.models_count", 1, &[]),
+            "1 个模型"
+        );
+        assert_eq!(
+            tnf_for(Lang::ZhCn, "provider.models_count", 3, &[]),
+            "3 个模型"
+        );
+        assert_eq!(
+            tnf_for(Lang::Ja, "provider.models_count", 1, &[]),
+            "1 models"
+        );
+        // Delete message combines plural + named argument.
+        assert_eq!(
+            tnf_for(
+                Lang::En,
+                "modal.delete.message",
+                1,
+                &[("name", "Demo")]
+            ),
+            "Delete provider \"Demo\"?\nIts 1 model configuration will also be removed and cannot be recovered.\n\nThis only modifies this tool's encrypted provider library and does not change Claude configuration."
+        );
+        assert!(tnf_for(Lang::En, "modal.delete.message", 2, &[("name", "Demo")])
+            .contains("2 model configurations"));
+        assert!(tnf_for(Lang::ZhCn, "modal.delete.message", 2, &[("name", "Demo")])
+            .contains("它的 2 个模型配置"));
+    }
+
+    #[test]
+    fn zh_cn_table_matches_legacy_chinese_for_representative_keys() {
+        assert_eq!(t_for(Lang::ZhCn, "app.title"), "Claude 模型切换器");
+        assert_eq!(t_for(Lang::ZhCn, "btn.apply"), "应用所选模型到 Claude");
+        assert_eq!(t_for(Lang::ZhCn, "status.guard_idle"), "会话空闲 · 可切换");
+        assert_eq!(
+            t_for(Lang::ZhCn, "editor.key_hint.new"),
+            "必填：请粘贴 API Key；输入框为密码样式，不会显示明文。"
+        );
+    }
+
+    #[test]
+    fn locale_and_langid_mapping() {
+        assert_eq!(lang_from_locale("zh-CN"), Lang::ZhCn);
+        assert_eq!(lang_from_locale("zh-TW"), Lang::ZhCn);
+        assert_eq!(lang_from_locale("zh-Hans"), Lang::ZhCn);
+        assert_eq!(lang_from_locale("zh"), Lang::ZhCn);
+        assert_eq!(lang_from_locale("ja-JP"), Lang::Ja);
+        assert_eq!(lang_from_locale("ja"), Lang::Ja);
+        assert_eq!(lang_from_locale("es-MX"), Lang::Es);
+        assert_eq!(lang_from_locale("fr-CA"), Lang::Fr);
+        assert_eq!(lang_from_locale("de-AT"), Lang::De);
+        assert_eq!(lang_from_locale("pt-BR"), Lang::PtBr);
+        assert_eq!(lang_from_locale("pt-PT"), Lang::PtBr);
+        assert_eq!(lang_from_locale("pt"), Lang::PtBr);
+        assert_eq!(lang_from_locale("ru-RU"), Lang::En);
+        assert_eq!(lang_from_locale(""), Lang::En);
+
+        assert_eq!(lang_from_langid(0x0804), Lang::ZhCn); // zh-CN
+        assert_eq!(lang_from_langid(0x0411), Lang::Ja); // ja-JP
+        assert_eq!(lang_from_langid(0x0C0A), Lang::Es); // es-ES
+        assert_eq!(lang_from_langid(0x040C), Lang::Fr); // fr-FR
+        assert_eq!(lang_from_langid(0x0407), Lang::De); // de-DE
+        assert_eq!(lang_from_langid(0x0416), Lang::PtBr); // pt-BR
+        assert_eq!(lang_from_langid(0x0419), Lang::En); // ru-RU
+    }
+
+    #[test]
+    fn prefs_round_trip_invalid_and_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "claude-switch-prefs-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let vault = dir.join("state.dat");
+        let prefs = prefs_path_for_vault(&vault);
+        assert_eq!(prefs, dir.join("prefs.json"));
+        assert_eq!(load_prefs_file(&prefs), None);
+        for lang in Lang::ALL {
+            save_prefs_file(&prefs, lang).unwrap();
+            let text = fs::read_to_string(&prefs).unwrap();
+            assert!(text.contains(lang.code()));
+            assert_eq!(load_prefs_file(&prefs), Some(lang));
+            assert_eq!(load_language_for_vault(&vault), lang);
+        }
+        // Invalid / unknown code -> None (and vault loader falls back to default En here).
+        fs::write(&prefs, "{not json").unwrap();
+        assert_eq!(parse_prefs("{not json"), None);
+        assert_eq!(load_prefs_file(&prefs), None);
+        assert_eq!(load_language_for_vault(&vault), Lang::En);
+        fs::write(&prefs, "{\"language\":\"xx\"}").unwrap();
+        assert_eq!(parse_prefs("{\"language\":\"xx\"}"), None);
+        assert_eq!(load_prefs_file(&prefs), None);
+        // Never panics on failure to write.
+        let bad = dir.join("prefs.json").join("nested");
+        assert!(save_prefs_file(&bad, Lang::De).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn font_family_is_chosen_per_language() {
+        assert_eq!(body_font_family(Lang::En), "Segoe UI");
+        assert_eq!(body_font_family(Lang::Es), "Segoe UI");
+        assert_eq!(body_font_family(Lang::Fr), "Segoe UI");
+        assert_eq!(body_font_family(Lang::De), "Segoe UI");
+        assert_eq!(body_font_family(Lang::PtBr), "Segoe UI");
+        assert_eq!(body_font_family(Lang::ZhCn), "Microsoft YaHei UI");
+        assert_eq!(body_font_family(Lang::Ja), "Yu Gothic UI");
+    }
+
+    #[test]
+    fn language_selector_degrades_name_to_code_to_hidden() {
+        assert_eq!(language_selector_mode(1280.0), SelectorMode::Full);
+        assert_eq!(language_selector_mode(1000.0), SelectorMode::Full);
+        assert_eq!(language_selector_mode(820.0), SelectorMode::Full);
+        assert_eq!(language_selector_mode(819.9), SelectorMode::Short);
+        assert_eq!(language_selector_mode(700.0), SelectorMode::Short);
+        assert_eq!(language_selector_mode(699.9), SelectorMode::Hidden);
+        assert_eq!(language_selector_mode(300.0), SelectorMode::Hidden);
+
+        // Width is measured from text, so longer native names are wider than short codes.
+        let full_en = language_selector_width_for(Lang::En, SelectorMode::Full);
+        let short_en = language_selector_width_for(Lang::En, SelectorMode::Short);
+        let full_pt = language_selector_width_for(Lang::PtBr, SelectorMode::Full);
+        let short_zh = language_selector_width_for(Lang::ZhCn, SelectorMode::Short);
+        assert!(full_en > short_en);
+        assert!(full_pt > full_en);
+        assert!(short_zh > 0.0 && short_zh < full_en);
+        assert_eq!(language_selector_width_for(Lang::En, SelectorMode::Hidden), 0.0);
+        assert!(language_selector_rect(699.0, Lang::En).is_none());
+        assert!(language_selector_rect(700.0, Lang::En).is_some());
+        assert!(language_selector_rect(1280.0, Lang::En).is_some());
+    }
+
+    #[test]
+    fn caption_layout_never_overlaps_at_min_width_and_1280() {
+        for lang in Lang::ALL {
+            for width in [700.0f32, 820.0, 1000.0, 1280.0, 1920.0] {
+                let g = caption_layout(width, lang);
+                assert!(g.minimize.right() <= g.maximize.x + 0.01);
+                assert!(g.maximize.right() <= g.close.x + 0.01);
+                assert!(g.close.right() <= width - CAPTION_BTN_RIGHT + 0.01);
+                if width >= LANGUAGE_SELECTOR_HIDE_BELOW {
+                    let sel = g.language.expect("selector visible at >= 700");
+                    assert!(
+                        sel.right() <= g.minimize.x - LANGUAGE_SELECTOR_GAP + 0.01,
+                        "{lang:?}@{width}: selector overlaps minimize"
+                    );
+                    assert!(sel.y >= 0.0 && sel.bottom() <= CAPTION_STRIP_H + 0.01);
+                    assert!(
+                        g.refresh.right() <= sel.x - LANGUAGE_SELECTOR_GAP + 0.01,
+                        "{lang:?}@{width}: refresh overlaps selector"
+                    );
+                } else {
+                    assert!(g.language.is_none());
+                }
+                assert!(g.badge.right() <= g.refresh.x - 8.0 + 0.01);
+                assert!(g.badge.x >= 0.0, "{lang:?}@{width}: badge pushed off-left");
+                assert!(g.title_right <= g.badge.x - 12.0 + 0.01);
+                assert!(g.title_right > 0.0);
+            }
+            // Hidden selector restores the legacy refresh anchor.
+            let hidden = caption_layout(600.0, lang);
+            assert!(hidden.language.is_none());
+            assert!((hidden.refresh.right() - (hidden.minimize.x - 10.0)).abs() < 0.01);
+            // At minimum track width the selector uses the full native name.
+            let min = caption_layout(1000.0, lang);
+            let sel = min.language.unwrap();
+            assert!(
+                ((sel.w) - language_selector_width_for(lang, SelectorMode::Full)).abs() < 0.01
+            );
+        }
+    }
+
+    #[test]
+    fn language_menu_items_match_hit_test_and_stay_in_window() {
+        for lang in Lang::ALL {
+            for width in [1000.0f32, 1280.0, 1920.0] {
+                let selector = language_selector_rect(width, lang).unwrap();
+                let menu = language_menu_layout(width, 900.0, selector);
+                assert_eq!(menu.items.len(), Lang::ALL.len());
+                assert!(menu.panel.x >= 0.0 && menu.panel.right() <= width + 0.01);
+                assert!(menu.panel.y >= selector.bottom());
+                assert!(menu.panel.bottom() <= 900.0);
+                for (i, item) in menu.items.iter().enumerate() {
+                    let cx = item.x + item.w / 2.0;
+                    let cy = item.y + item.h / 2.0;
+                    assert_eq!(menu.item_at(cx, cy), Some(i));
+                    assert!(menu.contains(cx, cy));
+                    assert!(item.x >= menu.panel.x && item.right() <= menu.panel.right() + 0.01);
+                    if i > 0 {
+                        assert!(menu.items[i - 1].bottom() <= item.y + 0.01);
+                    }
+                }
+                assert_eq!(menu.item_at(menu.panel.x - 5.0, menu.panel.y - 5.0), None);
+                // Item index maps to the same locale list painted by the UI.
+                assert_eq!(Lang::ALL[menu.item_at(
+                    menu.items[Lang::ALL.len() - 1].x + 1.0,
+                    menu.items[Lang::ALL.len() - 1].y + 1.0
+                )
+                .unwrap()], Lang::PtBr);
+            }
+        }
+        // Tiny window: panel still clamps inside the window width.
+        let selector = RectF::new(550.0, 6.0, 80.0, 26.0);
+        let menu = language_menu_layout(640.0, 480.0, selector);
+        assert!(menu.panel.x >= 0.0 && menu.panel.right() <= 640.0 + 0.01);
+        assert!(menu.panel.y >= 0.0 && menu.panel.bottom() <= 480.0 + 0.01);
+    }
+
+    #[test]
+    fn fixed_buttons_fit_minimum_window_widths_numerically() {
+        // Main deck at 1000 logical px: app_w = 968, deck inner right margin 24, buttons gap 8.
+        let deck_right = 1000.0 - 16.0 - 24.0;
+        for lang in Lang::ALL {
+            let apply_w = button_width(t_for(lang, "btn.apply"), Some(18.0), 20.0, 14.0, 8.0).max(120.0);
+            let test_w = button_width(
+                t_for(lang, "btn.test_key"),
+                Some(18.0),
+                14.0,
+                14.0,
+                8.0,
+            )
+            .max(100.0);
+            let undo_w = button_width(
+                t_for(lang, "btn.undo"),
+                Some(18.0),
+                14.0,
+                14.0,
+                8.0,
+            )
+            .max(120.0);
+            let total = apply_w + test_w + undo_w + 16.0;
+            let undo_x = deck_right - total;
+            let status_x = 16.0 + 1.0 + 28.0;
+            assert!(
+                undo_x - 22.0 - status_x >= 80.0,
+                "{lang:?}: deck status squeezed below 80px (undo_x={undo_x})"
+            );
+            // Editor footer at 1000: inner_w = 904.
+            let save_w = button_width(
+                t_for(lang, "btn.save_provider"),
+                Some(18.0),
+                20.0,
+                14.0,
+                8.0,
+            )
+            .max(120.0);
+            let cancel_w =
+                button_width(t_for(lang, "btn.cancel"), None, 16.0, 14.0, 8.0).max(62.0);
+            assert!(cancel_w + 8.0 + save_w + 24.0 + 100.0 <= 904.0);
+            // Editor fixed label column / copy capsule.
+            assert!(language_selector_width(lang, 1000.0) > 0.0);
+            assert!(caption_refresh_width_for(lang) <= 120.0);
+        }
+    }
+}
