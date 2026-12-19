@@ -14,6 +14,7 @@ Two entry points: a native Windows GUI, and a console CLI for Windows and Linux 
 - Undo the last apply
 - Export / import all providers as plaintext JSON
 - Before writing, check for running Claude Code sessions; refuse when busy or when the state is unknown
+- Optional autostart: start with Windows for the current user; toggle it in the title bar, left of the language selector, with no administrator rights required
 
 ## Platforms
 
@@ -47,6 +48,8 @@ On Windows this produces `target/release/ClaudeSwitch.exe` and `ClaudeSwitchCli.
 
 The GUI is available in English and 简体中文; the language selector is in the title bar.
 
+To the left of the language selector is the autostart switch: a knob on the right with an accent-tinted capsule means on; a knob on the left on the neutral warm capsule means off. Turning it on launches ClaudeSwitch whenever you sign in to Windows. Turning it off deletes both the startup entry in the current user's registry and its same-named Windows approval record, leaving nothing behind. After moving or updating the app, run the new `ClaudeSwitch.exe` once and it rewrites the registered path to itself.
+
 ## Using the CLI
 
 Every command supports `--json` (one JSON object on stdout, for programs); the default is short human-readable output. Keys are never printed.
@@ -76,14 +79,16 @@ The key can be supplied with `--key-file <FILE>` (or `-` for stdin), `--key-stdi
 
 Exit codes: 0 success; 2 usage or input error; 3 busy, retryable; 4 blocked (for example the export target exists); 5 execution failed. Full error codes and JSON shapes: [docs/cli.md](docs/cli.md).
 
-## Files it reads and writes
+## Files and registry it reads and writes
 
-| File | What |
+| Location | What |
 |---|---|
 | `%USERPROFILE%\.claude\settings.json` (Linux: `$HOME/.claude/settings.json`) | Only whitelisted fields (base URL, key, models); the content is validated before writing |
 | `%USERPROFILE%\.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`) | Adds the last 20 characters of the applied key to `customApiKeyResponses.approved` so Claude Code stops asking to trust it |
 | `%LOCALAPPDATA%\ClaudeSwitch\` | ClaudeSwitch's own data: provider store `state.dat`, log, lock file, GUI preferences (`prefs.json`) |
 | Linux: `$XDG_DATA_HOME/claude-switch/` (default `~/.local/share/claude-switch/`) | Same as above |
+| Registry `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` | Only when autostart is on: value `ClaudeSwitch` (`REG_SZ`, the quoted path of the current exe) |
+| Registry `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run` | Enabled/disabled state recorded by Windows; the same-named value for ClaudeSwitch is deleted on enable and disable, so it is absent when on normally and nothing remains when off |
 
 Provider store: on Windows `state.dat` is encrypted with DPAPI for the current user. Linux has no DPAPI, so `state.dat` and exported files are plaintext JSON with mode 0600.
 
@@ -99,7 +104,7 @@ Provider store: on Windows `state.dat` is encrypted with DPAPI for the current u
 cargo test --locked
 ```
 
-The Windows target needs the MSVC toolchain. Tests do not touch the network or the real Claude configuration.
+The Windows target needs the MSVC toolchain. Tests do not touch the network, the real Claude configuration, or the real startup entry (autostart tests use an isolated temporary `HKCU\Software\ClaudeSwitchAutostartTest-*` key and delete it when done).
 
 ## Known limitations
 
@@ -107,7 +112,10 @@ The Windows target needs the MSVC toolchain. Tests do not touch the network or t
 - Applying does not restart running Claude Code sessions
 - Model list fetching only understands `GET {base URL}/v1/models` (Anthropic-style `data[].id`) or an explicitly configured OpenAI-compatible models URL
 - Session detection only recognizes `claude` processes and `node`/`bun` processes whose command line contains `@anthropic-ai/claude-code`; other launch methods are not detected, exit those sessions yourself
-- No GUI on Linux
+- No GUI and no autostart on Linux
+- Autostart applies only to the current Windows user's sign-in; it is not a system service, and Windows may delay `Run` entries at its own discretion
+- The registered path is repaired only when a new or moved copy is launched; if you move the app and never start the new copy, the `Run` value still points to the old location
+- A `Run` command is limited to 260 UTF-16 characters including quotes; starting autostart from a longer path fails with an error message
 
 ## License
 

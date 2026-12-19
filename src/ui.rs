@@ -33,6 +33,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::clipboard;
+use claude_switch::autostart;
 use claude_switch::i18n::{self, t, tf, tnf, Lang};
 use claude_switch::instance::MAIN_WINDOW_CLASS;
 use claude_switch::guard;
@@ -370,6 +371,9 @@ struct UiState {
     /// 标题条语言下拉菜单是否展开；展开时记录键盘高亮项。
     lang_menu_open: bool,
     lang_menu_focus: usize,
+    /// 标题条开机自启开关的当前状态。只缓存注册表读回的结果：启动校准/每次切换后刷新，
+    /// 不在 prefs.json 另存，系统设置里改过也会被读回。
+    autostart_on: bool,
 
     main_scroll: f32,
     edit_scroll: f32,
@@ -562,6 +566,7 @@ impl UiState {
             last_click: None,
             lang_menu_open: false,
             lang_menu_focus: 0,
+            autostart_on: false,
             main_scroll: 0.0,
             edit_scroll: 0.0,
             prov_scroll: 0.0,
@@ -1277,7 +1282,13 @@ impl UiState {
             c.fill_rect(Rect::new(0.0, 0.0, w, CAPTION_STRIP_H), BG);
         }
         let maximized = unsafe { IsZoomed(self.hwnd) != 0 };
-        view_caption::paint_caption(c, w, self.hover.filter(|h| h.is_caption()), maximized);
+        view_caption::paint_caption(
+            c,
+            w,
+            self.hover.filter(|h| h.is_caption()),
+            maximized,
+            self.autostart_on,
+        );
         // 语言弹出菜单：自绘标题条之上（模态弹层与标题条均可能被它覆盖）。
         if self.lang_menu_open {
             if let Some(selector) = i18n::language_selector_rect(w, i18n::current_lang()) {
@@ -1359,6 +1370,56 @@ impl UiState {
         } else {
             self.open_lang_menu();
         }
+    }
+
+    /// 图形界面每次启动时调用：先校准注册表里的启动项路径（程序移动/更新后指向当前 exe），
+    /// 再读回实际状态给标题条开关。注册表不可用时不阻塞界面启动，开关按关闭显示，
+    /// 用户点击时会得到失败提示。
+    fn init_autostart(&mut self) {
+        let _ = autostart::sync_current_exe();
+        self.autostart_on = autostart::status().map(|s| s.enabled).unwrap_or(false);
+    }
+
+    /// 从注册表重新读取「系统登录时是否会启动」，返回是否与当前绘制状态不同。
+    fn refresh_autostart_state(&mut self) -> bool {
+        let on = autostart::status().map(|s| s.enabled).unwrap_or(false);
+        let changed = on != self.autostart_on;
+        self.autostart_on = on;
+        changed
+    }
+
+    /// 标题条上的开机自启开关：目标状态取反，写入/清理注册表后以读回结果为准并弹出 toast。
+    fn on_autostart_clicked(&mut self) {
+        // 以注册表实际状态为起点：若用户刚在任务管理器/设置里改过，不会因为缓存过时而切反。
+        self.refresh_autostart_state();
+        let target = !self.autostart_on;
+        let result = if target {
+            autostart::enable_current()
+        } else {
+            autostart::disable()
+        };
+        // 无论成功失败都按注册表读回结果重绘，界面不显示未经注册表确认的状态。
+        self.refresh_autostart_state();
+        match result {
+            Ok(()) if self.autostart_on == target => {
+                let key = if target {
+                    "toast.autostart_on"
+                } else {
+                    "toast.autostart_off"
+                };
+                self.toast_now(Tone::Success, t(key));
+            }
+            Ok(()) => {
+                let err = autostart::StartupError::VerifyFailed("toggle").to_string();
+                let text = tf("toast.autostart_failed", &[("err", err.as_str())]);
+                self.toast_now(Tone::Error, &text);
+            }
+            Err(err) => {
+                let text = tf("toast.autostart_failed", &[("err", &err.to_string())]);
+                self.toast_now(Tone::Error, &text);
+            }
+        }
+        self.invalidate();
     }
 
     /// 切换到指定语言：立即更新全局语言、原子写入 prefs、重建字体/占位文案/几何并整窗重绘。
@@ -1501,6 +1562,11 @@ impl UiState {
         // 标题条按钮：悬停高亮不与当前页面/弹层状态纠缠。
         if let Some(h) = self.caption_hit(x, y) {
             let mut dirty = self.hover != Some(h) || self.toast_hover_close;
+            // 指针移到开机自启开关上时顺便重读注册表：用户在系统设置/任务管理器里
+            // 改过状态后回到本窗口，悬停看到的拨钮位置与系统保持一致。
+            if h == Hit::Autostart && self.refresh_autostart_state() {
+                dirty = true;
+            }
             self.hover = Some(h);
             self.toast_hover_close = false;
             if let Some(m) = self.modal.as_mut() {
@@ -1821,6 +1887,7 @@ impl UiState {
                 PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
             },
             Hit::Language => self.toggle_lang_menu(),
+            Hit::Autostart => self.on_autostart_clicked(),
             Hit::LanguageItem(i) => {
                 if let Some(lang) = Lang::ALL.get(i).copied() {
                     self.select_language(lang);
@@ -4223,6 +4290,8 @@ pub fn run_ui() -> Result<(), String> {
             state.client_h = (client.bottom - client.top) as f32 / scale;
             state.create_children();
             state.refresh_all();
+            // 启动时校准开机自启：已登记则把旧路径改写为当前 exe，并读回真实开关状态。
+            state.init_autostart();
             state.compute_geometries();
             // 先给主窗口套上圆角区域并备好外壳，再显示主窗口，避免出现方形/带边框的首帧。
             state.glass = glass::Glass::new(hwnd, scale);

@@ -104,6 +104,8 @@ pub enum Hit {
     WinClose,
     /// 自绘标题条上的语言选择胶囊。
     Language,
+    /// 自绘标题条上的开机自启开关（语言选择器左侧）。
+    Autostart,
     /// 语言弹出菜单中的一项（下标对应 `Lang::ALL`）。
     LanguageItem(usize),
 }
@@ -113,12 +115,16 @@ impl Hit {
         matches!(self, Hit::ProviderRow(_) | Hit::ModelRow(_))
     }
 
-    /// 是否是标题条上的窗口控制按钮（这类命中在模态弹层打开时依然有效，
+    /// 是否是标题条上的窗口控制按钮或标题条控件（这类命中在模态弹层打开时依然有效，
     /// 且不参与普通按钮的悬停/按下高亮）。
     pub fn is_caption(self) -> bool {
         matches!(
             self,
-            Hit::WinMinimize | Hit::WinMaximize | Hit::WinClose | Hit::Language
+            Hit::WinMinimize
+                | Hit::WinMaximize
+                | Hit::WinClose
+                | Hit::Language
+                | Hit::Autostart
         )
     }
 
@@ -445,6 +451,8 @@ pub struct CaptionButtons {
     pub close: Rect,
     /// 语言选择胶囊（窄于阈值时为 None）。
     pub language: Option<Rect>,
+    /// 开机自启开关（位于语言选择胶囊左侧；与它同时显隐）。
+    pub autostart: Option<Rect>,
 }
 
 impl CaptionButtons {
@@ -457,7 +465,8 @@ impl CaptionButtons {
         let maximize = to_rect(layout.maximize);
         let minimize = to_rect(layout.minimize);
         let language = layout.language.map(to_rect);
-        Self { bar, minimize, maximize, close, language }
+        let autostart = layout.autostart.map(to_rect);
+        Self { bar, minimize, maximize, close, language, autostart }
     }
 
     /// 按钮命中（只在标题条范围内，窗口很窄时按钮即便几何越界也不命中）。
@@ -473,12 +482,14 @@ impl CaptionButtons {
             Some(Hit::WinMinimize)
         } else if self.language.is_some_and(|r| r.contains(x, y)) {
             Some(Hit::Language)
+        } else if self.autostart.is_some_and(|r| r.contains(x, y)) {
+            Some(Hit::Autostart)
         } else {
             None
         }
     }
 
-    /// 是否位于拖动区：在标题条内且不在任何窗口按钮或语言选择器上。
+    /// 是否位于拖动区：在标题条内且不在任何窗口按钮、语言选择器或开机自启开关上。
     pub fn is_drag_at(&self, x: f32, y: f32) -> bool {
         self.bar.contains(x, y) && self.hit(x, y).is_none()
     }
@@ -2371,6 +2382,16 @@ mod tests {
             assert_eq!(cb.hit(sel.cx(), sel.cy()), Some(Hit::Language));
             assert!(!cb.is_drag_at(sel.cx(), sel.cy()));
             assert!(sel.right() <= cb.minimize.x - 8.0 + 0.01);
+            // The autostart toggle sits immediately to the left of the language selector,
+            // is hit-testable as a caption control, and is excluded from the drag area.
+            let toggle = cb.autostart.expect("autostart toggle visible");
+            assert_eq!(cb.hit(toggle.cx(), toggle.cy()), Some(Hit::Autostart));
+            assert_eq!(cb.hit(toggle.x + 1.0, toggle.cy()), Some(Hit::Autostart));
+            assert_eq!(cb.hit(toggle.right() - 1.0, toggle.cy()), Some(Hit::Autostart));
+            assert!(!cb.is_drag_at(toggle.cx(), toggle.cy()));
+            assert!(toggle.right() <= sel.x - 8.0 + 0.01);
+            assert!(toggle.x > cb.bar.x);
+            assert!(Hit::Autostart.is_caption());
             assert_eq!(cb.hit(cb.minimize.cx(), cb.minimize.cy()), Some(Hit::WinMinimize));
             assert_eq!(cb.hit(cb.maximize.cx(), cb.maximize.cy()), Some(Hit::WinMaximize));
             assert_eq!(cb.hit(cb.close.cx(), cb.close.cy()), Some(Hit::WinClose));
@@ -2378,14 +2399,16 @@ mod tests {
             let layout = i18n::caption_layout(width, i18n::current_lang());
             assert!((caption_title_right(width) - layout.title_right).abs() < 0.01);
             assert!(layout.badge.right() <= layout.refresh.x - 8.0 + 0.01);
-            assert!(layout.refresh.right()
-                <= sel.x - i18n::LANGUAGE_SELECTOR_GAP + 0.01);
+            let toggle = layout.autostart.expect("autostart toggle visible");
+            assert!(toggle.right() <= sel.x - i18n::LANGUAGE_SELECTOR_GAP + 0.01);
+            assert!(layout.refresh.right() <= toggle.x - i18n::LANGUAGE_SELECTOR_GAP + 0.01);
             assert!(layout.language.unwrap().right()
                 <= layout.minimize.x - i18n::LANGUAGE_SELECTOR_GAP + 0.01);
         }
         // Below ~700 px the selector disappears and the caption becomes draggable again.
         let cb = CaptionButtons::new(699.0);
         assert!(cb.language.is_none());
+        assert!(cb.autostart.is_none());
         assert!(cb.is_drag_at(500.0, 19.0));
         // Popup item rects match hit tests and select the corresponding locale index.
         let width = 1280.0;

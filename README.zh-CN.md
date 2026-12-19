@@ -14,6 +14,7 @@
 - 撤销上一次应用
 - 导出 / 导入全部供应商（明文 JSON）
 - 写入前检查是否有运行中的 Claude Code 会话，忙或状态不明就拒绝写入
+- 开机自启（可选）：登录 Windows 后自动启动本工具，顶部语言选择器左侧的开关可随时开启或关闭，不需要管理员权限
 
 ## 平台
 
@@ -47,6 +48,8 @@ Windows 生成 `target/release/ClaudeSwitch.exe` 和 `ClaudeSwitchCli.exe`；Lin
 
 界面提供 English 和 简体中文，语言选择器在标题条上。
 
+标题条上语言选择器左侧是「开机自启」开关：拨钮在右、胶囊呈赤陶色表示已开启；拨钮在左、胶囊为暖色常态表示已关闭。开启后每次登录 Windows 会自动启动本工具；关闭时会同时删除当前用户注册表里的启动项和同名系统记录，不留残留。程序被移动或更新后，运行一次新位置的 `ClaudeSwitch.exe` 即可把启动项路径自动改为当前路径。
+
 ## 命令行怎么用
 
 所有命令都支持 `--json`（stdout 输出单个 JSON 对象，给程序读）；默认输出给人看的短文本。任何输出都不含 Key。
@@ -76,14 +79,16 @@ Key 可以用 `--key-file <FILE>`（填 `-` 表示 stdin）、`--key-stdin` 或�
 
 退出码：0 成功；2 用法或输入错误；3 忙、可重试；4 被阻止（例如导出目标已存在）；5 执行失败。完整错误码和 JSON 字段见 [docs/cli.md](docs/cli.md)。
 
-## 会改动哪些文件
+## 会改动哪些文件和注册表
 
-| 文件 | 内容 |
+| 位置 | 内容 |
 |---|---|
 | `%USERPROFILE%\.claude\settings.json`（Linux：`$HOME/.claude/settings.json`） | 只改白名单字段（Base URL、Key、模型）；写入前会校验文件内容 |
 | `%USERPROFILE%\.claude.json`（或 `$CLAUDE_CONFIG_DIR/.claude.json`） | 只把应用所用 Key 的后 20 位加进 `customApiKeyResponses.approved`，避免 Claude Code 再次询问信任 |
 | `%LOCALAPPDATA%\ClaudeSwitch\` | 本工具自己的数据：供应商库 `state.dat`、日志、锁文件、界面偏好（`prefs.json`） |
 | Linux：`$XDG_DATA_HOME/claude-switch/`（默认 `~/.local/share/claude-switch/`） | 同上 |
+| 注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` | 仅当开启「开机自启」时写入值 `ClaudeSwitch`（`REG_SZ`，带双引号的当前 exe 路径） |
+| 注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run` | 系统界面记录的启用/停用状态；开启或关闭时删除本程序的同名值，正常开启时不存在，关闭后无残留 |
 
 供应商库：Windows 上 `state.dat` 用当前用户的 DPAPI 加密。Linux 没有 DPAPI，`state.dat` 和导出文件都是明文 JSON（权限 0600）。
 
@@ -99,7 +104,7 @@ Key 可以用 `--key-file <FILE>`（填 `-` 表示 stdin）、`--key-stdin` 或�
 cargo test --locked
 ```
 
-Windows 目标需要 MSVC 工具链。测试不访问网络，不读写真实的 Claude 配置。
+Windows 目标需要 MSVC 工具链。测试不访问网络，不读写真实的 Claude 配置，也不读写真实的启动项（自启动测试使用隔离的 `HKCU\Software\ClaudeSwitchAutostartTest-*` 临时键并在结束时删除）。
 
 ## 已知限制
 
@@ -107,7 +112,10 @@ Windows 目标需要 MSVC 工具链。测试不访问网络，不读写真实的
 - 应用后不会重启正在运行的 Claude Code 会话
 - 模型列表只认 `GET {Base URL}/v1/models`（Anthropic 风格 `data[].id`），或者你单独配置的 OpenAI 兼容模型列表地址
 - 会话检测只识别 `claude` 进程和命令行里带 `@anthropic-ai/claude-code` 的 node/bun 进程，其他启动方式检测不到，请手动退出这些会话
-- Linux 上没有图形界面
+- Linux 上没有图形界面，也没有开机自启
+- 开机自启仅对当前 Windows 用户的登录生效，不是系统服务；Windows 可能按自己的策略延迟 `Run` 项的启动时间
+- 启动项路径在新版或新位置的程序运行一次时才校准；移动后从未运行新副本的话，注册表仍指向旧路径
+- `Run` 项命令最长 260 个 UTF-16 字符（含引号），路径过长的位置无法开启自启，界面会提示失败原因
 
 ## License
 

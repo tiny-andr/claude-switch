@@ -319,6 +319,8 @@ pub const TABLE_EN: &[(&str, &str)] = &[
     ("btn.copied", "Copied"),
     ("btn.copy_key", "Copy key"),
     ("btn.got_it", "Got it"),
+    // Caption controls
+    ("caption.autostart", "Autostart"),
     // Common tags / values / fields
     ("tag.read_only", "Read-only"),
     ("value.unset", "Not set"),
@@ -684,6 +686,13 @@ pub const TABLE_EN: &[(&str, &str)] = &[
     ("toast.provider_deleted", "Provider deleted: {name}"),
     ("modal.delete_failed.title", "Failed to delete provider"),
     ("modal.delete_failed", "Delete failed: {e}"),
+    // Autostart toggle (Windows logon)
+    ("toast.autostart_on", "Autostart enabled."),
+    (
+        "toast.autostart_off",
+        "Autostart disabled. The startup entry has been removed.",
+    ),
+    ("toast.autostart_failed", "Could not update autostart: {err}"),
     // Summary helpers
     (
         "summary.pending",
@@ -735,6 +744,8 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
     ("btn.copied", "已复制"),
     ("btn.copy_key", "复制 Key"),
     ("btn.got_it", "知道了"),
+    // Caption controls
+    ("caption.autostart", "开机自启"),
     // Common tags / values / fields
     ("tag.read_only", "只读"),
     ("value.unset", "未设置"),
@@ -1100,6 +1111,13 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
     ("toast.provider_deleted", "已删除供应商：{name}"),
     ("modal.delete_failed.title", "删除供应商失败"),
     ("modal.delete_failed", "删除失败：{e}"),
+    // Autostart toggle (Windows logon)
+    ("toast.autostart_on", "已开启开机自启。"),
+    (
+        "toast.autostart_off",
+        "已关闭开机自启，启动项已清理。",
+    ),
+    ("toast.autostart_failed", "无法更新开机自启：{err}"),
     // Summary helpers
     (
         "summary.pending",
@@ -1332,6 +1350,18 @@ pub const LANGUAGE_SELECTOR_FONT: f32 = 12.5;
 pub const LANGUAGE_SELECTOR_FULL_MIN_W: f32 = 820.0;
 pub const LANGUAGE_SELECTOR_HIDE_BELOW: f32 = 700.0;
 
+/// 标题条上的开机自启开关：与语言选择器同高、同行，位于其左侧。
+/// 胶囊内依次是迷你拨动开关、标签文字；尺寸常量由几何与绘制层共用。
+pub const AUTOSTART_FONT: f32 = 12.5;
+pub const AUTOSTART_PAD_LEFT: f32 = 10.0;
+pub const AUTOSTART_PAD_RIGHT: f32 = 10.0;
+pub const AUTOSTART_TRACK_W: f32 = 26.0;
+pub const AUTOSTART_TRACK_H: f32 = 14.0;
+pub const AUTOSTART_TRACK_GAP: f32 = 6.0;
+/// 拨动轨道与圆钮之间的留白（圆钮半径 = (轨道高 - 2×留白) / 2 = 5）。
+pub const AUTOSTART_KNOB_INSET: f32 = 2.0;
+pub const AUTOSTART_KNOB_RADIUS: f32 = (AUTOSTART_TRACK_H - 2.0 * AUTOSTART_KNOB_INSET) / 2.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectorMode {
     Full,
@@ -1372,6 +1402,15 @@ pub fn language_selector_width(lang: Lang, window_w: f32) -> f32 {
     language_selector_width_for(lang, language_selector_mode(window_w))
 }
 
+/// Width of the caption autostart toggle capsule derived from its localized label.
+pub fn autostart_width_for(lang: Lang) -> f32 {
+    let label = t_for(lang, "caption.autostart");
+    let text = estimate_text_width(label, AUTOSTART_FONT).ceil();
+    // left pad + track + gap + text + right pad, plus 2px slack like button_width.
+    (AUTOSTART_PAD_LEFT + AUTOSTART_TRACK_W + AUTOSTART_TRACK_GAP + text + AUTOSTART_PAD_RIGHT).ceil()
+        + 2.0
+}
+
 /// Refresh capsule width in the caption (kept for title/badge reservation).
 pub fn caption_refresh_width_for(lang: Lang) -> f32 {
     button_width(t_for(lang, "btn.refresh"), Some(16.0), 12.0, 13.0, 6.0).max(68.0)
@@ -1392,7 +1431,9 @@ pub struct CaptionLayout {
     pub close: RectF,
     /// `None` when the window is too narrow (< ~700 px) or the selector is hidden.
     pub language: Option<RectF>,
-    /// Reserved refresh pill slot (left of the language selector).
+    /// 开机自启开关（语言选择器左侧）；与语言选择器同时显隐，窗口过窄时为 `None`。
+    pub autostart: Option<RectF>,
+    /// Reserved refresh pill slot (left of the autostart switch and language selector).
     pub refresh: RectF,
     /// Reserved session badge slot (left of refresh).
     pub badge: RectF,
@@ -1430,9 +1471,21 @@ pub fn caption_layout(window_w: f32, lang: Lang) -> CaptionLayout {
         Some(RectF::new(sel_right - w, sel_y, w, LANGUAGE_SELECTOR_H))
     };
 
+    // 开机自启开关紧贴在语言选择器左侧；语言选择器隐藏时它一并隐藏，
+    // 避免在窄标题条里留下一个没有语言下拉可对照的孤立控件。
+    let autostart = language.map(|sel| {
+        let w = autostart_width_for(lang);
+        RectF::new(
+            sel.x - LANGUAGE_SELECTOR_GAP - w,
+            sel.y,
+            w,
+            sel.h,
+        )
+    });
+
     let refresh_w = caption_refresh_width_for(lang);
-    let refresh_right = match language {
-        Some(sel) => sel.x - LANGUAGE_SELECTOR_GAP,
+    let refresh_right = match autostart {
+        Some(toggle) => toggle.x - LANGUAGE_SELECTOR_GAP,
         // Preserve the pre-localization geometry when the selector is hidden.
         None => minimize.x - 10.0,
     };
@@ -1458,6 +1511,7 @@ pub fn caption_layout(window_w: f32, lang: Lang) -> CaptionLayout {
         maximize,
         close,
         language,
+        autostart,
         refresh,
         badge,
         title_right,
@@ -1775,12 +1829,26 @@ mod tests {
                         "{lang:?}@{width}: selector overlaps minimize"
                     );
                     assert!(sel.y >= 0.0 && sel.bottom() <= CAPTION_STRIP_H + 0.01);
+                    let toggle = g
+                        .autostart
+                        .expect("autostart switch visible alongside language selector");
                     assert!(
-                        g.refresh.right() <= sel.x - LANGUAGE_SELECTOR_GAP + 0.01,
-                        "{lang:?}@{width}: refresh overlaps selector"
+                        toggle.right() <= sel.x - LANGUAGE_SELECTOR_GAP + 0.01,
+                        "{lang:?}@{width}: autostart switch must sit left of language selector"
+                    );
+                    assert!(toggle.x >= 0.0, "{lang:?}@{width}: autostart pushed off-left");
+                    assert!(toggle.y >= 0.0 && toggle.bottom() <= CAPTION_STRIP_H + 0.01);
+                    assert!(
+                        ((toggle.y) - sel.y).abs() < 0.01 && ((toggle.h) - sel.h).abs() < 0.01,
+                        "{lang:?}@{width}: autostart switch must share the selector's row"
+                    );
+                    assert!(
+                        g.refresh.right() <= toggle.x - LANGUAGE_SELECTOR_GAP + 0.01,
+                        "{lang:?}@{width}: refresh overlaps autostart switch"
                     );
                 } else {
                     assert!(g.language.is_none());
+                    assert!(g.autostart.is_none());
                 }
                 assert!(g.badge.right() <= g.refresh.x - 8.0 + 0.01);
                 assert!(g.badge.x >= 0.0, "{lang:?}@{width}: badge pushed off-left");
@@ -1790,6 +1858,7 @@ mod tests {
             // Hidden selector restores the legacy refresh anchor.
             let hidden = caption_layout(600.0, lang);
             assert!(hidden.language.is_none());
+            assert!(hidden.autostart.is_none());
             assert!((hidden.refresh.right() - (hidden.minimize.x - 10.0)).abs() < 0.01);
             // At minimum track width the selector uses the full native name.
             let min = caption_layout(1000.0, lang);
@@ -1797,6 +1866,15 @@ mod tests {
             assert!(
                 ((sel.w) - language_selector_width_for(lang, SelectorMode::Full)).abs() < 0.01
             );
+        }
+        // Localized toggle labels: geometry leaves room for the whole label, not an ellipsis.
+        assert_eq!(t_for(Lang::En, "caption.autostart"), "Autostart");
+        assert_eq!(t_for(Lang::ZhCn, "caption.autostart"), "开机自启");
+        for lang in Lang::ALL {
+            let label = t_for(lang, "caption.autostart");
+            let text = estimate_text_width(label, AUTOSTART_FONT).ceil();
+            let needed = AUTOSTART_PAD_LEFT + AUTOSTART_TRACK_W + AUTOSTART_TRACK_GAP + text + AUTOSTART_PAD_RIGHT;
+            assert!(autostart_width_for(lang) >= needed, "{lang:?}: toggle label clipped");
         }
     }
 
