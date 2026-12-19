@@ -153,6 +153,42 @@ pub mod radius {
     pub const PILL: f32 = 999.0;
 }
 
-/// 容器与页面网格。
+/// 紧凑间距阶梯（逻辑 px）。1–3px 的字形居中微调仍留在各自绘制点。
+pub mod space {
+    pub const S2: f32 = 2.0;
+    pub const S4: f32 = 4.0;
+    pub const S6: f32 = 6.0;
+    pub const S8: f32 = 8.0;
+    pub const S10: f32 = 10.0;
+    pub const S12: f32 = 12.0;
+    pub const S16: f32 = 16.0;
+    pub const S20: f32 = 20.0;
+    pub const S24: f32 = 24.0;
+}
+
+/// 共享控件度量：几何布局与绘制层必须读取同一组值，不能各自复制字面量。
+pub mod control {
+    pub const ROW_PROVIDER: f32 = 42.0;
+    pub const ROW_PROVIDER_BG: f32 = 38.0;
+    pub const ROW_MODEL: f32 = 26.0;
+    pub const ROW_MODEL_BG: f32 = 24.0;
+    pub const AVATAR: f32 = 24.0;
+    pub const LIST_GAP: f32 = 2.0;
+    pub const INPUT: f32 = 38.0;
+    pub const BUTTON_COMPACT: f32 = 32.0;
+    pub const BUTTON: f32 = 36.0;
+    pub const BUTTON_PRIMARY: f32 = 38.0;
+    pub const COPY: f32 = 24.0;
+    pub const WORKBENCH_INSET: f32 = 16.0;
+}
+
+/// 工作台标题与弹窗的组件级排版 token（不改变颜色、字重或字体族）。
+pub const WORKBENCH_TITLE_PX: f32 = 18.0;
+pub const WORKBENCH_TITLE_LH: f32 = 23.0;
+pub const MODAL_TITLE_PX: f32 = 17.0;
+pub const MODAL_TITLE_LH: f32 = 23.0;
+pub const MODAL_BODY_LH: f32 = 20.5;
+
+/// 容器与页面网格。保留旧导出供外部引用；当前流体界面不以其设限。
 pub const CONTAINER_MAX: f32 = 1180.0;
 pub const GUTTER: f32 = 36.0;

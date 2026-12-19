@@ -11,8 +11,8 @@ use super::paint::{self, Canvas, Family, Font, HAlign, VAlign, Weight};
 use super::theme::*;
 use super::view::{
     hero_detail_label_w, hero_slots_label_w, hero_stacked, ApplyVisual, ButtonStyle, DetailsVm, Focus, Hit,
-    MainGeometry, MainVm, ProviderRowVm, Tone, HERO_DETAIL_GAP, HERO_DETAIL_ROW_H, HERO_DETAIL_VALUE_GAP,
-    HERO_EYEBROW_H, HERO_SLOT_H, HERO_SLOTS_TOP_GAP,
+    MainGeometry, MainVm, ProviderRowVm, Tone, HERO_COL_GAP, HERO_DETAIL_GAP, HERO_DETAIL_ROW_H,
+    HERO_DETAIL_VALUE_GAP, HERO_EYEBROW_H, HERO_PAD_X, HERO_SLOT_H, HERO_SLOTS_TOP_GAP, HERO_STACK_GAP,
 };
 use claude_switch::i18n::{t, tf, tnf};
 use super::view_common::{apply_opacity, draw_button, draw_focus_ring, draw_hero_backdrop, on_dark, BtnState};
@@ -351,7 +351,7 @@ fn paint_refresh_button(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
 
 fn paint_hero_content(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
     let hero = g.hero;
-    let inner_x = hero.x + 32.0;
+    let inner_x = hero.x + HERO_PAD_X;
 
     // ---- eyebrow 行：「当前 Claude 配置」+ 只读小胶囊 ----
     let eb_y = g.hero_eyebrow_y;
@@ -392,7 +392,7 @@ fn paint_hero_content(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
         return;
     }
     let stacked = g.hero_stacked || hero_stacked(g.app_w);
-    let left_w = if stacked { grid.w } else { g.hero_details.x - grid.x - 28.0 };
+    let left_w = if stacked { grid.w } else { g.hero_details.x - grid.x - HERO_COL_GAP };
     let model_top = grid.y;
 
     // ---- 左列（窄屏为上方）：主模型，Georgia 展示体但字号克制 ----
@@ -423,7 +423,7 @@ fn paint_hero_content(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
         }
     }
     let model_lh = model_px * 1.12;
-    let allowed_lines = (((grid.h - if stacked { g.hero_details.h + 7.0 } else { 0.0 }).max(model_lh)) / model_lh + 0.02)
+    let allowed_lines = (((grid.h - if stacked { g.hero_details.h + HERO_STACK_GAP } else { 0.0 }).max(model_lh)) / model_lh + 0.02)
         .floor()
         .max(1.0) as usize;
     let shown_lines = model_lines.min(allowed_lines.max(1));
@@ -561,17 +561,12 @@ fn paint_workbench(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
 
 fn paint_wb_head(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
     let head = g.wb_head;
-    let hx = head.x + 27.0;
-    let h2_lh = 25.65f32;
-    let h2 = Font::new(Family::Body, 20.0, Weight::Semibold);
-    let desc_lh = 19.5f32;
-    let desc_gap = 2.0f32;
-    // 标题 + 说明整组按 wb_head 的垂直中心排布（不再假设旧 76px 头部高度）。
-    let block_h = h2_lh + desc_gap + desc_lh;
-    let ty = head.cy() - block_h / 2.0;
-    let desc_y = ty + h2_lh + desc_gap;
-    let df = Font::new(Family::Body, 13.0, Weight::Regular);
-    let avail = (g.add_btn.x - 16.0 - hx).max(0.0);
+    let hx = head.x + control::WORKBENCH_INSET;
+    let h2_lh = WORKBENCH_TITLE_LH;
+    let h2 = Font::new(Family::Body, WORKBENCH_TITLE_PX, Weight::Semibold);
+    // 单行标题与右侧新增按钮共用同一条垂直中线；操作由按钮自身说明，不再加第二行导语。
+    let ty = head.cy() - h2_lh / 2.0;
+    let avail = (g.add_btn.x - space::S16 - hx).max(0.0);
 
     let title = t("main.title");
     if avail > 1.0 {
@@ -581,16 +576,6 @@ fn paint_wb_head(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
         } else {
             let shown = tracked_fit(c, title, h2, avail, 0.095);
             tracked_line(c, &shown, hx, ty, h2_lh, h2, FG, 0.095);
-        }
-    }
-
-    let desc = t("main.subtitle");
-    if avail > 1.0 {
-        if c.text_width(desc, df) <= avail {
-            tracked_line(c, desc, hx, desc_y, desc_lh, df, MUTED, 0.0);
-        } else {
-            let dr = Rect::new(hx, desc_y, avail, desc_lh);
-            c.text_ellipsis(desc, dr, df, MUTED, HAlign::Left, VAlign::Middle);
         }
     }
 
@@ -681,7 +666,7 @@ fn paint_providers(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
         c.pop_clip();
     }
 
-    // library-actions：顶部分隔线 + 编辑/删除 + 提示。
+    // library-actions：顶部分隔线 + 编辑/删除。编辑按钮始终可见，不再重复提示双击快捷键。
     let act = g.library_actions;
     if act.w > 0.0 {
         c.fill_rect(Rect::new(act.x, act.y, act.w, 1.0), BORDER_SOFT);
@@ -705,18 +690,7 @@ fn paint_providers(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
         st.focused = vm.focus == Some(Focus::DeleteProvider);
         draw_button(c, g.delete_btn, ButtonStyle::Ghost, Some(Icon::Trash), t("btn.delete"), 13.0, 16.0, 6.0, 10.0, 10.0, &st);
     }
-    // 右侧提示：仅当删除按钮右侧还剩 ≥70px 时才画（窄列优先保证按钮本身）。
-    let remaining = act.right() - g.delete_btn.right() - 8.0;
-    if remaining >= 70.0 {
-        let hint = t("main.double_click_hint");
-        let hf = Font::new(Family::Body, 11.0, Weight::Regular);
-        let hw = c.text_width(hint, hf);
-        if hw <= remaining + 0.5 {
-            let hr = Rect::new(act.right() - hw, g.edit_btn.cy() - 8.25, hw, 16.5);
-            c.text(hint, hr, hf, MUTED, HAlign::Right, VAlign::Middle);
-        }
     }
-}
 
 fn paint_provider_row(c: &mut Canvas, vm: &MainVm, i: usize, p: &ProviderRowVm, row: Rect) {
     let selected = vm.selected_provider == Some(i);
@@ -727,9 +701,10 @@ fn paint_provider_row(c: &mut Canvas, vm: &MainVm, i: usize, p: &ProviderRowVm, 
     let hover = !disabled && !selected && vm.hover == Some(Hit::ProviderRow(i));
     let pressed = !disabled && vm.pressed == Some(Hit::ProviderRow(i));
 
-    // 两行内容（名称 + 次要信息/当前配置胶囊）居中放在 42px 高的圆角底里。
+    // 两行内容（名称 + 次要信息/当前配置胶囊）居中放在 38px 高的圆角底里；点击槽位由几何层决定。
     // 选中态是暖咖色；当前配置是独立的浅鼠尾草绿状态，两者重叠时保持选中暖底 + 绿色胶囊。
-    let bg_r = Rect::new(row.x, row.cy() - 21.0, row.w, 42.0);
+    let bg_h = control::ROW_PROVIDER_BG;
+    let bg_r = Rect::new(row.x, row.cy() - bg_h / 2.0, row.w, bg_h);
     if selected {
         let bg = if pressed { mix(0xFFE0CBAE, SURFACE_WARM, 150) } else { SURFACE_WARM };
         c.fill_round_rect(bg_r, 11.0, dim(bg));
@@ -750,8 +725,9 @@ fn paint_provider_row(c: &mut Canvas, vm: &MainVm, i: usize, p: &ProviderRowVm, 
         c.fill_round_rect(bg_r, 11.0, dim(mix(SURFACE_WARM, SURFACE, 140)));
     }
 
-    // monogram 26×26，圆角 8：选中深咖底反白字；当前配置用淡绿底 + 深绿字；其余奶油底。
-    let av = Rect::new(row.x + 8.0, row.cy() - 13.0, 26.0, 26.0);
+    // monogram 24×24，圆角 8：选中深咖底反白字；当前配置用淡绿底 + 深绿字；其余奶油底。
+    let av_size = control::AVATAR;
+    let av = Rect::new(row.x + 8.0, row.cy() - av_size / 2.0, av_size, av_size);
     if selected {
         c.fill_round_rect(av, 8.0, dim(FG));
         c.stroke_round_rect(av, 8.0, dim(FG), 1.0);
@@ -785,7 +761,7 @@ fn paint_provider_row(c: &mut Canvas, vm: &MainVm, i: usize, p: &ProviderRowVm, 
 
     // 第一行：供应商名称。次要信息移到第二行后，名称独占全部可用宽度，不再和数量互相挤压。
     if avail > 1.0 {
-        let name_r = Rect::new(text_x, bg_r.y + 3.0, avail, 18.0);
+        let name_r = Rect::new(text_x, bg_r.y + 1.0, avail, 18.0);
         c.text_ellipsis(
             &p.name,
             name_r,
@@ -797,7 +773,7 @@ fn paint_provider_row(c: &mut Canvas, vm: &MainVm, i: usize, p: &ProviderRowVm, 
     }
 
     // 第二行：当前配置显示绿色状态胶囊；其他行保留中性的模型数量说明。
-    let sub_y = bg_r.y + 21.5;
+    let sub_y = bg_r.y + 19.0;
     if current {
         let label = t("provider.current_badge");
         let f = Font::new(Family::Body, 11.0, Weight::Medium);
@@ -808,7 +784,8 @@ fn paint_provider_row(c: &mut Canvas, vm: &MainVm, i: usize, p: &ProviderRowVm, 
         let pad_r = 9.0f32;
         let pill_w = pad_l + dot_d + gap + tw + pad_r;
         if avail >= pill_w {
-            let pill = Rect::new(text_x, sub_y, pill_w, 18.0);
+            let pill_h = 17.0;
+            let pill = Rect::new(text_x, sub_y, pill_w, pill_h);
             c.fill_round_rect(pill, 9.0, dim(CURRENT_PILL_BG));
             c.stroke_round_rect(pill, 9.0, dim(CURRENT_PILL_BORDER), 1.0);
             let dot_cx = pill.x + pad_l + dot_d / 2.0;
@@ -823,7 +800,7 @@ fn paint_provider_row(c: &mut Canvas, vm: &MainVm, i: usize, p: &ProviderRowVm, 
         }
     } else if !p.meta.is_empty() && avail > 1.0 {
         let meta_color = if selected || hover || pressed { FG2 } else { MUTED };
-        let meta_r = Rect::new(text_x, sub_y, avail, 15.0);
+        let meta_r = Rect::new(text_x, bg_r.y + 20.5, avail, 15.0);
         c.text_ellipsis(
             &p.meta,
             meta_r,
@@ -924,8 +901,9 @@ fn paint_models(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
         let dim = |col: u32| -> u32 { if disabled { apply_opacity(col, SURFACE, 0.42) } else { col } };
         let hover = !disabled && !selected && vm.hover == Some(Hit::ModelRow(i));
         let pressed = !disabled && vm.pressed == Some(Hit::ModelRow(i));
-        // 28px 单行：26px 高圆角底居中，radius 8；不再画任何次要说明。
-        let bg_r = Rect::new(row.x, row.cy() - 13.0, row.w, 26.0);
+        // 26px 单行槽位：24px 高圆角底居中，radius 8；字号与指示图形不变。
+        let bg_h = control::ROW_MODEL_BG;
+        let bg_r = Rect::new(row.x, row.cy() - bg_h / 2.0, row.w, bg_h);
         if selected {
             let bg = if pressed { mix(0xFFE0CBAE, SURFACE_WARM, 150) } else { SURFACE_WARM };
             c.fill_round_rect(bg_r, 8.0, dim(bg));
@@ -1003,6 +981,12 @@ fn paint_details(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
     c.pop_clip();
 }
 
+/// 详情档案标题的名称可用宽度：总宽减去右上 ID 胶囊与两者间的最小净距。
+/// 所有名称行共用这个保守宽度；即使胶囊因极端窄窗被截短，也不会与名称相交。
+fn details_headline_name_width(body_w: f32, chip_w: f32) -> f32 {
+    (body_w - chip_w - space::S12).max(1.0)
+}
+
 fn paint_details_content(c: &mut Canvas, d: &DetailsVm, body: Rect) {
     let x = body.x;
     let w = body.w;
@@ -1015,14 +999,13 @@ fn paint_details_content(c: &mut Canvas, d: &DetailsVm, body: Rect) {
     let chip_w = (chip_tw + 20.0).min((w * 0.62).max(72.0)).min(w.max(0.0));
     let chip = Rect::new(body.right() - chip_w, body.y + 2.0, chip_w, chip_h);
 
-    let label_font = Font::new(Family::Body, 11.0, Weight::Regular);
-    let label_lh = 16.5f32;
-    tracked_line(c, t("details.label.name"), x, body.y, label_lh, label_font, MUTED, 0.88);
-
+    // 大号供应商名称直接作为档案首行；它已自明身份，不再占用一个「名称」字段标签。
+    // 首行与右侧 ID 胶囊处于同一高度带，名称的折行宽度必须先让出胶囊与间距，
+    // 否则长名称进入胶囊范围后会被不透明胶囊底遮住。
     let name_font = Font::new(Family::Body, 19.0, Weight::Medium);
     let name_lh = 25.65f32;
-    let name_y = body.y + label_lh + 1.0;
-    let name_w = w;
+    let name_y = body.y;
+    let name_w = details_headline_name_width(w, chip_w);
     let (name_lines, _) = tracked_paragraph(
         c,
         &d.name,
@@ -1194,8 +1177,8 @@ fn paint_deck(c: &mut Canvas, vm: &MainVm, g: &MainGeometry, d_bg: u32) {
 
     // ---- 状态栈：三行，垂直整体居中 ----
     let st = g.deck_status;
-    let line_h = 19.375f32; // 12.5 * 1.55
-    let gap = 4.0f32;
+    let line_h = 18.6f32; // 12.5 * 1.488：紧凑底栏的三行节奏，字号仍为 12.5
+    let gap = 3.0f32;
     let stack_h = 3.0 * line_h + 2.0 * gap;
     // 以 deck_status 矩形的中心为基准（不再假设旧的固定 deck 高度）。
     let top = st.cy() - stack_h / 2.0;
@@ -1546,6 +1529,34 @@ mod tests {
     fn paint_main_smoke_1252x920() {
         let vm = sample_vm();
         render(&vm, 1252, 920, 0.0);
+    }
+
+    #[test]
+    fn details_headline_wraps_long_names_before_the_provider_id_chip() {
+        let mut c = Canvas::new(480, 180, 1.0);
+        let name_font = Font::new(Family::Body, 19.0, Weight::Medium);
+        let chip_font = Font::new(Family::Mono, 11.0, Weight::Regular);
+        for (body_w, name, id) in [
+            (450.0f32, "Atelier Anthropic Compatible Gateway 华东生产环境主节点", "minimax-cn-01"),
+            (450.0, "一个名字特别特别长需要折行且不能进入右侧编号胶囊范围的供应商", "provider-00000042"),
+            (300.0, "A very long provider name that must stay clear of the badge", "42"),
+        ] {
+            let chip_text = tf("details.provider_id", &[("id", id)]);
+            let chip_tw = c.text_width(&chip_text, chip_font);
+            let chip_w = (chip_tw + 20.0).min((body_w * 0.62).max(72.0)).min(body_w.max(0.0));
+            let name_w = details_headline_name_width(body_w, chip_w);
+            let lines = wrap_measured(&mut c, name, name_w, name_font, 0.0);
+            assert!(lines.len() > 1, "长名称应折行而不是穿入胶囊: width={body_w} lines={lines:?}");
+            for line in &lines {
+                let advance = line_advance(&mut c, line, name_font, 0.0);
+                assert!(
+                    advance <= name_w + 0.51,
+                    "名称行超出为胶囊让出的宽度: advance={advance} budget={name_w} line={line:?}"
+                );
+                // 胶囊左缘相对正文起点的位置为 body_w - chip_w；至少保留 S12 净距。
+                assert!(advance + chip_w + space::S12 <= body_w + 0.51);
+            }
+        }
     }
 
     #[test]

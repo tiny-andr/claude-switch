@@ -55,16 +55,23 @@ pub fn paint_modal(c: &mut Canvas, vm: &ModalVm, g: &ModalGeometry, hover: Optio
     // 图标块
     let ibg = if vm.danger { mix(DANGER, SURFACE, 23) } else { SURFACE_WARM };
     let icol = if vm.danger { DANGER } else { FG2 };
+    let icon_glyph = 21.0f32;
     c.fill_round_rect(g.icon, 14.0, ibg);
     icons::draw(
         c,
         vm.icon,
-        Rect::new(g.icon.x + 11.5, g.icon.y + 11.5, 21.0, 21.0),
+        Rect::new(
+            g.icon.x + (g.icon.w - icon_glyph) / 2.0,
+            g.icon.y + (g.icon.h - icon_glyph) / 2.0,
+            icon_glyph,
+            icon_glyph,
+        ),
         icol,
         1.8,
     );
-    let inner_x = p.x + 26.0;
-    let inner_w = p.w - 52.0;
+    // 内边距与 modal_layout 共用 22px；标题/正文宽度、按钮矩形全部来自几何。
+    let inner_x = p.x + 22.0;
+    let inner_w = p.w - 44.0;
     c.text(
         &vm.title,
         Rect::new(inner_x, g.title_y, inner_w, MODAL_TITLE_LH),

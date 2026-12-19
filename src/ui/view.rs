@@ -104,13 +104,9 @@ pub enum Hit {
     Save,
     ToastClose,
     ModalButton(usize),
-    /// 自绘标题条上的窗口控制按钮（无系统标题栏后由应用自己绘制与命中）。
-    WinMinimize,
-    WinMaximize,
-    WinClose,
-    /// 自绘标题条上的语言选择胶囊。
+    /// 客户区顶部工具行里的语言选择胶囊（窗口按钮由原生标题栏负责）。
     Language,
-    /// 自绘标题条上的开机自启开关（语言选择器左侧）。
+    /// 客户区顶部工具行里的开机自启开关（语言选择器左侧）。
     Autostart,
     /// 语言弹出菜单中的一项（下标对应 `Lang::ALL`）。
     LanguageItem(usize),
@@ -121,17 +117,10 @@ impl Hit {
         matches!(self, Hit::ProviderRow(_) | Hit::ModelRow(_))
     }
 
-    /// 是否是标题条上的窗口控制按钮或标题条控件（这类命中在模态弹层打开时依然有效，
-    /// 且不参与普通按钮的悬停/按下高亮）。
+    /// 是否是顶部工具行控件（这类命中在模态弹层打开时依然有效，
+    /// 且不参与普通按钮的悬停/按下高亮）。原生窗口按钮不属于客户区 Hit。
     pub fn is_caption(self) -> bool {
-        matches!(
-            self,
-            Hit::WinMinimize
-                | Hit::WinMaximize
-                | Hit::WinClose
-                | Hit::Language
-                | Hit::Autostart
-        )
+        matches!(self, Hit::Language | Hit::Autostart)
     }
 
     /// 是否是主界面里会改变焦点/触发业务操作的按钮（标题条按钮不算）。
@@ -408,11 +397,11 @@ pub fn est_lines(s: &str, max_w: f32, size: f32) -> usize {
 // 列表滚动度量
 // ---------------------------------------------------------------------------
 
-pub const LIST_GAP: f32 = 3.0;
+pub const LIST_GAP: f32 = control::LIST_GAP;
 /// 供应商行改为两行布局：名称一行；下方是「N 个模型」或绿色的「当前配置」胶囊。
 /// 这样当前配置标记不抢名称的横向空间，窄列也不会把供应商名挤短或让徽章压字。
-pub const PROVIDER_ROW_H: f32 = 48.0;
-pub const MODEL_ROW_H: f32 = 28.0;
+pub const PROVIDER_ROW_H: f32 = control::ROW_PROVIDER;
+pub const MODEL_ROW_H: f32 = control::ROW_MODEL;
 /// 窗口较矮时的列表最小视口高度；窗口更高时视口会继续拉伸占满剩余高度。
 pub const PROVIDER_LIST_MIN_H: f32 = 204.0;
 pub const MODEL_LIST_MIN_H: f32 = 214.0;
@@ -455,18 +444,11 @@ pub fn scroll_to_row(current: f32, idx: usize, count: usize, row_h: f32, max_h: 
 /// 左边是品牌标记 + 窗口标题，右边是最小化/最大化(还原)/关闭三个自绘按钮；
 /// 除按钮外整条都能拖动窗口。主界面/编辑页的所有内容整体下移这么多（含滚动内容）。
 pub const CAPTION_STRIP_H: f32 = i18n::CAPTION_STRIP_H;
-/// 标题条右侧窗口按钮：宽 44、高 30，垂直居中，距右缘 8。
-pub const CAPTION_BTN_W: f32 = i18n::CAPTION_BTN_W;
-pub const CAPTION_BTN_H: f32 = i18n::CAPTION_BTN_H;
-pub const CAPTION_BTN_RIGHT: f32 = i18n::CAPTION_BTN_RIGHT;
-
-/// 自绘标题条的几何：整条拖动区 + 三个窗口按钮（逻辑坐标，随窗口宽度贴右）。
+/// 客户区顶部工具行的几何：只保留语言选择器与开机自启开关（逻辑坐标，贴客户区右缘）。
+/// 原生标题栏的按钮、阴影、拖动和缩放不在这里模拟。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CaptionButtons {
     pub bar: Rect,
-    pub minimize: Rect,
-    pub maximize: Rect,
-    pub close: Rect,
     /// 语言选择胶囊（窄于阈值时为 None）。
     pub language: Option<Rect>,
     /// 开机自启开关（位于语言选择胶囊左侧；与它同时显隐）。
@@ -477,39 +459,25 @@ impl CaptionButtons {
     pub fn new(width: f32) -> Self {
         let width = width.max(0.0);
         let bar = Rect::new(0.0, 0.0, width, CAPTION_STRIP_H);
-        let layout = i18n::caption_layout(width, i18n::current_lang());
+        let layout = i18n::toolbar_layout(width, i18n::current_lang());
         let to_rect = |r: i18n::RectF| Rect::new(r.x, r.y, r.w, r.h);
-        let close = to_rect(layout.close);
-        let maximize = to_rect(layout.maximize);
-        let minimize = to_rect(layout.minimize);
         let language = layout.language.map(to_rect);
         let autostart = layout.autostart.map(to_rect);
-        Self { bar, minimize, maximize, close, language, autostart }
+        Self { bar, language, autostart }
     }
 
-    /// 按钮命中（只在标题条范围内，窗口很窄时按钮即便几何越界也不命中）。
+    /// 控件命中（只在客户区顶部工具行范围内）。
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         if !self.bar.contains(x, y) {
             return None;
         }
-        if self.close.contains(x, y) {
-            Some(Hit::WinClose)
-        } else if self.maximize.contains(x, y) {
-            Some(Hit::WinMaximize)
-        } else if self.minimize.contains(x, y) {
-            Some(Hit::WinMinimize)
-        } else if self.language.is_some_and(|r| r.contains(x, y)) {
+        if self.language.is_some_and(|r| r.contains(x, y)) {
             Some(Hit::Language)
         } else if self.autostart.is_some_and(|r| r.contains(x, y)) {
             Some(Hit::Autostart)
         } else {
             None
         }
-    }
-
-    /// 是否位于拖动区：在标题条内且不在任何窗口按钮、语言选择器或开机自启开关上。
-    pub fn is_drag_at(&self, x: f32, y: f32) -> bool {
-        self.bar.contains(x, y) && self.hit(x, y).is_none()
     }
 }
 
@@ -524,22 +492,22 @@ pub const MIN_TRACK_W: f32 = 1000.0;
 pub const MIN_TRACK_H: f32 = 720.0;
 
 /// 桌面级布局：无固定内容宽度、无居中容器，全部内容随窗口宽高流体铺满。
-pub const PAGE_PAD_X: f32 = 16.0;
-pub const PAGE_TOP: f32 = 10.0;
+pub const PAGE_PAD_X: f32 = space::S16;
+pub const PAGE_TOP: f32 = space::S8;
 /// 早期版本独立工具条的高度（仅保留给旧调用方/文档引用；新布局把徽章与刷新并入标题条）。
 pub const TOPBAR_H: f32 = 32.0;
 pub const TOPBAR_GAP: f32 = 8.0;
-pub const HERO_GAP: f32 = 12.0;
-pub const BOTTOM_PAD: f32 = 12.0;
+pub const HERO_GAP: f32 = space::S8;
+pub const BOTTOM_PAD: f32 = space::S8;
 pub const MIN_APP_W: f32 = 320.0;
-pub const WB_HEAD_H: f32 = 60.0;
-pub const HERO_PAD_X: f32 = 32.0;
+pub const WB_HEAD_H: f32 = 44.0;
+pub const HERO_PAD_X: f32 = space::S24;
 /// 紧凑 Hero：上下内边距、eyebrow 行、标题/连接信息栅格、可选槽位的紧凑参数。
-pub const HERO_PAD_TOP: f32 = 12.0;
-pub const HERO_PAD_BOTTOM: f32 = 12.0;
+pub const HERO_PAD_TOP: f32 = space::S10;
+pub const HERO_PAD_BOTTOM: f32 = space::S10;
 pub const HERO_EYEBROW_H: f32 = 16.0;
-pub const HERO_EYEBROW_GAP: f32 = 4.0;
-pub const HERO_COL_GAP: f32 = 28.0;
+pub const HERO_EYEBROW_GAP: f32 = space::S4;
+pub const HERO_COL_GAP: f32 = space::S24;
 pub const HERO_DETAIL_LABEL_W: f32 = 76.0;
 /// 动态标签列宽：至少 HERO_DETAIL_LABEL_W，并容纳当前语言的两枚标签。
 pub fn hero_detail_label_w() -> f32 {
@@ -550,7 +518,7 @@ pub fn hero_detail_label_w() -> f32 {
 pub const HERO_DETAIL_VALUE_GAP: f32 = 10.0;
 pub const HERO_DETAIL_ROW_H: f32 = 18.0;
 pub const HERO_DETAIL_GAP: f32 = 4.0;
-pub const HERO_STACK_GAP: f32 = 7.0;
+pub const HERO_STACK_GAP: f32 = space::S6;
 pub const HERO_SLOTS_LABEL_W: f32 = 88.0;
 /// 动态槽位左列宽：容纳当前语言的「可选槽位」标题与提示。
 pub fn hero_slots_label_w() -> f32 {
@@ -559,14 +527,14 @@ pub fn hero_slots_label_w() -> f32 {
     (title.max(hint) + 4.0).max(HERO_SLOTS_LABEL_W)
 }
 pub const HERO_SLOTS_MIN_W: f32 = 168.0;
-pub const HERO_SLOTS_GAP: f32 = 18.0;
+pub const HERO_SLOTS_GAP: f32 = space::S16;
 pub const HERO_SLOT_H: f32 = 33.0;
-pub const HERO_SLOT_ROW_GAP: f32 = 8.0;
-pub const HERO_SLOTS_DIVIDER_GAP: f32 = 10.0;
-pub const HERO_SLOTS_TOP_GAP: f32 = 8.0;
+pub const HERO_SLOT_ROW_GAP: f32 = space::S8;
+pub const HERO_SLOTS_DIVIDER_GAP: f32 = space::S8;
+pub const HERO_SLOTS_TOP_GAP: f32 = space::S6;
 /// 不含槽位的最小 Hero 高度（单行模型 + 连接信息 + 上下内边距）。
-pub const HERO_MIN_H: f32 = 84.0;
-pub const DECK_H: f32 = 86.0;
+pub const HERO_MIN_H: f32 = 80.0;
+pub const DECK_H: f32 = 72.0;
 
 #[derive(Clone, Debug, Default)]
 pub struct MainGeometry {
@@ -646,15 +614,6 @@ pub fn caption_refresh_width() -> f32 {
     i18n::caption_refresh_width_for(i18n::current_lang())
 }
 
-/// 标题条语言选择胶囊的宽度（隐藏时为 0）。
-pub fn caption_language_width() -> f32 {
-    i18n::language_selector_width(i18n::current_lang(), 1280.0)
-}
-
-/// 标题文字可占用的右边界（已扣除语言选择器、刷新与徽章的预留宽度）。
-pub fn caption_title_right(width: f32) -> f32 {
-    i18n::caption_layout(width, i18n::current_lang()).title_right
-}
 
 /// Hero eyebrow 行中品牌导语与「只读」胶囊的布局估算：
 /// 返回 `(文字左上 x, 导语实际推进宽, 只读胶囊宽)`。绘制层按真实字宽画文字与胶囊，
@@ -668,11 +627,6 @@ pub fn hero_eyebrow_metrics(inner_x: f32) -> (f32, f32, f32) {
     (text_x, text_w, pill_w)
 }
 
-/// 标题条内会话徽章的最大宽度（最长文案「状态待确认 · 暂不可写入」+ 圆点与内边距）。
-/// 标题可占宽度据此预留，窄窗口时标题先省略，绝不与右侧控件叠字。
-pub fn caption_badge_reserve() -> f32 {
-    i18n::caption_badge_reserve_for(i18n::current_lang())
-}
 
 /// 紧凑 Hero 何时改为上下堆叠：应用内容宽不足 960 逻辑 px 时，右侧连接信息移到模型名下方。
 pub fn hero_stacked(app_w: f32) -> bool {
@@ -692,10 +646,9 @@ impl MainGeometry {
         g.app_x = app_x;
         g.app_w = app_w;
 
-        // 标题条只保留品牌、标题和三个窗口按钮；会话状态徽标已移除，刷新按钮也不再占用
-        // 标题条。这里仅保留 topbar 矩形供标题条几何/文档参考。
+        // 客户区顶部是工具行（仅右侧开机自启与语言胶囊）；窗口标题和按钮由原生非客户区绘制。
         g.topbar = Rect::new(0.0, 0.0, width, CAPTION_STRIP_H);
-        // 页面内容紧跟标题条。
+        // 页面内容紧跟工具行。
         let mut y = CAPTION_STRIP_H + PAGE_TOP;
 
         // ---------------- Hero：紧凑的当前配置摘要条 ----------------
@@ -795,9 +748,9 @@ impl MainGeometry {
         let wb_head = Rect::new(wb_x + 1.0, y + 1.0, wb_w - 2.0, WB_HEAD_H);
         g.wb_head = wb_head;
         let add_w = btn_width(t("btn.add_provider"), Some(18.0), 16.0, 14.0, 8.0);
-        let add_h = 40.0;
+        let add_h = control::BUTTON;
         g.add_btn = Rect::new(
-            wb_head.right() - 24.0 - add_w,
+            wb_head.right() - control::WORKBENCH_INSET - add_w,
             wb_head.cy() - add_h / 2.0,
             add_w,
             add_h,
@@ -805,91 +758,89 @@ impl MainGeometry {
         let grid_top_y = wb_head.bottom();
         let grid_x0 = wb_x + 1.0;
         let grid_w0 = wb_w - 2.0;
-        // 列宽随窗口流体分配：供应商 220–300、模型 250–420、详情吃剩余。
-        let prov_w = (grid_w0 * 0.20).clamp(220.0, 300.0);
-        let model_w = (grid_w0 * 0.24).clamp(250.0, 420.0);
+        // 列宽随窗口流体分配：供应商 224–300、模型 260–420、详情吃剩余。
+        let prov_w = (grid_w0 * 0.22).clamp(224.0, 300.0);
+        let model_w = (grid_w0 * 0.26).clamp(260.0, 420.0);
         let details_w = (grid_w0 - prov_w - model_w).max(0.0);
+        let inset = control::WORKBENCH_INSET;
+        let inner_w = |w: f32| (w - inset * 2.0).max(0.0);
+        let col_head_top = space::S8;
+        let col_head_h = space::S20;
+        let col_head_gap = space::S4;
+        let col_head_inset = col_head_top + col_head_h + col_head_gap;
+        let actions_gap_top = space::S6;
+        let actions_h = control::BUTTON;
+        let actions_gap_bottom = space::S8;
 
         // ---- 先量自然高度（窗口不够高时的最小布局） ----
         let n_prov = vm.providers.len();
         let n_model = vm.models.len();
         let prov_vp_nat = list_metrics(n_prov, PROVIDER_ROW_H, PROVIDER_LIST_MIN_H).1;
         let model_vp_nat = list_metrics(n_model, MODEL_ROW_H, MODEL_LIST_MIN_H).1;
-        let details_body_w = (details_w - 52.0).max(0.0);
+        let details_body_w = inner_w(details_w);
         let details_body_nat = details_body_height(details_body_w, vm.details.as_ref());
-        // 各列除视口外的固定占高：
-        // 供应商 = 顶 12 + 标题 20 + 间距 6 + 列表上下内衬 4 + 列表-动作间距 8 + 动作区 40 + 底 12 = 102；
-        // 清单顶部到列顶：list_top(36)+viewport+4+8+40+12 = 100 + viewport。
-        const PROV_CHROME_H: f32 = 100.0;
-        const MODEL_CHROME_H: f32 = 52.0; // list_top(36) + 4 + pad 12
-        const DETAILS_CHROME_H: f32 = 50.0; // 12 + 标题 20 + 6 + 底 12
-        let natural_grid_h = (PROV_CHROME_H + prov_vp_nat)
-            .max(MODEL_CHROME_H + model_vp_nat)
-            .max(DETAILS_CHROME_H + details_body_nat);
+        // 各列除视口外的固定占高必须与下方绘制的内边距、动作条使用同一组 token：
+        // 供应商 = 列表底衬 4 + 间距 6 + 动作区 36 + 底 8 + list_top(8+20+4) = 86；
+        // 模型 = 4 + 底 8 + list_top32 = 44；详情 = 标题区 8+20+4 + 底 8 = 40。
+        let prov_chrome_h = col_head_inset + space::S4 + actions_gap_top + actions_h + actions_gap_bottom;
+        let model_chrome_h = col_head_inset + space::S4 + space::S8;
+        let details_chrome_h = col_head_inset + space::S8;
+        let natural_grid_h = (prov_chrome_h + prov_vp_nat)
+            .max(model_chrome_h + model_vp_nat)
+            .max(details_chrome_h + details_body_nat);
         // ---- 纵向撑满：剩余高度全部给列表视口，让工作台一直铺到窗口底部 ----
         let avail_grid_h = height - (grid_top_y + DECK_H + 1.0 + BOTTOM_PAD);
         let grid_h = natural_grid_h.max(avail_grid_h);
 
         // 供应商列
         {
-            let cap = if n_prov == 0 { 0.0 } else { (grid_h - PROV_CHROME_H).max(0.0) };
+            let cap = if n_prov == 0 { 0.0 } else { (grid_h - prov_chrome_h).max(0.0) };
             let (natural, viewport, _) = list_metrics(n_prov, PROVIDER_ROW_H, cap);
             g.prov_natural_h = natural;
             g.prov_viewport_h = viewport;
             g.prov_scroll = clamp_list_scroll(vm.prov_scroll, n_prov, PROVIDER_ROW_H, viewport);
             let col = Rect::new(grid_x0, grid_top_y, prov_w, grid_h);
             g.providers_col = col;
-            g.prov_head = Rect::new(col.x + 24.0, col.y + 12.0, (col.w - 48.0).max(0.0), 20.0);
-            let list_top = col.y + 36.0;
-            g.prov_list = Rect::new(
-                col.x + 22.0,
-                list_top,
-                (col.w - 44.0).max(0.0),
-                viewport + 4.0,
-            );
+            g.prov_head = Rect::new(col.x + inset, col.y + col_head_top, inner_w(col.w), col_head_h);
+            let list_top = col.y + col_head_inset;
+            g.prov_list = Rect::new(col.x + inset, list_top, inner_w(col.w), viewport + space::S4);
             for i in 0..n_prov {
-                let row_y = list_top + 2.0 + i as f32 * (PROVIDER_ROW_H + LIST_GAP) - g.prov_scroll;
-                g.prov_rows
-                    .push(Rect::new(col.x + 24.0, row_y, (col.w - 48.0).max(0.0), PROVIDER_ROW_H));
+                let row_y = list_top + space::S2 + i as f32 * (PROVIDER_ROW_H + LIST_GAP) - g.prov_scroll;
+                g.prov_rows.push(Rect::new(col.x + inset, row_y, inner_w(col.w), PROVIDER_ROW_H));
             }
-            let actions_top = g.prov_list.bottom() + 8.0;
-            g.library_actions = Rect::new(col.x + 24.0, actions_top, (col.w - 48.0).max(0.0), 40.0);
+            let actions_top = g.prov_list.bottom() + actions_gap_top;
+            g.library_actions = Rect::new(col.x + inset, actions_top, inner_w(col.w), actions_h);
             let edit_w = btn_width(t("btn.edit"), Some(16.0), 10.0, 13.0, 6.0);
             let del_w = btn_width(t("btn.delete"), Some(16.0), 10.0, 13.0, 6.0);
-            g.edit_btn = Rect::new(col.x + 24.0, actions_top + 4.0, edit_w, 32.0);
-            g.delete_btn = Rect::new(g.edit_btn.right() + 2.0, actions_top + 4.0, del_w, 32.0);
+            let action_y = actions_top + (actions_h - control::BUTTON_COMPACT) / 2.0;
+            g.edit_btn = Rect::new(col.x + inset, action_y, edit_w, control::BUTTON_COMPACT);
+            g.delete_btn = Rect::new(g.edit_btn.right() + space::S2, action_y, del_w, control::BUTTON_COMPACT);
         }
         // 模型列
         {
-            let cap = if n_model == 0 { 0.0 } else { (grid_h - MODEL_CHROME_H).max(0.0) };
+            let cap = if n_model == 0 { 0.0 } else { (grid_h - model_chrome_h).max(0.0) };
             let (natural, viewport, _) = list_metrics(n_model, MODEL_ROW_H, cap);
             g.model_natural_h = natural;
             g.model_viewport_h = viewport;
             g.model_scroll = clamp_list_scroll(vm.model_scroll, n_model, MODEL_ROW_H, viewport);
             let col = Rect::new(grid_x0 + prov_w, grid_top_y, model_w, grid_h);
             g.models_col = col;
-            g.model_head = Rect::new(col.x + 20.0, col.y + 12.0, (col.w - 40.0).max(0.0), 20.0);
-            let list_top = col.y + 36.0;
-            g.model_list = Rect::new(
-                col.x + 20.0,
-                list_top,
-                (col.w - 40.0).max(0.0),
-                viewport + 4.0,
-            );
+            g.model_head = Rect::new(col.x + inset, col.y + col_head_top, inner_w(col.w), col_head_h);
+            let list_top = col.y + col_head_inset;
+            g.model_list = Rect::new(col.x + inset, list_top, inner_w(col.w), viewport + space::S4);
             for i in 0..n_model {
-                let row_y = list_top + 2.0 + i as f32 * (MODEL_ROW_H + LIST_GAP) - g.model_scroll;
-                g.model_rows
-                    .push(Rect::new(col.x + 22.0, row_y, (col.w - 44.0).max(0.0), MODEL_ROW_H));
+                let row_y = list_top + space::S2 + i as f32 * (MODEL_ROW_H + LIST_GAP) - g.model_scroll;
+                g.model_rows.push(Rect::new(col.x + inset, row_y, inner_w(col.w), MODEL_ROW_H));
             }
         }
         // 详情列
         {
             let col = Rect::new(grid_x0 + prov_w + model_w, grid_top_y, details_w, grid_h);
             g.details_col = col;
-            g.details_head = Rect::new(col.x + 24.0, col.y + 12.0, (col.w - 52.0).max(0.0), 20.0);
-            let body_w = (col.w - 52.0).max(0.0);
+            g.details_head = Rect::new(col.x + inset, col.y + col_head_top, inner_w(col.w), col_head_h);
+            let body_w = inner_w(col.w);
             let body_h = details_body_height(body_w, vm.details.as_ref());
-            g.details_body = Rect::new(col.x + 24.0, col.y + 38.0, body_w, body_h);
+            g.details_body = Rect::new(col.x + inset, col.y + col_head_inset, body_w, body_h);
         }
         g.wb_grid = Rect::new(grid_x0, grid_top_y, grid_w0, grid_h);
 
@@ -902,18 +853,20 @@ impl MainGeometry {
         let test_label = if vm.checking { t("btn.cancel_check") } else { t("btn.test_key") };
         let test_w = btn_width(test_label, Some(18.0), 14.0, 14.0, 8.0).max(100.0);
         let undo_w = btn_width(t("btn.undo"), Some(18.0), 14.0, 14.0, 8.0).max(120.0);
-        let apply_h = 42.0;
-        let small_h = 40.0;
-        let actions_right = g.deck.right() - 24.0;
+        let apply_h = control::BUTTON_PRIMARY;
+        let small_h = control::BUTTON;
+        let actions_right = g.deck.right() - control::WORKBENCH_INSET;
         let cy_deck = g.deck.cy();
+        let action_gap = space::S6;
         g.apply_btn = Rect::new(actions_right - apply_w, cy_deck - apply_h / 2.0, apply_w, apply_h);
-        g.test_btn = Rect::new(g.apply_btn.x - 8.0 - test_w, cy_deck - small_h / 2.0, test_w, small_h);
-        g.undo_btn = Rect::new(g.test_btn.x - 8.0 - undo_w, cy_deck - small_h / 2.0, undo_w, small_h);
+        g.test_btn = Rect::new(g.apply_btn.x - action_gap - test_w, cy_deck - small_h / 2.0, test_w, small_h);
+        g.undo_btn = Rect::new(g.test_btn.x - action_gap - undo_w, cy_deck - small_h / 2.0, undo_w, small_h);
+        let status_x = g.deck.x + control::WORKBENCH_INSET;
         g.deck_status = Rect::new(
-            g.deck.x + 28.0,
-            cy_deck - 33.0,
-            (g.undo_btn.x - 22.0 - (g.deck.x + 28.0)).max(80.0),
-            66.0,
+            status_x,
+            cy_deck - 31.0,
+            (g.undo_btn.x - 22.0 - status_x).max(80.0),
+            62.0,
         );
         let wb_h = 1.0 + WB_HEAD_H + grid_h + DECK_H + 1.0;
         g.workbench = Rect::new(app_x, wb_head.y - 1.0, app_w, wb_h);
@@ -1072,7 +1025,8 @@ pub fn details_body_height(width: f32, d: Option<&DetailsVm>) -> f32 {
         return 132.0;
     };
     let name_lines = est_lines(&d.name, width - 12.0, 19.0) as f32;
-    let mut h = 16.5 + 1.0 + name_lines * 25.65 + 6.0 + 16.5 + 12.0;
+    // 名称本身已经表明身份，不再预留单独的 dt「名称」行（原 16.5 行高 + 1 间距）。
+    let mut h = name_lines * 25.65 + 6.0 + 16.5 + 12.0;
     // 2 列 grid，列间距 22
     let col_w = (width - 22.0) * 0.50;
     // wide 项：Base URL / Messages 端点 / 模型列表地址
@@ -1101,20 +1055,17 @@ pub fn details_body_height(width: f32, d: Option<&DetailsVm>) -> f32 {
 // 编辑页几何
 // ---------------------------------------------------------------------------
 
-/// 编辑页引导语的最大换行宽度（通栏表单里保持舒适的阅读行长）。
-pub const EDITOR_LEAD_MAX_W: f32 = 620.0;
-pub const EDITOR_HERO_PAD_X: f32 = 32.0;
-pub const EDITOR_BODY_PAD_X: f32 = 32.0;
-pub const SECTION_HEAD_W: f32 = 184.0;
-pub const SECTION_GAP: f32 = 28.0;
-pub const FIELD_GAP: f32 = 13.0;
-pub const INPUT_H: f32 = 44.0;
-/// 认证凭据区标签行里的「复制 Key」小胶囊高度（比 44px 的输入框矮，只占标签行）。
-pub const COPY_BTN_H: f32 = 24.0;
+/// 标题和模板触发器共享标题行；右侧触发器宽度从这里扣除，与已删除的引导段无关。
+pub const EDITOR_TITLE_MAX_W: f32 = 620.0;
+pub const EDITOR_HERO_PAD_X: f32 = space::S24;
+pub const EDITOR_BODY_PAD_X: f32 = space::S24;
+pub const SECTION_HEAD_W: f32 = 160.0;
+pub const SECTION_GAP: f32 = space::S24;
+pub const FIELD_GAP: f32 = space::S10;
+pub const INPUT_H: f32 = control::INPUT;
+/// 认证凭据区标签行里的「复制 Key」小胶囊高度（只占标签行，不挤输入框）。
+pub const COPY_BTN_H: f32 = control::COPY;
 pub const TEXTAREA_H: f32 = 176.0;
-pub fn editor_lead() -> &'static str {
-    t("editor.lead")
-}
 pub fn editor_note() -> &'static str {
     t("editor.note")
 }
@@ -1137,8 +1088,6 @@ pub struct EditorGeometry {
     /// 标题顶部 y 与字号。
     pub title_y: f32,
     pub title_font: f32,
-    /// 引导语顶部 y。
-    pub lead_y: f32,
 
     /// 三个表单 section 的完整矩形（含上下 padding）。
     pub sec1: Rect,
@@ -1153,7 +1102,6 @@ pub struct EditorGeometry {
 
     pub name_label: Rect,
     pub name: Rect,
-    pub name_hint: Rect,
     pub url_label: Rect,
     pub url: Rect,
     pub url_hint: Rect,
@@ -1189,7 +1137,7 @@ pub struct EditorGeometry {
 /// 正常尺寸下自然排版优先；只有文字长到把卡片撑出窗口时，才从低优先级到高优先级逐行收紧，
 /// 由绘制层在 rect 内用省略号收尾。硬上限避免超长粘贴让几何计算或布局无限增长。
 #[derive(Clone, Copy, Debug)]
-struct EditorLineLimits {
+pub(crate) struct EditorLineLimits {
     title: usize,
     status: usize,
     caption: usize,
@@ -1197,19 +1145,22 @@ struct EditorLineLimits {
 }
 
 impl EditorLineLimits {
-    const HARD: Self = Self { title: 8, status: 32, caption: 32, error: 32 };
+    pub(crate) const HARD: Self = Self { title: 8, status: 32, caption: 32, error: 32 };
 }
 
 impl EditorGeometry {
-    /// 固定版式：先按自然行数排版；若动态文字使卡片高过视口，再逐步截短说明/状态/错误，
-    /// 保证正常窗口（原生最小 1000×720 起）整张表单始终在窗口内，无需也不响应滚轮滚动。
+    /// 常规视口优先整卡可见：先按自然行数排版；若动态文字使卡片高过视口，再逐步截短说明/状态/错误，
+    /// 保证正常窗口（1000×720 起）整张表单始终在窗口内。
+    ///
+    /// 小屏工作区可能连原生标题栏之外都无法容纳 720 逻辑高；此时即使把动态文字收到最低行数，
+    /// 固定的 Hero/标签/输入框仍放不下。此时保留自然文案并返回正的 `max_scroll`，由控制器移动
+    /// 整张卡片与原生子窗口，让页脚与模型区可以通过滚轮或 PageUp/PageDown/Home/End 到达。
     pub fn new(width: f32, height: f32, vm: &EditorVm, requested_scroll: f32) -> Self {
         let (natural, used) = Self::layout(width, height, vm, requested_scroll, EditorLineLimits::HARD);
         if natural.max_scroll <= 0.0 {
             return natural;
         }
         let mut limits = used;
-        let mut fitted = natural;
         loop {
             // 底部说明是辅助信息，先收紧；校验错误对用户最有行动价值，最后才截短。
             let reduced = if limits.caption > 1 {
@@ -1228,16 +1179,18 @@ impl EditorGeometry {
                 false
             };
             if !reduced {
-                return fitted;
+                // 已经收到最低行数仍超出视口：说明是视口本身放不下固定表单，而不是动态文字太多。
+                // 不再靠继续截字“适配”，保留自然文案并让整页滚动把页脚/模型区带进视口。
+                return natural;
             }
-            fitted = Self::layout(width, height, vm, requested_scroll, limits).0;
+            let fitted = Self::layout(width, height, vm, requested_scroll, limits).0;
             if fitted.max_scroll <= 0.0 {
                 return fitted;
             }
         }
     }
 
-    fn layout(
+    pub(crate) fn layout(
         width: f32,
         height: f32,
         vm: &EditorVm,
@@ -1254,12 +1207,13 @@ impl EditorGeometry {
         let app_x = ((width - app_w) / 2.0).max(0.0);
         g.app_x = app_x;
         g.app_w = app_w;
-        let inner_w = app_w - 64.0;
-        let inner_x = app_x + 32.0;
+        let inner_w = app_w - EDITOR_HERO_PAD_X - EDITOR_BODY_PAD_X;
+        let inner_x = app_x + EDITOR_HERO_PAD_X;
 
-        // 原生桌面表单不做整页滚动：高度充足时保持原设计间距；窗口变矮时在 720..880
-        // 之间连续收紧垂直留白、Hero/标题字号与拉取卡片内边距，最低 720 仍把整张卡片
-        // （包括底部取消/保存与拉取卡片说明）完整放进窗口。常规默认 920 高仍取原尺寸。
+        // 常规视口不滚动：高度充足时保持原设计间距；窗口变矮时在 720..880 之间连续收紧
+        // 垂直留白、Hero/标题字号与拉取卡片内边距，最低 720 仍把整张卡片（包括底部取消/保存
+        // 与拉取卡片说明）完整放进窗口。常规默认 920 高仍取原尺寸；受工作区限制更矮时
+        // 自然排版溢出由 max_scroll/scroll 表达，控制器仅在这种受限视口滚动整页。
         let room = ((height - 720.0) / (880.0 - 720.0)).clamp(0.0, 1.0);
         let mix_room = |dense: f32, roomy: f32| dense + (roomy - dense) * room;
 
@@ -1268,38 +1222,32 @@ impl EditorGeometry {
         let title_font = mix_room(22.0, roomy_title_font);
         let title_lines_n = est_lines(&vm.title, inner_w, title_font * 0.96).clamp(1, limits.title);
         let title_lines = title_lines_n as f32;
-        let lead_lines = est_lines(editor_lead(), EDITOR_LEAD_MAX_W.min(inner_w), 13.5) as f32;
-        let hero_pad_top = mix_room(6.0, 17.0);
-        let hero_gap_after_eyebrow = mix_room(4.0, 8.0);
-        let hero_gap_before_lead = mix_room(3.0, 5.0);
-        let hero_pad_bottom = mix_room(7.0, 15.0);
+        // 存储范围只在保存按钮旁说明一次；hero 只保留 eyebrow、标题与新增页模板触发器。
+        let hero_pad_top = mix_room(space::S6, space::S12);
+        let hero_gap_after_eyebrow = mix_room(space::S4, space::S6);
+        let hero_pad_bottom = mix_room(space::S6, space::S10);
         let title_y = hero_pad_top + 17.5 + hero_gap_after_eyebrow;
-        let lead_y = title_y + title_lines * title_font * 1.27 + hero_gap_before_lead;
-        let hero_h = lead_y + lead_lines * 21.6 + hero_pad_bottom;
+        let hero_h = title_y + title_lines * title_font * 1.27 + hero_pad_bottom;
 
-        // 先用自然坐标从 y=0 开始，最终整体平移到 base（正常永远不滚动）。
+        // 先用自然坐标从 y=0 开始，最终整体平移到 base（正常不滚动；受限视口最多移出 PAGE_TOP 底部内边距）。
         let card_x = app_x;
         let _card_y = PAGE_TOP;
         // 先量出 footer 与各 section 的高度（只依赖 y 偏移的内部相对量）
         let fields_w = inner_w - SECTION_HEAD_W - SECTION_GAP;
         let fields_x = inner_x + SECTION_HEAD_W + SECTION_GAP;
-        let sec1_pad_top = mix_room(7.0, 17.0);
-        let sec1_pad_bottom = mix_room(6.0, 15.0);
-        let sec23_pad_top = mix_room(6.0, 15.0);
-        let sec23_pad_bottom = mix_room(6.0, 15.0);
-        let label_to_input = mix_room(22.0, 24.5);
-        let input_to_hint = mix_room(2.0, 4.0);
-        let field_row_gap = mix_room(8.0, 13.0);
+        let sec1_pad_top = mix_room(space::S6, 14.0);
+        let sec1_pad_bottom = mix_room(space::S6, space::S12);
+        let sec23_pad_top = mix_room(space::S6, space::S12);
+        let sec23_pad_bottom = mix_room(space::S6, space::S12);
+        let label_to_input = mix_room(22.0, 24.0);
+        let input_to_hint = mix_room(space::S2, 3.0);
+        let field_row_gap = mix_room(space::S6, space::S10);
 
-        // ---- 头部文字（用于估高） ----
-        let head_height = |_h3: &str, p: &str| -> f32 {
-            let p_lines = est_lines(p, SECTION_HEAD_W, 12.5) as f32;
-            20.5 + 17.0 * 1.4 + 5.0 + p_lines * 20.625
-        };
+        // ---- 分区轨只保留编号与小标题；字段标签已说明每节用途。 ----
+        let head_height = 20.5 + 17.0 * 1.4;
 
         // ---- 第一节：连接信息 ----
-        let s1_head_p = t("editor.section1.desc");
-        let s1_head_h = head_height(t("editor.section1.title"), s1_head_p);
+        let s1_head_h = head_height;
         let row_w = fields_w;
         // 供应商名称列至少 230px（空间足够时）：1000 宽窗口下让 17 字的名称提示保持单行；
         // 只按 58% 对半分时名称列只有 196px，会无谓多占 18.6px 高度，Base URL 仍分到 440px 以上。
@@ -1314,18 +1262,17 @@ impl EditorGeometry {
         let s1_label_y = sec1_pad_top;
         let name_label_rel = s1_label_y;
         let name_rel = name_label_rel + label_to_input;
-        let name_hint_rel = name_rel + 44.0 + input_to_hint;
-        let name_hint_h = est_lines(t("editor.name.hint"), name_w, 12.0) as f32 * 18.6;
-        let name_group_h = label_to_input + 44.0 + input_to_hint + name_hint_h;
-        // url hint
+        // 名称由标签和示例占位说明，不再附加第二行解释，也没有独立 hint 盒。
+        let name_group_h = label_to_input + INPUT_H;
+        // url hint（保留 /v1 结尾限制）
         let url_hint_text = t("editor.url.hint");
         let url_hint_h = est_lines(url_hint_text, url_w, 12.0) as f32 * 18.6;
-        let url_group_h = label_to_input + 44.0 + input_to_hint + url_hint_h;
+        let url_group_h = label_to_input + INPUT_H + input_to_hint + url_hint_h;
         let row1_h = name_group_h.max(url_group_h);
         let models_url_label_rel = s1_label_y + row1_h + field_row_gap;
         let models_url_rel = models_url_label_rel + label_to_input;
         let models_url_hint_text = t("editor.models_url.hint");
-        let models_url_hint_rel = models_url_rel + 44.0 + input_to_hint;
+        let models_url_hint_rel = models_url_rel + INPUT_H + input_to_hint;
         let models_url_hint_h =
             est_lines(models_url_hint_text, fields_w, 12.0) as f32 * 18.6;
         let s1_fields_h = models_url_hint_rel + models_url_hint_h - s1_label_y;
@@ -1334,8 +1281,7 @@ impl EditorGeometry {
         let _ = s1_top_rel;
 
         // ---- 第二节：认证凭据 ----
-        let s2_head_p = t("editor.section2.desc");
-        let s2_head_h = head_height(t("editor.section2.title"), s2_head_p);
+        let s2_head_h = head_height;
         let s2_top_rel = s1_top + s1_h + 1.0;
         let s2_fields_top_rel = s2_top_rel + sec23_pad_top;
         let auth_w = 264.0f32.min((fields_w - 16.0) * 0.5).max(120.0);
@@ -1350,14 +1296,13 @@ impl EditorGeometry {
         let key_rel = key_label_rel + label_to_input;
         let key_label_row_rel =
             key_label_rel - (COPY_BTN_H - 19.5) / 2.0; // 24px 按钮与 19.5px 标签行垂直居中对齐
-        let key_hint_rel = key_rel + 44.0 + input_to_hint;
+        let key_hint_rel = key_rel + INPUT_H + input_to_hint;
         let key_hint_h = est_lines(&vm.key_hint, key_w, 12.0) as f32 * 18.6;
         let s2_fields_h = key_hint_rel + key_hint_h - s2_fields_top_rel;
         let s2_h = sec23_pad_top + s2_fields_h.max(s2_head_h) + sec23_pad_bottom;
 
         // ---- 第三节：模型目录 ----
-        let s3_head_p = t("editor.section3.desc");
-        let s3_head_h = head_height(t("editor.section3.title"), s3_head_p);
+        let s3_head_h = head_height;
         let s3_top_rel = s2_top_rel + s2_h + 1.0;
         let s3_fields_top_rel = s3_top_rel + sec23_pad_top;
         let models_label_rel = s3_fields_top_rel;
@@ -1368,16 +1313,19 @@ impl EditorGeometry {
         let aside_x_rel = fields_x + fields_w - aside_w;
         // aside 内容高度。几何值统一为：按钮 → gap → 状态文本 → gap → 底部说明；
         // 状态 rect 只包住文字实际行高（不再把 13px 余量混进 rect），矮窗口收紧三处留白。
-        let aside_pad = mix_room(8.0, 15.0);
-        let aside_status_gap = mix_room(8.0, 13.0);
-        let aside_caption_gap = mix_room(8.0, 12.0);
+        let aside_pad = mix_room(space::S8, space::S12);
+        let aside_status_gap = mix_room(space::S6, space::S10);
+        let aside_caption_gap = mix_room(space::S8, space::S10);
         // 绘制区：状态 rect 左右各缩进 aside_pad + 2，文本在 rect 内再让出 24px 图标列；
         // 估行必须用与绘制完全一致的文本宽度，避免少估一行导致省略截断默认状态。
         let status_w = (aside_w - aside_pad * 2.0 - 4.0 - 24.0).max(1.0);
+        // 几何估宽偏乐观（尤其含 URL / 中文全角标点的真实 GDI 行）。为自动换行的动态文案
+// 保留宽度余量，保证预留行数不少于实际清晰字形所需；正常文案仍应自然放下，安全网只兜极端输入。
+        const GDI_STATUS_WIDTH_FACTOR: f32 = 0.88;
         let status_lines = if vm.fetch_status.trim().is_empty() {
             0
         } else {
-            est_lines(&vm.fetch_status, status_w, 13.0).min(limits.status)
+            est_lines(&vm.fetch_status, status_w * GDI_STATUS_WIDTH_FACTOR, 13.0).min(limits.status)
         };
         let status_text_h = status_lines as f32 * 21.84;
         let status_block_h = if status_lines > 0 {
@@ -1390,7 +1338,17 @@ impl EditorGeometry {
         } else {
             vm.fetch_caption.as_str()
         };
-        let caption_lines = est_lines(caption_text, aside_w - aside_pad * 2.0, 11.5).clamp(1, limits.caption);
+        const GDI_CAPTION_WIDTH_FACTOR: f32 = 0.78;
+        // 编辑态说明含真实 Base URL（一个较长且不可拆的路径 token）。实测在宽屏 336px 里
+        // 仍折成 3 行，而乐观估宽只算 2 行；估行宽度封顶 220px 可预留这 3 行。
+        // 新增态没有真实 URL，保持按自身宽度估算，避免宽屏凭空多留一行。
+        let caption_text_w = aside_w - aside_pad * 2.0;
+        let caption_measure_w = if vm.editing {
+            (caption_text_w * GDI_CAPTION_WIDTH_FACTOR).min(220.0)
+        } else {
+            caption_text_w * GDI_CAPTION_WIDTH_FACTOR
+        };
+        let caption_lines = est_lines(caption_text, caption_measure_w, 11.5).clamp(1, limits.caption);
         let caption_text_h = caption_lines as f32 * 17.825;
         // 模板兜底按钮复用底部说明槽位：有按钮时不画说明，槽位高度取两者较大值，
         // 正常情况下（说明 2 行≈35.65px > 34px）不会增加卡片高度。
@@ -1399,17 +1357,21 @@ impl EditorGeometry {
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
         let bottom_slot_h = if has_suggested_btn { caption_text_h.max(34.0) } else { caption_text_h };
-        let aside_content =
-            aside_pad + 44.0 + status_block_h + aside_caption_gap + bottom_slot_h + aside_pad;
+        let aside_content = aside_pad
+            + control::BUTTON
+            + status_block_h
+            + aside_caption_gap
+            + bottom_slot_h
+            + aside_pad;
+        // 文本域编辑高度是底线：不能在紧凑版中为省空间牺牲多行模型列表的可见行数。
         let textarea_min_h = mix_room(140.0, TEXTAREA_H);
-        let models_layout_h = aside_content.max(textarea_min_h);
+        // 第三节是弹性区域：先算内容下限，稍后把窗口底部多余的高度全部交给模型文本域/
+        // 拉取旁栏，让 footer 始终贴住卡片底部而不是悬在窗口上方。
+        let mut models_layout_h = aside_content.max(textarea_min_h);
         let fetch_btn_rel = models_layout_top_rel + aside_pad;
-        let fetch_status_rel = Some(fetch_btn_rel + 44.0 + aside_status_gap);
-        let aside_caption_y = models_layout_top_rel + models_layout_h - aside_pad - caption_text_h;
-        let suggested_btn_rel = models_layout_top_rel + models_layout_h - aside_pad - bottom_slot_h
-            + (bottom_slot_h - 34.0) / 2.0;
-        let s3_fields_h = models_label_rel + label_to_input + models_layout_h - s3_fields_top_rel;
-        let s3_h = sec23_pad_top + s3_fields_h.max(s3_head_h) + sec23_pad_bottom;
+        let fetch_status_rel = (status_lines > 0).then_some(fetch_btn_rel + control::BUTTON + aside_status_gap);
+        let mut s3_fields_h = models_label_rel + label_to_input + models_layout_h - s3_fields_top_rel;
+        let mut s3_h = sec23_pad_top + s3_fields_h.max(s3_head_h) + sec23_pad_bottom;
 
         // ---- footer ----
         // footer 的按钮宽度
@@ -1426,30 +1388,44 @@ impl EditorGeometry {
         let err_h = err_lines as f32 * 20.15 + if err_lines > 0 { 6.0 } else { 0.0 };
         let note_lines = est_lines(editor_note(), feedback_w - 21.0, 12.0) as f32;
         let note_h = note_lines * 19.2;
-        let footer_content_h = (err_h + note_h).max(46.0);
-        let footer_pad_y = mix_room(4.0, 12.0);
+        let footer_content_h = (err_h + note_h).max(control::BUTTON_PRIMARY);
+        let footer_pad_y = space::S10;
         let footer_h = 1.0 + footer_pad_y + footer_content_h + footer_pad_y;
-        let footer_top_rel = s3_top_rel + s3_h + 1.0;
-
-        // 真实可见底边 = 标题条下方 PAGE_TOP + 整张卡片高度。旧公式在这里又加了一次
-        // hero_h（body_bottom_rel 已包含 hero），导致默认 920 高也有 58px 的幽灵滚动范围：
-        // 滚轮能把整张卡片向上推、露出下方空白，正是「网页滚动」手感的来源。
-        let body_bottom_rel = footer_top_rel + footer_h;
+        let natural_body_h = s3_top_rel + s3_h + 1.0 + footer_h;
         let doc_top = CAPTION_STRIP_H + PAGE_TOP;
-        let visible_bottom = doc_top + body_bottom_rel;
+        // 正常内容时卡片顶边固定在客户区工具行下方，底边与窗口底部保持与主界面一致的
+        // PAGE_TOP 安全边距；footer 不再紧跟第三节构成一张“内容高度卡片”。
+        // 多出的高度全部给第三节的模型文本域/拉取区，表单上半部间距、字号和底部按钮高度不变。
+        let viewport_card_h = (height - doc_top - PAGE_TOP).max(0.0);
+        let card_h = natural_body_h.max(viewport_card_h);
+        let extra_h = (card_h - natural_body_h).max(0.0);
+        if extra_h > 0.0 {
+            models_layout_h += extra_h;
+            s3_fields_h += extra_h;
+            s3_h += extra_h;
+        }
+        let footer_top_rel = s3_top_rel + s3_h + 1.0;
+        let aside_caption_y = models_layout_top_rel + models_layout_h - aside_pad - caption_text_h;
+        let suggested_btn_rel = models_layout_top_rel + models_layout_h - aside_pad - bottom_slot_h
+            + (bottom_slot_h - 34.0) / 2.0;
+
+        // 只有自然内容连“视口底部再留 PAGE_TOP”都放不下时，才允许滚动/触发自动截短保护；
+        // 正常 1000×720、1252×920、1920×1040 的视口填充不会产生滚动。受限视口即使收到的
+        // requested_scroll 超出新的上限也在这里钳制，保证滚到底时页脚底边正好落在视口底部内边距。
+        let visible_bottom = doc_top + natural_body_h;
+        // content_height 记录内容真实需要的自然底边；card.bottom() 是铺到视口底部的可见外框。
+        // 两者在正常窗口下不再相等，正是“footer 贴底、第三节吃掉多余高度”的几何来源。
         g.content_height = visible_bottom;
-        // 正常支持的 1000×720 ~ 默认/更大尺寸都由自适应间距与动态文字限额完整容纳，
-        // max_scroll 为 0；只有低于原生最小尺寸的离屏绘制才可能保留钳制，控制器不会滚编辑页。
-        g.max_scroll = (visible_bottom - height).max(0.0);
+        let viewport_bottom = height - PAGE_TOP;
+        g.max_scroll = (visible_bottom - viewport_bottom).max(0.0);
         g.scroll = requested_scroll.clamp(0.0, g.max_scroll);
         let base = doc_top - g.scroll;
 
-        g.card = Rect::new(card_x, base, app_w, body_bottom_rel);
+        g.card = Rect::new(card_x, base, app_w, card_h);
         g.hero = Rect::new(card_x, base, app_w, hero_h);
         g.eyebrow_y = base + hero_pad_top;
         g.title_y = base + title_y;
         g.title_font = title_font;
-        g.lead_y = base + lead_y;
 
         let s1b = base + s1_top;
         g.sec1 = Rect::new(card_x, s1b, app_w, s1_h);
@@ -1463,17 +1439,16 @@ impl EditorGeometry {
         g.s3_fields = Rect::new(fields_x, base + s3_fields_top_rel, fields_w, s3_fields_h);
 
         g.name_label = Rect::new(fields_x, s1b + name_label_rel, name_w, 19.5);
-        g.name = Rect::new(fields_x, s1b + name_rel, name_w, 44.0);
-        g.name_hint = Rect::new(fields_x, s1b + name_hint_rel, name_w, name_hint_h.max(18.6));
+        g.name = Rect::new(fields_x, s1b + name_rel, name_w, INPUT_H);
         g.url_label = Rect::new(fields_x + name_w + 16.0, s1b + name_label_rel, url_w, 19.5);
-        g.url = Rect::new(fields_x + name_w + 16.0, s1b + name_rel, url_w, 44.0);
-        g.url_hint = Rect::new(fields_x + name_w + 16.0, s1b + name_rel + 44.0 + input_to_hint, url_w, url_hint_h.max(18.6));
+        g.url = Rect::new(fields_x + name_w + 16.0, s1b + name_rel, url_w, INPUT_H);
+        g.url_hint = Rect::new(fields_x + name_w + 16.0, s1b + name_rel + INPUT_H + input_to_hint, url_w, url_hint_h.max(18.6));
         g.models_url_label = Rect::new(fields_x, s1b + models_url_label_rel, fields_w, 19.5);
-        g.models_url = Rect::new(fields_x, s1b + models_url_rel, fields_w, 44.0);
+        g.models_url = Rect::new(fields_x, s1b + models_url_rel, fields_w, INPUT_H);
         g.models_url_hint = Rect::new(fields_x, s1b + models_url_hint_rel, fields_w, models_url_hint_h.max(18.6));
 
         g.auth_label = Rect::new(fields_x, base + auth_label_rel, auth_w, 19.5);
-        g.auth = Rect::new(fields_x, base + auth_rel, auth_w, 44.0);
+        g.auth = Rect::new(fields_x, base + auth_rel, auth_w, INPUT_H);
         g.key_label_row = Rect::new(fields_x + auth_w + 16.0, base + key_label_row_rel, key_w, COPY_BTN_H);
         g.key_label = Rect::new(g.key_label_row.x, base + key_label_rel, (key_w - 100.0).max(60.0), 19.5);
         let copy_w = if vm.editing {
@@ -1486,13 +1461,13 @@ impl EditorGeometry {
         } else {
             Rect::new(g.key_label_row.right(), base + key_label_row_rel, 0.0, 0.0)
         };
-        g.key = Rect::new(g.key_label_row.x, base + key_rel, key_w, 44.0);
+        g.key = Rect::new(g.key_label_row.x, base + key_rel, key_w, INPUT_H);
         g.key_hint = Rect::new(g.key_label_row.x, base + key_hint_rel, key_w, key_hint_h.max(18.6));
 
         g.models_label = Rect::new(fields_x, base + models_label_rel, fields_w, 19.5);
         g.models = Rect::new(fields_x, base + models_layout_top_rel, fetch_w, models_layout_h);
         g.fetch_aside = Rect::new(aside_x_rel, base + models_layout_top_rel, aside_w, models_layout_h);
-        g.fetch_btn = Rect::new(g.fetch_aside.x + aside_pad, base + fetch_btn_rel, aside_w - aside_pad * 2.0, 44.0);
+        g.fetch_btn = Rect::new(g.fetch_aside.x + aside_pad, base + fetch_btn_rel, aside_w - aside_pad * 2.0, control::BUTTON);
         g.fetch_status = fetch_status_rel.map(|y| Rect::new(g.fetch_aside.x + aside_pad + 2.0, base + y, aside_w - aside_pad * 2.0 - 4.0, status_text_h));
         g.suggested_btn = has_suggested_btn.then(|| {
             Rect::new(g.fetch_btn.x, base + suggested_btn_rel, g.fetch_btn.w, 34.0)
@@ -1500,10 +1475,10 @@ impl EditorGeometry {
         g.aside_caption = Rect::new(g.fetch_aside.x + aside_pad, base + aside_caption_y, aside_w - aside_pad * 2.0, caption_text_h);
 
         // 新增页 Hero 右上角的模板下拉触发器：宽 240–340，右缘与表单字段右缘对齐；
-        // 至少与左侧引导语保留 24px 间隔（最小窗口 1000 宽时为 260px）。
-        let tpl_w = (inner_w - EDITOR_LEAD_MAX_W - 24.0).clamp(240.0, 340.0);
-        let tpl_y_rel = hero_pad_top + mix_room(8.0, 12.0);
-        g.tpl_select = Rect::new(inner_x + inner_w - tpl_w, base + tpl_y_rel, tpl_w, 44.0);
+        // 左侧为标题预留最多 620px，并保持 24px 间隔。
+        let tpl_w = (inner_w - EDITOR_TITLE_MAX_W - space::S24).clamp(240.0, 340.0);
+        let tpl_y_rel = hero_pad_top + mix_room(space::S8, space::S12);
+        g.tpl_select = Rect::new(inner_x + inner_w - tpl_w, base + tpl_y_rel, tpl_w, INPUT_H);
 
         g.footer = Rect::new(card_x, base + footer_top_rel, app_w, footer_h);
         let content_top = base + footer_top_rel + 1.0 + footer_pad_y;
@@ -1516,9 +1491,14 @@ impl EditorGeometry {
             None
         };
         g.note = Rect::new(inner_x, fy, feedback_w, note_h);
-        let btn_y = content_top + (footer_content_h - 46.0) / 2.0;
-        g.save_btn = Rect::new(inner_x + inner_w - save_w, btn_y, save_w, 46.0);
-        g.cancel_btn = Rect::new(g.save_btn.x - 8.0 - cancel_w, btn_y + 1.0, cancel_w, 44.0);
+        let btn_y = content_top + (footer_content_h - control::BUTTON_PRIMARY) / 2.0;
+        g.save_btn = Rect::new(inner_x + inner_w - save_w, btn_y, save_w, control::BUTTON_PRIMARY);
+        g.cancel_btn = Rect::new(
+            g.save_btn.x - space::S8 - cancel_w,
+            btn_y + (control::BUTTON_PRIMARY - control::BUTTON) / 2.0,
+            cancel_w,
+            control::BUTTON,
+        );
         (
             g,
             EditorLineLimits {
@@ -1581,10 +1561,8 @@ pub const MODAL_MAX_W: f32 = 464.0;
 pub const TOAST_MAX_W: f32 = 780.0;
 /// 弹窗排版：标题从 20px 收到 18px，正文 13.5px，行距 22px。提示信息不再用大字号压屏，
 /// 正文按完整内容测量高度且不设行数截断（见 view_overlay::paint_modal）。
-pub const MODAL_TITLE_PX: f32 = 18.0;
-pub const MODAL_TITLE_LH: f32 = 26.0;
+pub use super::theme::{MODAL_BODY_LH, MODAL_TITLE_LH, MODAL_TITLE_PX};
 pub const MODAL_BODY_PX: f32 = 13.5;
-pub const MODAL_BODY_LH: f32 = 22.0;
 
 /// 弹窗正文的保守估行：中文字符与全角标点约 1em，ASCII 按较宽的 YaHei 字宽上限估算。
 /// 只用于给面板预留足够高度；实际绘制时由 Canvas 用真实字宽自动折行，不再截断。
@@ -1628,12 +1606,16 @@ pub struct ModalGeometry {
 
 pub fn modal_layout(width: f32, height: f32, vm: &ModalVm) -> ModalGeometry {
     let w = MODAL_MAX_W.min((width - 32.0).max(200.0));
-    let pad = 26.0f32;
+    let pad = 22.0f32;
+    let icon_size = 40.0f32;
+    let icon_gap = 12.0f32;
+    let button_h = control::BUTTON;
+    let section_gap = 18.0f32;
     let inner_w = w - pad * 2.0;
     let title_lines = est_lines(&vm.title, inner_w, MODAL_TITLE_PX) as f32;
     let msg_lines = modal_message_lines(&vm.message, inner_w) as f32;
-    let icon_h = 44.0 + 14.0;
-    let title_h = title_lines * MODAL_TITLE_LH + 8.0;
+    let icon_h = icon_size + icon_gap;
+    let title_h = title_lines * MODAL_TITLE_LH + space::S6;
     let msg_h = msg_lines * MODAL_BODY_LH;
     let mut btns = Vec::new();
     let mut bx = inner_w;
@@ -1645,21 +1627,21 @@ pub fn modal_layout(width: f32, height: f32, vm: &ModalVm) -> ModalGeometry {
         }, 14.0, 8.0).max(60.0);
         bx -= bw;
         btns.push((bx, bw));
-        bx -= 8.0;
+        bx -= space::S8;
     }
     btns.reverse();
-    let h = pad + icon_h + title_h + msg_h + 22.0 + 44.0 + 22.0;
+    let h = pad + icon_h + title_h + msg_h + section_gap + button_h + section_gap;
     let x0 = ((width - w) / 2.0).round();
     let y0 = ((height - h) / 2.0).round().max(8.0);
-    let button_top = y0 + pad + icon_h + title_h + msg_h + 22.0;
+    let button_top = y0 + pad + icon_h + title_h + msg_h + section_gap;
     ModalGeometry {
         panel: Rect::new(x0, y0, w, h),
-        icon: Rect::new(x0 + pad, y0 + pad, 44.0, 44.0),
+        icon: Rect::new(x0 + pad, y0 + pad, icon_size, icon_size),
         title_y: y0 + pad + icon_h,
         message_y: y0 + pad + icon_h + title_h,
         button_rects: btns
             .into_iter()
-            .map(|(x, bw)| Rect::new(x0 + pad + x, button_top, bw, 44.0))
+            .map(|(x, bw)| Rect::new(x0 + pad + x, button_top, bw, button_h))
             .collect(),
     }
 }
@@ -1759,7 +1741,10 @@ mod tests {
         let g2 = MainGeometry::new(1920.0, 1040.0, &vm, 0.0);
         assert!((g2.app_w - (1920.0 - 32.0)).abs() < 0.01);
         assert!(g2.app_w > g.app_w);
-        assert!(g2.providers_col.w > g.providers_col.w);
+        // 供应商列在 1400 宽已达 300px 封顶；更宽时模型列继续按 26% 增长，详情列吃掉其余增量。
+        assert!((g.providers_col.w - 300.0).abs() < 0.01);
+        assert!(g2.models_col.w > g.models_col.w);
+        assert!(g2.details_col.w > g.details_col.w);
         assert!(g2.models_col.h > g.models_col.h);
         let g3 = MainGeometry::new(1000.0, 700.0, &vm, 0.0);
         assert!((g3.app_w - 968.0).abs() < 0.01);
@@ -1781,8 +1766,12 @@ mod tests {
     fn workbench_columns_sum_to_container_and_fill_height() {
         let vm = sample_main_vm();
         let g = MainGeometry::new(1280.0, 900.0, &vm, 0.0);
-        assert!((g.providers_col.w - 0.20 * 1246.0).abs() < 0.01);
-        assert!((g.models_col.w - 0.24 * 1246.0).abs() < 0.01);
+        assert!((g.providers_col.w - 0.22 * 1246.0).abs() < 0.01);
+        assert!((g.models_col.w - 0.26 * 1246.0).abs() < 0.01);
+        assert!((g.hero.h - 127.0).abs() < 0.05, "单槽位也按紧凑 Hero 排布: {}", g.hero.h);
+        assert!((g.add_btn.h - control::BUTTON).abs() < 0.01);
+        assert!((g.undo_btn.h - control::BUTTON).abs() < 0.01 && (g.apply_btn.h - control::BUTTON_PRIMARY).abs() < 0.01);
+        assert!((g.deck.h - 72.0).abs() < 0.01 && (g.wb_head.h - 44.0).abs() < 0.01);
         let sum = g.providers_col.w + g.models_col.w + g.details_col.w;
         assert!((sum - g.wb_grid.w).abs() < 0.01);
         // 紧凑配置摘要条：含 1 个可选槽位约 135px（旧版 ≥200px），把高度还给列表。
@@ -1928,9 +1917,11 @@ mod tests {
         vm.providers.clear();
         let g0 = MainGeometry::new(1100.0, 500.0, &vm, 0.0);
         assert!(g0.max_scroll > 0.0);
-        let g1 = MainGeometry::new(1100.0, 500.0, &vm, 200.0);
-        assert!((g0.add_btn.y - g1.add_btn.y - 200.0).abs() < 0.01);
-        assert!((g1.scroll - 200.0).abs() < 0.01);
+        let requested = g0.max_scroll.min(200.0);
+        assert!(requested > 0.0);
+        let g1 = MainGeometry::new(1100.0, 500.0, &vm, requested);
+        assert!((g0.add_btn.y - g1.add_btn.y - requested).abs() < 0.01);
+        assert!((g1.scroll - requested).abs() < 0.01);
     }
 
     #[test]
@@ -1943,9 +1934,10 @@ mod tests {
         vm.hero.slots = (0..7).map(|i| (format!("slot{i}"), format!("value-{i}"))).collect();
         let g = MainGeometry::new(1280.0, 900.0, &vm, 0.0);
         assert_eq!(g.hero_slot_rects.len(), 7);
-        // 第 5 个槽位应换到第二行
-        assert!(g.hero_slot_rects[5].y > g.hero_slot_rects[0].y);
+        // 更窄的槽位间距允许每行放更多格；7 个槽位仍必须换行，且最后一行完全落在 Hero 内。
+        assert!(g.hero_slot_rects.last().unwrap().y > g.hero_slot_rects[0].y);
         assert!(g.hero_slots.unwrap().bottom() <= g.hero.bottom());
+        assert!(g.hero_slot_rects.iter().all(|r| r.x >= g.hero.x && r.right() <= g.hero.right() + 0.01));
     }
 
     #[test]
@@ -1964,7 +1956,8 @@ mod tests {
             auth_index: 0,
             key_hint: "留空保留现有 Key".into(),
             fetch_label: "拉取模型列表".into(),
-            fetch_status: "点击按钮后，才会按当前连接信息请求模型目录。".into(),
+            // 空闲页没有状态块；只有 running/结果才填充。
+            fetch_status: String::new(),
             fetch_tone: Tone::Neutral,
             fetch_caption: String::new(),
             editing: true,
@@ -2020,7 +2013,8 @@ mod tests {
         assert!(g.copy_btn.right() <= g.key_label_row.right() + 0.01);
         assert!(g.copy_btn.x >= g.key_label.right() - 0.01);
         assert!(g.cancel_btn.right() <= g.save_btn.x);
-        assert!(g.save_btn.right() <= g.footer.right() - 31.0);
+        assert!(g.save_btn.right() <= g.footer.right() - EDITOR_BODY_PAD_X + 0.01);
+        assert!((g.footer.right() - EDITOR_BODY_PAD_X - g.save_btn.right()).abs() < 0.01);
     }
 
     #[test]
@@ -2028,10 +2022,14 @@ mod tests {
         let vm = sample_editor_vm();
         for (w, h) in [(1252.0, 920.0), (1000.0, 720.0), (1600.0, 1000.0)] {
             let g = EditorGeometry::new(w, h, &vm, 0.0);
-            // 两枚标签同一基线；两只 44px 输入框同一顶边、同高。
+            // 两枚标签同一基线；两只紧凑输入框同一顶边、同高，且都读取 control::INPUT。
             assert!((g.auth_label.y - g.key_label.y).abs() < 0.01);
             assert!((g.auth.y - g.key.y).abs() < 0.01, "auth={:?} key={:?}", g.auth, g.key);
-            assert!((g.auth.h - g.key.h).abs() < 0.01 && g.auth.h == 44.0);
+            assert!((g.auth.h - g.key.h).abs() < 0.01 && g.auth.h == control::INPUT);
+            assert_eq!(control::INPUT, 38.0);
+            assert_eq!(g.name.h, control::INPUT);
+            assert_eq!(g.url.h, control::INPUT);
+            assert_eq!(g.models_url.h, control::INPUT);
             // 「复制 Key」缩为标签行内的小胶囊：不与输入框重叠，也不再把 API Key 整列推低。
             assert_eq!(g.copy_btn.h, COPY_BTN_H);
             assert!(g.copy_btn.bottom() <= g.key.y);
@@ -2061,10 +2059,10 @@ mod tests {
             vm.key_hint = if editing {
                 "留空保留现有 Key".into()
             } else {
-                "必填：请粘贴 API Key；输入框为密码样式，不会显示明文。".into()
+                t("editor.key_hint.new").to_string()
             };
-            // 覆盖真实下限、中间高度、默认以及更大窗口、宽屏。默认 920 及以上的间距/字号
-            // 保持原设计；缩到 720 时自适应收紧，整张卡（含 footer 与 aside）仍在窗口内。
+            // 覆盖真实下限、中间高度、默认以及更大窗口、宽屏。空闲时没有状态块；
+            // 新文案与控件高度让整张卡自然落在视口内，不依赖省略行数。
             for (w, h) in [
                 (1000.0f32, 720.0f32),
                 (1000.0, 760.0),
@@ -2085,6 +2083,15 @@ mod tests {
                     "{w}×{h} editing={editing}: card bottom {} outside viewport",
                     g.card.bottom()
                 );
+                // 编辑页与主界面一致：正常内容时卡片铺到窗口底部安全边距，footer 贴底。
+                assert!(
+                    (g.card.bottom() - (h - PAGE_TOP)).abs() < 0.01,
+                    "{w}×{h} editing={editing}: card bottom {} must fill viewport bottom {}",
+                    g.card.bottom(),
+                    h - PAGE_TOP
+                );
+                assert!((g.footer.bottom() - g.card.bottom()).abs() < 0.01, "footer must stay attached to the card bottom");
+                assert!(g.models.h > 0.0 && g.fetch_aside.h == g.models.h, "the model text area and fetch card absorb extra height together");
                 assert!(g.card.y >= CAPTION_STRIP_H - 0.01, "{w}×{h}: card must stay below caption strip");
                 assert!(g.footer.bottom() <= h + 0.01 && g.save_btn.bottom() <= h + 0.01);
                 assert!(g.fetch_aside.bottom() <= h + 0.01 && g.fetch_btn.bottom() <= g.fetch_aside.bottom() + 0.01);
@@ -2106,20 +2113,63 @@ mod tests {
                 assert_eq!(g.hit(a.cx(), a.cy(), &vm), Some(Hit::AuthSelect));
             }
         }
-        // 默认 1252×920 不应为了紧凑而改变原来的输入框、模型区或 Hero 尺寸。
+        // 默认 1252×920 采用紧凑共享 token，但仍保留大字号标题与模型编辑区。
         vm.editing = false;
         let regular = EditorGeometry::new(1252.0, 920.0, &vm, 0.0);
-        assert_eq!(regular.name.h, 44.0);
-        assert_eq!(regular.auth.h, 44.0);
-        assert!((regular.hero.h - 117.495).abs() < 0.05, "regular hero={}", regular.hero.h);
-        assert!(regular.models.h >= TEXTAREA_H);
-        // 紧凑下限仍保留足够大的原生输入框与模型文本域。
+        assert_eq!(regular.name.h, control::INPUT);
+        assert_eq!(regular.auth.h, control::INPUT);
+        // 176 是最小自然高度；默认视口把第三节拉高后，模型区实际为 176 + 190.309 ≈ 366.309。
+        assert!((regular.models.h - 366.31).abs() < 0.03, "regular models.h={}", regular.models.h);
+        assert!((regular.card.bottom() - 912.0).abs() < 0.01);
+        let title_lh = regular.title_font * 1.27;
+        let predicted_hero = space::S12 + 17.5 + space::S6 + title_lh + space::S10;
+        assert!((regular.hero.h - predicted_hero).abs() < 0.05, "regular hero={} expected={predicted_hero}", regular.hero.h);
+        assert_eq!(regular.title_font, (1252.0f32 * 0.021).clamp(24.0, 30.0), "标题字号保持原有层级");
+        assert!((regular.fetch_btn.h - control::BUTTON).abs() < 0.01);
+        assert!((regular.save_btn.h - control::BUTTON_PRIMARY).abs() < 0.01 && (regular.cancel_btn.h - control::BUTTON).abs() < 0.01);
+        assert!(regular.fetch_status.is_none(), "空闲时没有状态块");
+        // 紧凑下限仍保留足够大的原生输入框与模型文本域，同时整页自然适配而不截断。
         let dense = EditorGeometry::new(1000.0, 720.0, &vm, 0.0);
         assert!(dense.title_font >= 22.0 && dense.title_font < regular.title_font);
         assert!(dense.hero.h < regular.hero.h);
-        assert!(dense.models.h >= 140.0, "compact models area={}", dense.models.h);
-        assert!(dense.name.h == 44.0 && dense.auth.h == 44.0);
-        assert!((dense.card.bottom() + 20.0 - 720.0).abs() < 0.5, "dense should use available height: {}", dense.card.bottom());
+        // dense 自然下限 140 仍保留，且视口填充会在它之上再加 96.76px 给第三节目录。
+        assert!((dense.models.h - 236.76).abs() < 0.03, "dense models.h={}", dense.models.h);
+        assert!(dense.models.h >= 140.0);
+        assert_eq!(dense.name.h, control::INPUT);
+        assert_eq!(dense.auth.h, control::INPUT);
+        assert!((dense.card.bottom() - 712.0).abs() < 0.01, "dense layout fills viewport: {}", dense.card.bottom());
+        assert_eq!(dense.max_scroll, 0.0);
+    }
+
+    #[test]
+    fn constrained_editor_viewport_keeps_full_copy_and_scrolls_to_reachable_footer() {
+        let mut vm = sample_editor_vm();
+        // 1080p 高缩放/小屏工作区加原生标题栏后，实际可用逻辑高度可能不足 720。
+        vm.edit_error = Some("保存失败：请修正名称后重试。".into());
+        let (w, h) = (1000.0f32, 560.0f32);
+        let (natural, _) = EditorGeometry::layout(w, h, &vm, 0.0, EditorLineLimits::HARD);
+        assert!(natural.max_scroll > 20.0, "fixture must overflow: {}", natural.max_scroll);
+        let top = EditorGeometry::new(w, h, &vm, 0.0);
+        // 视口本身容纳不了固定表单时，不应把自然文案截到最低行数来假装适配。
+        assert_eq!(top.content_height, natural.content_height);
+        assert!((top.max_scroll - natural.max_scroll).abs() < 0.01);
+        assert_eq!(top.scroll, 0.0);
+        assert!((top.card.y - (CAPTION_STRIP_H + PAGE_TOP)).abs() < 0.01);
+        assert!(top.footer.bottom() > h, "at rest the footer is below the constrained viewport");
+
+        let half = EditorGeometry::new(w, h, &vm, top.max_scroll / 2.0);
+        assert!((half.scroll - top.max_scroll / 2.0).abs() < 0.01);
+        assert!((top.name.y - half.name.y - half.scroll).abs() < 0.01, "all form content moves together");
+
+        let bottom = EditorGeometry::new(w, h, &vm, top.max_scroll + 500.0);
+        assert!((bottom.scroll - top.max_scroll).abs() < 0.01);
+        assert!((bottom.footer.bottom() - (h - PAGE_TOP)).abs() < 0.03);
+        assert!(bottom.card.bottom() <= h - PAGE_TOP + 0.03);
+        assert!(bottom.hero.y < CAPTION_STRIP_H, "scrolled hero passes under the fixed toolbar clip");
+        assert!(bottom.save_btn.y >= CAPTION_STRIP_H && bottom.save_btn.bottom() <= h);
+        assert_eq!(bottom.hit(bottom.save_btn.cx(), bottom.save_btn.cy(), &vm), Some(Hit::Save));
+        assert_eq!(bottom.hit(bottom.cancel_btn.cx(), bottom.cancel_btn.cy(), &vm), Some(Hit::CancelEdit));
+        assert!(bottom.models.h >= 140.0, "models textarea keeps its editable floor");
     }
 
     #[test]
@@ -2129,7 +2179,7 @@ mod tests {
         // 多余的动态文字由各 rect 的行数限制收起，而不是把 footer 推出窗口等人来滚。
         let mut vm = sample_editor_vm();
         vm.title = format!("编辑供应商：{}", "很长的供应商名称".repeat(18));
-        vm.key_hint = "必填：请粘贴 API Key；输入框为密码样式，不会显示明文。".into();
+        vm.key_hint = t("editor.key_hint.new").into();
         vm.editing = false;
         vm.fetch_tone = Tone::Error;
         vm.fetch_status = format!(
@@ -2190,7 +2240,11 @@ mod tests {
         normal.edit_error = Some("名称不能为空，请输入 1–60 个字符。".into());
         let one_line = EditorGeometry::new(1252.0, 920.0, &normal, 0.0);
         assert_eq!(one_line.error.unwrap().h, 20.15);
-        assert!((one_line.footer.h - base.footer.h).abs() < 0.01);
+        // 无错误时页脚以 38px 主按钮为最小内容高度；出现校验错误时错误行与说明仍共同撑高页脚。
+        let note_only = 1.0 + space::S10 + control::BUTTON_PRIMARY + space::S10;
+        assert!((base.footer.h - note_only).abs() < 0.01, "base footer={}", base.footer.h);
+        assert!(one_line.footer.h > base.footer.h, "校验错误不应被最小高度裁掉");
+        assert_eq!(one_line.max_scroll, 0.0);
         normal.edit_error = Some("保存失败：请检查以下项目后重试。\n供应商名称不能为空。\nBase URL 必须以 http:// 或 https:// 开头。\n至少填写一个模型。".into());
         let four_lines = EditorGeometry::new(1252.0, 920.0, &normal, 0.0);
         let er = four_lines.error.unwrap();
@@ -2208,9 +2262,13 @@ mod tests {
         vm.fetch_status = "第 1 行是一个很长的错误信息，用来验证拉取状态换行后 aside 会变高而不会溢出。".repeat(3);
         let g1 = EditorGeometry::new(1280.0, 900.0, &vm, 0.0);
         assert!(g1.footer.h > g0.footer.h);
-        assert!(g1.fetch_aside.h > g0.fetch_aside.h);
+        // 同一视口里卡片与第三节目录高度由视口固定；动态文字增多时 footer 变高，
+        // 拉伸的第三节目录相应让出空间（仍不低于自然下限），不会把 footer 推出窗口。
+        assert!((g1.card.bottom() - g0.card.bottom()).abs() < 0.01);
+        assert!(g1.models.h < g0.models.h, "more footer/status height is absorbed by the flexible catalog area");
+        assert!(g1.fetch_aside.h == g1.models.h);
+        assert!(g1.fetch_aside.bottom() <= g1.footer.y + 0.01);
         assert!(g1.aside_caption.bottom() <= g1.fetch_aside.bottom() + 0.01);
-        assert!(g1.models.h == g1.fetch_aside.h);
     }
 
     #[test]
@@ -2231,12 +2289,18 @@ mod tests {
         vm.fetch_caption = "将按当前填写的模型列表地址请求模型目录；这是随表单变化的说明，用来验证底部说明变长时右侧卡片会自适应高度。".repeat(6);
         let grown = EditorGeometry::new(1280.0, 900.0, &vm, 0.0);
         assert!(grown.aside_caption.h > blank.aside_caption.h);
-        assert!(grown.fetch_aside.h > blank.fetch_aside.h);
+        // 卡片铺满同一视口，旁栏不再因说明变长而把窗口撑高；说明向下占用原本的拉伸空间，
+        // 它自己仍贴底，文本域和旁栏继续等高，整个第三节仍在 footer 上方。
+        assert!((grown.card.bottom() - blank.card.bottom()).abs() < 0.01);
+        // 说明始终锚在旁栏底部内边距上方：变高时向下延伸的是上边界，底边保持贴底。
+        assert!(grown.aside_caption.y < blank.aside_caption.y);
+        assert!((grown.aside_caption.bottom() - blank.aside_caption.bottom()).abs() < 0.01);
         assert!(grown.aside_caption.w > 0.0);
         assert!(grown.aside_caption.bottom() <= grown.fetch_aside.bottom() + 0.01);
         assert!(grown.fetch_btn.bottom() <= grown.fetch_aside.bottom());
         assert!(grown.models.h == grown.fetch_aside.h);
         assert!(grown.aside_caption.bottom() <= grown.sec3.bottom());
+        assert!(grown.fetch_aside.bottom() <= grown.footer.y + 0.01);
     }
 
     #[test]
@@ -2256,8 +2320,10 @@ mod tests {
         assert!(g.panel.y >= 0.0 && g.panel.bottom() <= 700.0);
         assert_eq!(g.button_rects.len(), 2);
         assert!(g.button_rects[0].right() <= g.button_rects[1].x);
-        assert!(g.button_rects[1].right() <= g.panel.right() - 25.0);
+        assert!((g.button_rects[1].right() - (g.panel.right() - 22.0)).abs() < 0.01);
+        assert!((g.button_rects[1].h - control::BUTTON).abs() < 0.01);
         assert!(g.button_rects[0].y > g.message_y);
+        assert!((g.icon.w - 40.0).abs() < 0.01 && (g.icon.h - 40.0).abs() < 0.01);
 
         let t = ToastVm { tone: Tone::Success, text: "已复制 Key".into() };
         let (r, close) = toast_layout(1000.0, 700.0, &t, &[]);
@@ -2275,8 +2341,8 @@ mod tests {
         let vm = ModalVm {
             icon: Icon::Alert,
             danger: true,
-            title: "配置应用失败".into(),
-            message: "未写入任何配置，\nclaude会话活动中，请中断或等待当前活动的claude会话。".into(),
+            title: i18n::t_for(i18n::Lang::ZhCn, "modal.apply_failed.title").into(),
+            message: i18n::t_for(i18n::Lang::ZhCn, "modal.apply_failed.session_busy").into(),
             buttons: vec![ModalButtonVm {
                 label: "知道了".into(),
                 icon: None,
@@ -2291,17 +2357,17 @@ mod tests {
             assert!(g.panel.x >= 0.0 && g.panel.right() <= w);
             assert!(g.panel.y >= 0.0 && g.panel.bottom() <= h);
             let button = g.button_rects[0];
-            assert_eq!(button.h, 44.0);
-            assert!(button.right() <= g.panel.right() - 25.0);
+            assert_eq!(button.h, control::BUTTON);
+            assert!((button.right() - (g.panel.right() - 22.0)).abs() < 0.01);
             for scale in [1.0f32, 1.25, 1.333, 1.5, 1.75] {
                 let pw = (w * scale).round() as i32;
                 let ph = (h * scale).round() as i32;
                 let mut c = Canvas::new(pw, ph, scale);
                 let (lw, _) = c.logical_size();
-                let inner_w = (g.panel.w - 52.0).min(lw - 52.0);
+                let inner_w = (g.panel.w - 44.0).min(lw - 44.0);
                 let body_font = Font::new(Family::Body, MODAL_BODY_PX, Weight::Regular);
                 let measured = c.measure_paragraph(&vm.message, inner_w, body_font, MODAL_BODY_LH);
-                let allowed = (button.y - 22.0) - g.message_y;
+                let allowed = (button.y - 18.0) - g.message_y;
                 assert!(
                     measured <= allowed + 0.01,
                     "w={w} scale={scale}: measured={measured} allowed={allowed} panel={:?}",
@@ -2424,42 +2490,30 @@ mod tests {
     }
 
     #[test]
-    fn caption_language_selector_hit_and_geometry_stay_closed() {
+    fn toolbar_language_and_autostart_hit_only_their_painted_capsules() {
         for width in [700.0f32, 820.0, 1000.0, 1280.0] {
             let cb = CaptionButtons::new(width);
             let sel = cb.language.expect("selector visible");
-            // Hit region is the painted capsule rect; it is not part of the drag area.
             assert_eq!(cb.hit(sel.cx(), sel.cy()), Some(Hit::Language));
-            assert!(!cb.is_drag_at(sel.cx(), sel.cy()));
-            assert!(sel.right() <= cb.minimize.x - 8.0 + 0.01);
-            // The autostart toggle sits immediately to the left of the language selector,
-            // is hit-testable as a caption control, and is excluded from the drag area.
+            // 原生标题栏负责窗口按钮，客户区工具行贴右 16px 结束，不再给伪按钮留空位。
+            assert!((sel.right() - (width - 16.0)).abs() < 0.01);
             let toggle = cb.autostart.expect("autostart toggle visible");
             assert_eq!(cb.hit(toggle.cx(), toggle.cy()), Some(Hit::Autostart));
             assert_eq!(cb.hit(toggle.x + 1.0, toggle.cy()), Some(Hit::Autostart));
             assert_eq!(cb.hit(toggle.right() - 1.0, toggle.cy()), Some(Hit::Autostart));
-            assert!(!cb.is_drag_at(toggle.cx(), toggle.cy()));
             assert!(toggle.right() <= sel.x - 8.0 + 0.01);
             assert!(toggle.x > cb.bar.x);
             assert!(Hit::Autostart.is_caption());
-            assert_eq!(cb.hit(cb.minimize.cx(), cb.minimize.cy()), Some(Hit::WinMinimize));
-            assert_eq!(cb.hit(cb.maximize.cx(), cb.maximize.cy()), Some(Hit::WinMaximize));
-            assert_eq!(cb.hit(cb.close.cx(), cb.close.cy()), Some(Hit::WinClose));
-            // Title right boundary respects the reserved badge + refresh + language widths.
-            let layout = i18n::caption_layout(width, i18n::current_lang());
-            assert!((caption_title_right(width) - layout.title_right).abs() < 0.01);
-            assert!(layout.badge.right() <= layout.refresh.x - 8.0 + 0.01);
-            let toggle = layout.autostart.expect("autostart toggle visible");
-            assert!(toggle.right() <= sel.x - i18n::LANGUAGE_SELECTOR_GAP + 0.01);
-            assert!(layout.refresh.right() <= toggle.x - i18n::LANGUAGE_SELECTOR_GAP + 0.01);
-            assert!(layout.language.unwrap().right()
-                <= layout.minimize.x - i18n::LANGUAGE_SELECTOR_GAP + 0.01);
+            assert!(Hit::Language.is_caption());
+            // 工具行的空白处不是控件；它由客户区内容处理，不再是自绘拖动柄。
+            assert_eq!(cb.hit(500.0, 19.0), None);
+            assert_eq!(cb.hit(sel.cx(), CAPTION_STRIP_H + 1.0), None);
         }
-        // Below ~700 px the selector disappears and the caption becomes draggable again.
+        // Below ~700 px the selector and its companion toggle disappear.
         let cb = CaptionButtons::new(699.0);
         assert!(cb.language.is_none());
         assert!(cb.autostart.is_none());
-        assert!(cb.is_drag_at(500.0, 19.0));
+        assert_eq!(cb.hit(500.0, 19.0), None);
         // Popup item rects match hit tests and select the corresponding locale index.
         let width = 1280.0;
         let selector = i18n::language_selector_rect(width, i18n::current_lang()).unwrap();
@@ -2471,6 +2525,184 @@ mod tests {
             assert!(menu.contains(item.cx(), item.cy()));
         }
         assert_eq!(menu.item_at(menu.panel.x - 4.0, menu.panel.y - 4.0), None);
+    }
+
+    fn compact_main_vm(slots: usize) -> MainVm {
+        let mut vm = sample_main_vm();
+        vm.providers = (0..40)
+            .map(|i| ProviderRowVm {
+                name: format!("Provider {i}"),
+                initial: "P".into(),
+                meta: "12 models".into(),
+                current: i == 2,
+            })
+            .collect();
+        vm.models = (0..40).map(|i| format!("claude-model-{i:02}")).collect();
+        vm.hero.model = "claude-sonnet-5-5".into();
+        vm.hero.base_url = "https://api.example.com/anthropic".into();
+        vm.hero.auth_text = "ANTHROPIC_AUTH_TOKEN = sk-…abcd".into();
+        vm.hero.slots = (0..slots)
+            .map(|i| (format!("slot_{i}"), "claude-model-01".into()))
+            .collect();
+        vm
+    }
+
+    fn fully_visible_rows(g: &MainGeometry) -> (usize, usize) {
+        let providers = (0..g.prov_rows.len())
+            .filter(|&i| g.visible_prov_row(i).is_some_and(|r| r.h >= PROVIDER_ROW_H - 0.01))
+            .count();
+        let models = (0..g.model_rows.len())
+            .filter(|&i| g.visible_model_row(i).is_some_and(|r| r.h >= MODEL_ROW_H - 0.01))
+            .count();
+        (providers, models)
+    }
+
+    #[test]
+    fn compact_main_geometry_matches_density_targets_and_token_sources() {
+        assert_eq!(PROVIDER_ROW_H, control::ROW_PROVIDER);
+        assert_eq!(MODEL_ROW_H, control::ROW_MODEL);
+        assert_eq!(LIST_GAP, control::LIST_GAP);
+        assert_eq!(INPUT_H, control::INPUT);
+        assert_eq!(COPY_BTN_H, control::COPY);
+        let vm4 = compact_main_vm(4);
+        // 默认、原生下限、宽屏：四项槽位均一行排开。
+        let def = MainGeometry::new(1252.0, 920.0, &vm4, 0.0);
+        assert!((def.hero.y - 46.0).abs() < 0.01 && (def.hero.h - 127.0).abs() < 0.05, "hero={:?}", def.hero);
+        assert!((def.wb_head.y - 182.0).abs() < 0.01 && (def.wb_grid.y - 226.0).abs() < 0.01);
+        assert!((def.wb_grid.h - 613.0).abs() < 0.05);
+        assert!((def.providers_col.w - 267.96).abs() < 0.05, "providers={}", def.providers_col.w);
+        assert!((def.models_col.w - 316.68).abs() < 0.05, "models={}", def.models_col.w);
+        assert!((def.details_col.w - 633.36).abs() < 0.05, "details={}", def.details_col.w);
+        assert!((def.prov_rows[0].w - 235.96).abs() < 0.05);
+        assert!((def.model_rows[0].w - 284.68).abs() < 0.05);
+        assert!((def.details_body.w - 601.36).abs() < 0.05);
+        assert_eq!(fully_visible_rows(&def), (12, 20));
+        assert_eq!((def.prov_viewport_h, def.model_viewport_h), (527.0, 569.0));
+        assert_eq!(def.max_scroll, 0.0);
+        assert!(def.deck.bottom() <= 920.0 - BOTTOM_PAD + 0.01);
+        assert!((def.apply_btn.h - control::BUTTON_PRIMARY).abs() < 0.01);
+        assert!((def.undo_btn.h - control::BUTTON).abs() < 0.01 && (def.test_btn.h - control::BUTTON).abs() < 0.01);
+        assert!((def.add_btn.h - control::BUTTON).abs() < 0.01);
+        assert!((def.deck_status.x - (def.deck.x + control::WORKBENCH_INSET)).abs() < 0.01);
+        assert!((def.apply_btn.right() - (def.deck.right() - control::WORKBENCH_INSET)).abs() < 0.01);
+        assert!((def.deck_status.h - 62.0).abs() < 0.01 && (3.0 * 18.6 + 2.0 * 3.0) <= def.deck_status.h);
+        // 最小窗口：三列仍保持最小宽度，且操作区完全可见。
+        let min = MainGeometry::new(1000.0, 720.0, &vm4, 0.0);
+        assert!((min.hero.h - 127.0).abs() < 0.05);
+        assert!((min.wb_grid.y - 226.0).abs() < 0.01 && (min.wb_grid.h - 413.0).abs() < 0.05);
+        assert!((min.providers_col.w - 224.0).abs() < 0.05 && (min.models_col.w - 260.0).abs() < 0.05);
+        assert!((min.details_col.w - 482.0).abs() < 0.05 && (min.details_body.w - 450.0).abs() < 0.05);
+        assert_eq!(fully_visible_rows(&min), (7, 13));
+        assert_eq!(min.max_scroll, 0.0);
+        assert!(min.deck.bottom() <= 720.0 - BOTTOM_PAD + 0.01);
+        // 宽屏：宽度封顶仍保留给详情列，字体锚点随窗口变大。
+        let wide = MainGeometry::new(1920.0, 1040.0, &vm4, 0.0);
+        assert!((wide.hero.h - 127.32).abs() < 0.05 && (wide.wb_grid.y - 226.32).abs() < 0.05);
+        assert!((wide.wb_grid.h - 732.68).abs() < 0.05);
+        assert!((wide.providers_col.w - 300.0).abs() < 0.05 && (wide.models_col.w - 420.0).abs() < 0.05);
+        assert!((wide.details_col.w - 1166.0).abs() < 0.05);
+        assert_eq!(fully_visible_rows(&wide), (14, 24));
+        assert_eq!(wide.max_scroll, 0.0);
+        // 无槽位的自然高度更小；容量区间与研究报告一致。
+        let vm0 = compact_main_vm(0);
+        assert!((MainGeometry::new(1252.0, 920.0, &vm0, 0.0).hero.h - 80.0).abs() < 0.05);
+        assert_eq!(fully_visible_rows(&MainGeometry::new(1252.0, 920.0, &vm0, 0.0)), (13, 22));
+        assert_eq!(fully_visible_rows(&MainGeometry::new(1000.0, 720.0, &vm0, 0.0)), (8, 15));
+        // 点击几何与绘制胶囊共用中心；焦点框也跟随 token 槽位。
+        for (rows, expected_h) in [(&def.prov_rows, control::ROW_PROVIDER), (&def.model_rows, control::ROW_MODEL)] {
+            for r in rows.iter().take(3) {
+                assert!((r.h - expected_h).abs() < 0.01);
+                assert!(r.h > 0.0 && r.w > 0.0);
+            }
+        }
+        let r = def.visible_prov_row(0).unwrap();
+        assert_eq!(def.hit(r.cx(), r.cy(), &vm4), Some(Hit::ProviderRow(0)));
+        let m = def.visible_model_row(0).unwrap();
+        assert_eq!(def.hit(m.cx(), m.cy(), &vm4), Some(Hit::ModelRow(0)));
+    }
+
+    fn localized_editor_vm(lang: i18n::Lang, editing: bool) -> EditorVm {
+        let title_key = if editing { "editor.title.edit" } else { "editor.title.new" };
+        let title = i18n::interpolate(
+            i18n::t_for(lang, title_key),
+            &[("name", if lang == i18n::Lang::En { "Main workspace" } else { "主力工作台" })],
+        );
+        let fetch_caption = if editing {
+            i18n::interpolate(
+                i18n::t_for(lang, "editor.fetch_caption.editing"),
+                &[("token", "https://api.example.com/anthropic")],
+            )
+        } else {
+            i18n::interpolate(
+                i18n::t_for(lang, "editor.fetch_caption.new"),
+                &[("token", "{Base URL}")],
+            )
+        };
+        EditorVm {
+            title,
+            auth_index: 0,
+            key_hint: i18n::t_for(lang, if editing { "editor.key_hint.existing" } else { "editor.key_hint.new" }).into(),
+            fetch_label: i18n::t_for(lang, "editor.fetch_models").into(),
+            fetch_status: String::new(),
+            fetch_tone: Tone::Neutral,
+            fetch_caption,
+            template_enabled: !editing,
+            editing,
+            enabled: EnabledVm::all_enabled(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn compact_editor_naturally_fits_en_and_zh_without_using_the_truncation_guard() {
+        for lang in [i18n::Lang::En, i18n::Lang::ZhCn] {
+            for editing in [false, true] {
+                let vm = localized_editor_vm(lang, editing);
+                for (w, h) in [
+                    (1000.0f32, 720.0f32), (1000.0, 760.0), (1000.0, 800.0), (1000.0, 850.0),
+                    (1252.0, 720.0), (1252.0, 800.0), (1252.0, 920.0), (1252.0, 1040.0), (1920.0, 1040.0),
+                ] {
+                    let (natural, used) = EditorGeometry::layout(w, h, &vm, 0.0, EditorLineLimits::HARD);
+                    let g = EditorGeometry::new(w, h, &vm, 0.0);
+                    assert!(natural.max_scroll <= 0.0, "{lang:?} editing={editing} {w}×{h}: natural overflow {} (caption {}, title {}, status {}, error {})", natural.max_scroll, used.caption, used.title, used.status, used.error);
+                    assert_eq!(g.card, natural.card, "{lang:?} editing={editing} {w}×{h}: guard must not alter normal copy");
+                    assert_eq!(g.max_scroll, 0.0);
+                    assert!(g.fetch_status.is_none(), "空闲无状态块");
+                    assert!(g.title_y + g.title_font * 1.27 <= g.hero.bottom() + 0.01);
+                    let room = ((h - 720.0) / 160.0).clamp(0.0, 1.0);
+                    let floor = 140.0 + (TEXTAREA_H - 140.0) * room;
+                    assert!(g.models.h >= floor - 0.01, "文本域不得低于编辑下限: {}", g.models.h);
+                    assert!((g.name.h - control::INPUT).abs() < 0.01 && (g.key.h - control::INPUT).abs() < 0.01);
+                    assert!((g.save_btn.h - control::BUTTON_PRIMARY).abs() < 0.01 && (g.cancel_btn.h - control::BUTTON).abs() < 0.01);
+                    assert!(g.tpl_select.y >= g.hero.y && g.tpl_select.bottom() <= g.hero.bottom() + 0.01);
+                    let expected_fields = if w == 1000.0 { 736.0 } else if w == 1252.0 { 988.0 } else { 1840.0 - SECTION_HEAD_W - SECTION_GAP };
+                    assert!((g.s1_fields.w - expected_fields).abs() < 0.05, "{w}: fields={}", g.s1_fields.w);
+                    // content_height 是自然内容底边；card.bottom() 是铺到视口底部的可见外框，
+                    // models.h = 自然下限 + 视口多出的高度（全部交给目录/旁栏）。
+                    assert!((g.card.bottom() - (h - PAGE_TOP)).abs() < 0.03 || (h - PAGE_TOP) < g.content_height);
+                    if w == 1252.0 && h == 920.0 {
+                        assert!((g.hero.h - 78.89).abs() < 0.03);
+                        assert!((g.content_height - 721.69).abs() < 0.03);
+                        assert!((g.card.bottom() - 912.0).abs() < 0.03);
+                        assert!((g.footer.h - 59.0).abs() < 0.03);
+                        assert!((g.models.h - 366.31).abs() < 0.03, "models.h={}", g.models.h);
+                    }
+                    if w == 1000.0 && h == 720.0 {
+                        assert!((g.hero.h - 61.44).abs() < 0.03);
+                        assert!((g.content_height - 615.24).abs() < 0.03, "dense natural bottom={}", g.content_height);
+                        assert!((g.card.bottom() - 712.0).abs() < 0.03);
+                        assert!((g.models.h - 236.76).abs() < 0.03, "models.h={}", g.models.h);
+                    }
+                    if w == 1920.0 && h == 1040.0 {
+                        assert!((g.content_height - 726.40).abs() < 0.03);
+                        assert!((g.card.bottom() - 1032.0).abs() < 0.03);
+                        assert!((g.models.h - 481.60).abs() < 0.03, "models.h={}", g.models.h);
+                    }
+                    assert!(g.models.h >= floor - 0.01);
+                    assert!((g.footer.bottom() - g.card.bottom()).abs() < 0.01);
+                }
+            }
+        }
     }
 
 }

@@ -13,7 +13,6 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 #![allow(dead_code)]
 
-pub mod glass;
 pub mod icons;
 pub mod paint;
 pub mod theme;
@@ -62,7 +61,8 @@ use windows_sys::Win32::UI::Controls::{
     EM_GETPASSWORDCHAR, EM_SETMARGINS, EM_SETPASSWORDCHAR, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
 };
 use windows_sys::Win32::UI::HiDpi::{
-    GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow,
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetCapture, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture,
@@ -71,21 +71,20 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMessageW, GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, IsZoomed, KillTimer,
-    LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
+    GetMessageW, GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, KillTimer,
+    LoadCursorW, LoadImageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
     SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage,
     EC_LEFTMARGIN, EC_RIGHTMARGIN, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_LEFT,
-    ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
-    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
+    ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
     IDC_IBEAM, IMAGE_ICON, LR_DEFAULTCOLOR, MINMAXINFO, MSG, SC_KEYMENU, SM_CXICON, SM_CXSMICON,
-    SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWDEFAULT, WM_CHAR,
-    WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
-    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCCREATE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_SETICON, WM_SETCURSOR, WM_SIZE,
-    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWDEFAULT, WM_CHAR,
+    WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+    WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETICON, WM_SETCURSOR, WM_SIZE,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 use self::icons::Icon;
@@ -161,11 +160,10 @@ const EM_SETCUEBANNER: u32 = 0x1501;
 const WM_SETFONT: u32 = 0x0030;
 const WS_EX_TRANSPARENT: u32 = 0x00000020;
 const SS_NOPREFIX: u32 = 0x0080;
-const SS_CENTERIMAGE: u32 = 0x0200;
 
-// 占位符文案键（docs/ui-design-spec.md §3.4 / §4）：单行框用 cue banner，
-// 密码框与多行文本域由禁用且鼠标穿透的 STATIC 覆盖层绘制。
-// 文案随当前语言从 i18n 表读取（见 apply_ui_texts / create_children）。
+// 占位符：Provider name / Base URL 用原生 cue banner；模型 ID 多行文本域用鼠标穿透的
+// STATIC 示例覆盖层。API Key 不再有占位提示：常驻字段标签与必填/遮罩说明已经足够，
+// 密码 EDIT 由系统按掩码绘制输入内容。文案随当前语言读取（见 apply_ui_texts / create_children）。
 
 /// 拉取卡片底部说明（纯函数，便于单测）。设计稿里 `{Base URL}` 是模板占位；
 /// 表单已填 Base URL 时替换成真实值（去掉末尾斜杠，规则同 `messagesEndpoint`），
@@ -189,20 +187,20 @@ const COPY_MS: u32 = 1500;
 /// 原生输入框底板上的内边距（逻辑像素）：与 `view_editor.rs` 画的输入框对齐。
 /// 输入框底色 = `view_editor::INPUT_BG`，EDIT 的 WM_CTLCOLOREDIT 返回同一个颜色。
 const EDIT_PAD_X: f32 = 15.0;
-/// 仅用于 toast 避开整个 44px 高的可见输入框（含单行框的上下点击留白）。
+/// 单行原生 EDIT 的上边距基准值；实际高度由 `native_edit_rect` 在当前输入框高度内居中。
 const EDIT_PAD_SINGLE_Y: f32 = 1.0;
 const EDIT_PAD_MULTI_Y: f32 = 12.0;
 /// 原生单行 EDIT 的紧凑高度（逻辑 px）。Win32 单行 EDIT 把文字画在客户区顶部；
-/// 若把窗口拉满 44px 高，文字会贴着上沿。把它还原到接近字体的自然行高并垂直居中放进
-/// 自绘输入框里，原生提示、用户输入与密码掩码才都会上下居中。多行模型框保持顶部对齐 +
-/// 12px 内边距（多行文本域不应整体垂直居中）。
+/// 若把窗口拉满输入框高度，文字会贴着上沿。保留接近字体的自然行高并垂直居中放进
+/// `theme::control::INPUT`（38px）的自绘输入框里，原生提示、用户输入与密码掩码才都会上下居中。
+/// 多行模型框保持顶部对齐 + 12px 内边距，并继续由几何保证 176/140px 的编辑高度。
 const EDIT_SINGLE_H: f32 = 22.5;
 
 fn edit_inset(index: usize) -> (f32, f32) {
     (EDIT_PAD_X, if index == 4 { EDIT_PAD_MULTI_Y } else { EDIT_PAD_SINGLE_Y })
 }
 
-/// 逻辑坐标下原生 EDIT 子窗口的实际矩形（`r` 是自绘输入框外框，44px 高）。
+/// 逻辑坐标下原生 EDIT 子窗口的实际矩形（`r` 是自绘输入框外框，`theme::control::INPUT` 高）。
 fn native_edit_rect(index: usize, r: Rect) -> Rect {
     if index == 4 {
         let (px, py) = edit_inset(index);
@@ -339,7 +337,7 @@ struct UiState {
     copied: bool,
     fetch_status: String,
     fetch_tone: Tone,
-    /// 当前 fetch_status 是否只是「尚未拉取」的本地化占位文案（切语言时需重建）。
+    /// 是否尚未发起过拉取。空闲时界面不显示状态文案；此标记只保留内部状态并用于重置展示。
     fetch_status_idle: bool,
     edit_error: Option<String>,
 
@@ -350,7 +348,6 @@ struct UiState {
     h_models: HWND,
     hfont_edit: HFONT,
     hfont_mono_ph: HFONT,
-    h_key_ph: HWND,
     h_models_ph: HWND,
     ph_shown: [bool; 2],
     ph_rect: [(i32, i32, i32, i32); 2],
@@ -358,14 +355,12 @@ struct UiState {
     input_brush: HBRUSH,
 
     toast: Option<Toast>,
-    toast_rect: Option<(Rect, Rect)>,
     toast_hover_close: bool,
     /// 后台应用/进度动画进行中。
     apply_in_flight: Option<ApplyInFlight>,
     /// 绿色「应用成功」按钮的停留截止时间；超时后恢复普通主按钮。
     apply_success_until: Option<Instant>,
     modal: Option<ModalState>,
-    modal_geo: Option<ModalGeometry>,
 
     hover: Option<Hit>,
     pressed: Option<Hit>,
@@ -399,10 +394,6 @@ struct UiState {
 
     main_geo: Option<MainGeometry>,
     edit_geo: Option<EditorGeometry>,
-
-    /// 玻璃外壳：圆角区域 + 霜面底图 + 外侧亮沿/投影的分层窗口（无系统边框后由它负责外观）。
-    /// `Glass::new` 失败时为 None，退化为方形无边框窗口（仍可用）。
-    glass: Option<glass::Glass>,
 
     // 原生 EDIT 上次落位缓存
     child_shown: [bool; 5],
@@ -561,19 +552,16 @@ impl UiState {
             h_models: null_mut(),
             hfont_edit: null_mut(),
             hfont_mono_ph: null_mut(),
-            h_key_ph: null_mut(),
             h_models_ph: null_mut(),
             ph_shown: [false; 2],
             ph_rect: [(0, 0, 0, 0); 2],
             ph_clipped: [false; 2],
             input_brush: null_mut(),
             toast: None,
-            toast_rect: None,
             toast_hover_close: false,
             apply_in_flight: None,
             apply_success_until: None,
             modal: None,
-            modal_geo: None,
             hover: None,
             pressed: None,
             focus: None,
@@ -594,8 +582,7 @@ impl UiState {
             anim_timer_on: false,
             main_geo: None,
             edit_geo: None,
-            glass: None,
-            child_shown: [false; 5],
+                        child_shown: [false; 5],
             child_rect: [(0, 0, 0, 0); 5],
             child_clipped: [false; 5],
             child_enabled: [false; 5],
@@ -1063,7 +1050,7 @@ impl UiState {
                 self.edit_scroll = g.scroll;
             }
             self.edit_geo = Some(g);
-            // 编辑页固定版式不滚动，edit_scroll 在正常窗口始终为 0；仅为极小的离屏几何保留钳制。
+            // 编辑页在常规窗口 edit_scroll 始终为 0；仅受工作区限制的矮视口保留整页滚动偏移。
             let mvm = self.make_main_vm();
             let mut mg = MainGeometry::new(w, h, &mvm, 0.0);
             if self.edit_scroll != 0.0 {
@@ -1171,12 +1158,9 @@ impl UiState {
             }
         }
 
-        // 占位符覆盖层（Key / 模型文本域）：与对应 EDIT 同一像素矩形；
-        // 仅当该 EDIT 文本为空时显示（聚焦但未输入时仍显示，与设计稿一致）。
-        let overlays = [
-            (0usize, self.h_key_ph, self.h_key, 3usize),
-            (1usize, self.h_models_ph, self.h_models, 4usize),
-        ];
+        // 占位符覆盖层仅剩多行模型文本域的示例（Key 的浮动占位已移除）。
+        // 与对应 EDIT 同一像素矩形；仅当该 EDIT 文本为空时显示。
+        let overlays = [(1usize, self.h_models_ph, self.h_models, 4usize)];
         for (j, ph, edit, idx) in overlays {
             if ph.is_null() || edit.is_null() {
                 continue;
@@ -1241,35 +1225,16 @@ impl UiState {
     // 绘制
     // -----------------------------------------------------------------------
 
-    /// 把当前窗口矩形/DPI/最大化状态同步给玻璃外壳（圆角区域、霜面底图、外侧亮沿）并保证它
-    /// 压在主窗口正上方。没有外壳（创建失败或已销毁）时为空操作。
-    fn sync_glass(&mut self) {
-        if self.hwnd.is_null() {
-            return;
-        }
-        if let Some(g) = self.glass.as_mut() {
-            let hwnd = self.hwnd;
-            unsafe {
-                g.sync(hwnd);
-            }
-        }
-    }
-
     fn render_frame(&mut self, c: &mut Canvas) {
         let (w, h) = c.logical_size();
         if (w - self.client_w).abs() > 0.01 || (h - self.client_h).abs() > 0.01 {
             self.client_w = w;
             self.client_h = h;
         }
-        // 外壳的位置/尺寸随 WM_MOVE / WM_SIZE / WM_WINDOWPOSCHANGED / WM_DPICHANGED 同步；
-        // 高频重绘（悬停、输入、列表滚动）这里不再重复查询窗口矩形。
+        // 几何始终从当前原生客户区逻辑尺寸重算；DWM 负责客户区之外的框架。
         self.compute_geometries();
-        // 先把霜面底图贴满整个客户区，后续视图画在它上面（视图背景是半透明暖罩）；
-        // 外壳不可用时回退到原来的纯色底。
-        let frosted = self.glass.as_ref().is_some_and(|g| g.blit_onto(c, None));
-        if !frosted {
-            c.clear(BG);
-        }
+        // 不透明暖白底：标准窗口表面由 DWM 合成，不再截取/伪造桌面霜面。
+        c.clear(BG);
         if self.client_w < 50.0 || self.client_h < 50.0 {
             return;
         }
@@ -1310,56 +1275,28 @@ impl UiState {
             }
         }
 
-        // toast（页面上方）
-        self.toast_rect = None;
+        // toast（页面上方）：与命中测试共用同一实时布局，不在 WM_PAINT 里缓存坐标。
         if let Some(t) = self.toast.as_ref() {
-            let avoid: Vec<Rect> = if self.page == PAGE_EDIT && self.modal.is_none() {
-                if let Some(eg) = self.edit_geo.as_ref() {
-                    [eg.name, eg.url, eg.models_url, eg.key, eg.models]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, r)| {
-                            let (px, py) = edit_inset(i);
-                            r.inset(px, py)
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
-            };
-            let (tr, close) = toast_layout(w, h, &t.vm, &avoid);
+            let (tr, close) = self.toast_rects_for(&t.vm);
             view_overlay::paint_toast(c, &t.vm, tr, close, self.toast_hover_close);
-            self.toast_rect = Some((tr, close));
         }
 
-        // modal（最顶层）
-        self.modal_geo = None;
+        // modal（最顶层）：命中时按当前客户区即时重算，窗口缩放/跨屏后不依赖尚未到达的 WM_PAINT。
         if let Some(m) = self.modal.as_ref() {
             let g = modal_layout(w, h, &m.vm);
             view_overlay::paint_modal_dim(c, w, h);
             view_overlay::paint_modal(c, &m.vm, &g, m.hover, m.pressed);
-            self.modal_geo = Some(g);
         }
 
-        // ---- 自绘标题条（最上层、固定不滚动） ----
-        // 先用霜面把标题条区域重新盖回去（遮住滚到下面的内容与弹层遮罩），再画标题和窗口按钮。
-        let strip_px = ((CAPTION_STRIP_H * self.scale).round() as usize).max(1);
-        let strip_frosted = self.glass.as_ref().is_some_and(|g| g.blit_onto(c, Some(strip_px)));
-        if !strip_frosted {
-            // 没有外壳时用不透明底盖住滚动内容，保证标题可读、按钮可点。
-            c.fill_rect(Rect::new(0.0, 0.0, w, CAPTION_STRIP_H), BG);
-        }
-        let maximized = unsafe { IsZoomed(self.hwnd) != 0 };
-        view_caption::paint_caption(
+        // ---- 客户区内顶部工具行（固定不滚动；原生标题栏在客户区之外由 DWM 绘制） ----
+        // 工具行与页面共用同一块暖白底；只画开机自启和语言胶囊，不再伪装窗口边框/按钮。
+        view_caption::paint_toolbar(
             c,
             w,
             self.hover.filter(|h| h.is_caption()),
-            maximized,
             self.autostart_on,
         );
-        // 语言弹出菜单：自绘标题条之上（模态弹层与标题条均可能被它覆盖）。
+        // 语言弹出菜单位于客户区工具行之上（模态弹层与工具行均可能被它覆盖）。
         if self.lang_menu_open {
             if let Some(selector) = i18n::language_selector_rect(w, i18n::current_lang()) {
                 let menu = i18n::language_menu_layout(w, h, selector);
@@ -1378,8 +1315,7 @@ impl UiState {
                 self.lang_menu_open = false;
             }
         }
-        // 标题条不再绘制会话状态徽标或刷新按钮：刷新按钮归主界面 Hero eyebrow 行，
-        // 编辑页没有该 Hero，因此也不会出现刷新入口。
+        // 刷新按钮归主界面 Hero eyebrow 行；编辑页没有该 Hero，因此也不出现刷新入口。
         self.sync_children();
     }
 
@@ -1387,13 +1323,13 @@ impl UiState {
     // 命中测试
     // -----------------------------------------------------------------------
 
-    /// 自绘标题条的几何（随窗口宽度贴右的三个窗口按钮 + 整条拖动区）。
+    /// 客户区顶部工具行的几何（贴右的语言选择器和开机自启开关）。
     fn caption_buttons(&self) -> CaptionButtons {
         CaptionButtons::new(self.client_w)
     }
 
-    /// 标题条窗口按钮的命中（`Hit::Win*`）。拖动区不算命中——它由 `WM_NCHITTEST` 返回
-    /// `HTCAPTION` 交给系统处理，根本不会落到 `WM_LBUTTONDOWN` 的客户区流程里。
+    /// 客户区顶部工具行的命中（仅语言/开机自启胶囊）。原生标题栏按钮与拖动区不经过客户区消息，
+    /// 由 DWM/DefWindowProc 处理。
     fn caption_hit(&self, x: f32, y: f32) -> Option<Hit> {
         self.caption_buttons().hit(x, y)
     }
@@ -1531,7 +1467,7 @@ impl UiState {
             self.key_hint = t("editor.key_hint.new").to_string();
         }
         if self.fetch_status_idle {
-            self.fetch_status = t("editor.fetch_idle").to_string();
+            self.fetch_status.clear();
         }
     }
 
@@ -1542,15 +1478,14 @@ impl UiState {
                 return Some(Hit::LanguageItem(i));
             }
         }
-        // 标题条按钮优先于模态弹层：无边框窗口即便在弹层打开时也必须能最小化/关闭，
-        // 并且它们不遮挡标题条之外的任何内容（几何只在顶部 38px 内）。
+        // 客户区工具行优先于模态弹层：语言/自启不遮挡工具行之外的任何内容（几何只在顶部 38px 内）。
         if let Some(h) = self.caption_hit(x, y) {
             return Some(h);
         }
         if self.modal.is_some() {
             return None;
         }
-        if let Some((tr, tc)) = self.toast_rect {
+        if let Some((tr, tc)) = self.current_toast_rects() {
             if tr.contains(x, y) {
                 return if tc.contains(x, y) { Some(Hit::ToastClose) } else { None };
             }
@@ -1608,9 +1543,35 @@ impl UiState {
         (!h.is_null()).then_some(h)
     }
 
+    /// 当前客户区/缩放下的 Toast 与关闭按钮矩形（纯函数，无渲染缓存）。
+    /// 滚动编辑页时避开原生输入框底板的列表随 `edit_geo` 更新；窗口尺寸变化后无需等待重绘。
+    fn toast_rects_for(&self, vm: &ToastVm) -> (Rect, Rect) {
+        let avoid: Vec<Rect> = if self.page == PAGE_EDIT && self.modal.is_none() {
+            self.edit_geo.as_ref().map_or_else(Vec::new, |eg| {
+                [eg.name, eg.url, eg.models_url, eg.key, eg.models]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, r)| {
+                        let (px, py) = edit_inset(i);
+                        r.inset(px, py)
+                    })
+                    .collect()
+            })
+        } else {
+            Vec::new()
+        };
+        toast_layout(self.client_w, self.client_h, vm, &avoid)
+    }
+
+    fn current_toast_rects(&self) -> Option<(Rect, Rect)> {
+        let toast = self.toast.as_ref()?;
+        Some(self.toast_rects_for(&toast.vm))
+    }
+
     fn modal_button_at(&self, x: f32, y: f32) -> Option<usize> {
-        self.modal_geo
-            .as_ref()?
+        let m = self.modal.as_ref()?;
+        // 不能使用上一次 WM_PAINT 留下的面板坐标：拖动/跨屏后下一次点击可能先于重绘到达。
+        modal_layout(self.client_w, self.client_h, &m.vm)
             .button_rects
             .iter()
             .position(|r| r.contains(x, y))
@@ -1794,7 +1755,7 @@ impl UiState {
                 SetCapture(self.hwnd);
             }
             self.invalidate();
-        } else if !self.toast_rect.map_or(false, |(tr, _)| tr.contains(x, y)) {
+        } else if !self.current_toast_rects().map_or(false, |(tr, _)| tr.contains(x, y)) {
             // 点空白：取消焦点环，结束输入框编辑焦点。
             if self.focus.is_some() || self.page == PAGE_EDIT {
                 self.focus = None;
@@ -1939,7 +1900,7 @@ impl UiState {
             self.invalidate();
             return;
         }
-        if self.toast_rect.map_or(false, |(tr, _)| tr.contains(x, y)) {
+        if self.current_toast_rects().map_or(false, |(tr, _)| tr.contains(x, y)) {
             return;
         }
         if self.page == PAGE_MAIN {
@@ -1975,9 +1936,20 @@ impl UiState {
                 self.main_scroll = next;
                 self.resync_hover_after_scroll(x, y);
             }
+        } else {
+            // 常规高度下编辑卡整张可见，max_scroll=0，滚轮不会移动表单；只有工作区受限到
+            // 原生标题栏之外放不下自然排版时，才允许整页滚动以到达模型区/保存与取消按钮。
+            let Some(g) = self.edit_geo.as_ref() else { return };
+            let max_scroll = g.max_scroll;
+            if max_scroll > 0.0 {
+                let next = (self.edit_scroll - steps * 64.0).clamp(0.0, max_scroll);
+                if (next - self.edit_scroll).abs() > 0.01 {
+                    self.edit_scroll = next;
+                    self.resync_hover_after_scroll(x, y);
+                }
+            }
         }
-        // 编辑页是原生表单，不是网页：整页不响应滚轮上下滚动。模型 ID 多行文本域原生
-        // EDIT 自有的内部文本滚动不受影响（焦点在它内部且内容超过可见行时）。
+        // 多行模型 ID 区域上的滚轮由原生 EDIT 自己消费，用于文本内部滚动；其余区域在受限视口滚动整页。
     }
 
     /// 滚轮滚动后列表/页面几何已整体位移：必须按指针的静止位置重新求一次命中，
@@ -1988,6 +1960,8 @@ impl UiState {
             return;
         }
         self.compute_geometries();
+        // 编辑页滚动时原生 EDIT 必须与自绘底板一起移动/裁剪；主页面隐藏子窗口，此调用为幂等空操作。
+        self.sync_children();
         let h = self.hit_at(x, y);
         self.hover = h;
         self.toast_hover_close = matches!(h, Some(Hit::ToastClose));
@@ -2042,21 +2016,6 @@ impl UiState {
             Hit::Save => self.on_editor_save(),
             Hit::ToastClose => self.hide_toast(),
             Hit::ModalButton(i) => self.activate_modal(i),
-            // 自绘标题条的窗口控制按钮：走真实的系统窗口状态/关闭流程，
-            // 与原生标题栏按钮的行为一致（任务栏、还原动画、窗口关闭确认都照常）。
-            Hit::WinMinimize => unsafe {
-                ShowWindow(self.hwnd, SW_MINIMIZE);
-            },
-            Hit::WinMaximize => unsafe {
-                if IsZoomed(self.hwnd) != 0 {
-                    ShowWindow(self.hwnd, SW_RESTORE);
-                } else {
-                    ShowWindow(self.hwnd, SW_MAXIMIZE);
-                }
-            },
-            Hit::WinClose => unsafe {
-                PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
-            },
             Hit::Language => self.toggle_lang_menu(),
             Hit::Autostart => self.on_autostart_clicked(),
             Hit::LanguageItem(i) => {
@@ -2315,7 +2274,7 @@ impl UiState {
         }
         self.reset_key_input();
         self.copied = false;
-        self.fetch_status = t("editor.fetch_idle").to_string();
+        self.fetch_status.clear();
         self.fetch_status_idle = true;
         self.fetch_tone = Tone::Neutral;
         self.edit_error = None;
@@ -2401,7 +2360,7 @@ impl UiState {
         self.reset_key_input();
         self.copied = false;
         self.auth_index = 0;
-        self.fetch_status = t("editor.fetch_idle").to_string();
+        self.fetch_status.clear();
         self.fetch_status_idle = true;
         self.fetch_tone = Tone::Neutral;
         self.edit_error = None;
@@ -2523,6 +2482,20 @@ impl UiState {
         self.open_editor_existing();
     }
 
+    /// 复制成功的展示状态：反馈直接落在按钮上（绿色「已复制」保持 COPY_MS），
+    /// 不再弹第二条同义 toast；但必须先收起旧的提示（例如上一次复制失败或刷新提示），
+    /// 否则按钮的成功态会与旧错误/旧信息同时出现、互相矛盾。
+    fn show_copy_success(&mut self) {
+        self.copied = true;
+        if self.toast.is_some() {
+            self.hide_toast();
+        }
+        unsafe {
+            SetTimer(self.hwnd, TIMER_COPY_ID, COPY_MS as u32, None);
+        }
+        self.invalidate();
+    }
+
     fn on_copy_key_clicked(&mut self) {
         if self.page != PAGE_EDIT {
             return;
@@ -2533,13 +2506,7 @@ impl UiState {
             return;
         };
         match clipboard::copy_secret_text(self.hwnd, &p.api_key) {
-            Ok(()) => {
-                self.copied = true;
-                unsafe {
-                    SetTimer(self.hwnd, TIMER_COPY_ID, COPY_MS, None);
-                }
-                self.toast_now(Tone::Success, t("toast.key_copied"));
-            }
+            Ok(()) => self.show_copy_success(),
             Err(reason) => {
                 let msg = if reason.trim().is_empty() {
                     t("toast.copy_failed_clipboard").to_string()
@@ -2570,7 +2537,8 @@ impl UiState {
         }
         if let Some(inf) = self.fetch.as_ref() {
             inf.cancel.store(true, Ordering::SeqCst);
-            self.set_fetch_status(Tone::Info, t("editor.fetch_cancelling_wait"));
+            // 按钮自身切到禁用的「正在取消…」并带 spinner；旧状态清空，避免在下方重复同一句话。
+            self.set_fetch_status(Tone::Info, "");
             self.invalidate();
             return;
         }
@@ -3298,13 +3266,11 @@ impl UiState {
 
     fn close_modal(&mut self) {
         self.modal = None;
-        self.modal_geo = None;
         self.invalidate();
     }
 
     fn activate_modal(&mut self, index: usize) {
         let Some(m) = self.modal.take() else { return };
-        self.modal_geo = None;
         match m.action {
             ModalAction::DeleteProvider(id) => {
                 if index == 1 {
@@ -3734,19 +3700,30 @@ impl UiState {
     /// 整页滚动由滚轮与本组按键驱动，列表内滚动仍用滚轮与方向键。
     /// 原生 EDIT 聚焦时 `handle_pre_key` 在调用本方法之前已返回 false，把这些键留给输入框。
     fn page_key(&mut self, vk: u16) -> bool {
-        // 只有主界面支持整页翻页；编辑表单固定不滚动（PageUp/PageDown/Home/End 不再移动它）。
-        if self.page != PAGE_MAIN {
-            return false;
-        }
-        let Some(g) = self.main_geo.as_ref() else { return false };
-        let current = self.main_scroll;
-        let max_scroll = g.max_scroll;
-        let viewport_h = g.height;
+        // 主界面始终可翻页；编辑表单在常规视口 max_scroll=0，按键不会移动它。
+        // 仅当受工作区高度限制、原生标题栏之外放不下自然表单时，编辑页才响应整页滚动。
+        let (current, max_scroll, viewport_h) = if self.page == PAGE_MAIN {
+            let Some(g) = self.main_geo.as_ref() else { return false };
+            (self.main_scroll, g.max_scroll, g.height)
+        } else {
+            let Some(g) = self.edit_geo.as_ref() else { return false };
+            if g.max_scroll <= 0.0 {
+                return false;
+            }
+            (self.edit_scroll, g.max_scroll, g.height)
+        };
         let Some(target) = page_scroll_target(vk, current, max_scroll, viewport_h) else {
             return false;
         };
         if (target - current).abs() > 0.01 {
-            self.main_scroll = target;
+            if self.page == PAGE_MAIN {
+                self.main_scroll = target;
+            } else {
+                self.edit_scroll = target;
+                self.hover = None;
+                self.compute_geometries();
+                self.sync_children();
+            }
             self.invalidate();
         }
         true
@@ -4219,45 +4196,32 @@ fn register_window_class(
     }
 }
 
-/// 大屏舒适系数：以 1920×1080 逻辑工作区为基准，屏幕越大系数越高（1.0–1.75）。
-/// 即使系统缩放是 100%，2560×1440 / 4K 屏上的文字与控件也会自动放大到桌面级尺寸。
-pub fn comfort_factor(work_w: f32, work_h: f32) -> f32 {
-    if work_w <= 0.0 || work_h <= 0.0 {
-        return 1.0;
-    }
-    (work_w / 1920.0).min(work_h / 1040.0).clamp(1.0, 1.75)
+/// 标准可缩放顶层窗口：客户区由应用绘制，标题栏、边框、阴影、圆角、拖动/缩放和
+/// 最大化/最小化由 Windows/DWM 管理。`WS_CLIPCHILDREN` 让父画布不覆盖原生 EDIT。
+const MAIN_STYLE: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+const MAIN_EX_STYLE: u32 = WS_EX_APPWINDOW;
+
+/// 标准 Per-Monitor V2 缩放：逻辑 px → 物理 px 只跟随窗口所在显示器的系统 DPI。
+/// 不再叠加任何根据屏幕尺寸发明的“舒适放大”，也不根据主屏工作区限制副屏窗口。
+pub fn effective_scale(dpi: u32) -> f32 {
+    if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
 }
 
-/// 有效界面缩放（逻辑 px → 物理 px）= 系统 DPI 缩放 × 大屏舒适系数，
-/// 同时保证默认窗口能完整放进工作区（极端小屏才允许低于系统 DPI 缩放）。
-pub fn effective_scale(dpi: u32, work_w: i32, work_h: i32) -> f32 {
-    let dpi_scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
-    if work_w <= 0 || work_h <= 0 {
-        return dpi_scale.clamp(0.45, 3.5);
+/// 用 Windows 自身的非客户区度量，把客户区物理尺寸换算成完整窗口外框尺寸。
+fn outer_size_for_client(client_w: i32, client_h: i32, dpi: u32) -> (i32, i32) {
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: client_w.max(1),
+        bottom: client_h.max(1),
+    };
+    let ok = unsafe { AdjustWindowRectExForDpi(&mut rc, MAIN_STYLE, 0, MAIN_EX_STYLE, dpi) };
+    if ok == 0 {
+        return (client_w.max(1) + 16, client_h.max(1) + 39);
     }
-    let ww = work_w as f32;
-    let wh = work_h as f32;
-    let desired = dpi_scale * comfort_factor(ww, wh);
-    let fit = (ww * 0.94 / BASE_CLIENT_W as f32).min((wh - 56.0).max(200.0) / BASE_CLIENT_H as f32);
-    desired.min(fit).clamp(0.45, 3.5)
+    ((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1))
 }
 
-fn query_work_area() -> (i32, i32) {
-    unsafe {
-        let mut wa = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut RECT as *mut c_void, 0) != 0 {
-            (wa.right - wa.left, wa.bottom - wa.top)
-        } else {
-            (0, 0)
-        }
-    }
-}
-
-fn compute_scale() -> f32 {
-    let dpi = unsafe { GetDpiForSystem() };
-    let (ww, wh) = query_work_area();
-    effective_scale(dpi, ww, wh)
-}
 
 impl UiState {
     /// 按当前 `self.scale`（重新）创建界面字体并应用到 5 个原生 EDIT 与 2 个占位 STATIC。
@@ -4291,7 +4255,6 @@ impl UiState {
                 (self.h_models_url, new_edit),
                 (self.h_key, new_edit),
                 (self.h_models, new_mono),
-                (self.h_key_ph, new_edit),
                 (self.h_models_ph, new_mono),
             ] {
                 if !h.is_null() {
@@ -4308,7 +4271,7 @@ impl UiState {
         }
     }
 
-    /// 按当前语言刷新窗口标题、单行输入框 cue banner 与占位符 STATIC 文案。
+    /// 按当前语言刷新窗口标题、示例占位（Provider name / Base URL 的 cue banner 与模型 ID STATIC）。
     fn apply_ui_texts(&mut self) {
         unsafe {
             if !self.hwnd.is_null() {
@@ -4318,17 +4281,13 @@ impl UiState {
             for (h, key) in [
                 (self.h_name, "ph.name"),
                 (self.h_url, "ph.url"),
-                (self.h_models_url, "ph.models_url"),
             ] {
                 if !h.is_null() {
                     let cue = to_wide(t(key));
                     SendMessageW(h, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
                 }
             }
-            if !self.h_key_ph.is_null() {
-                let w = to_wide(t("ph.key"));
-                SetWindowTextW(self.h_key_ph, w.as_ptr());
-            }
+            // Optional Models URL 与 API Key 不再浮示例文字：标签与紧随其后的说明承担解释。
             if !self.h_models_ph.is_null() {
                 let w = to_wide(t("ph.models"));
                 SetWindowTextW(self.h_models_ph, w.as_ptr());
@@ -4400,16 +4359,14 @@ impl UiState {
                 self.key_password_char = pw;
             }
 
-            // ---- 占位符（设计稿 docs/ui-design-spec.md §3.4 / §4.10）-------------------
-            // 1) 三个普通单行框：系统 cue banner（空值时显示；wParam=1 → 聚焦也保留，
-            //    直到真正输入字符，与浏览器 placeholder 行为一致）由 apply_ui_texts 统一设置。
-            // 2) 密码框（EDIT 的 cue 不适用于 ES_PASSWORD）与多行文本域（系统无 cue）：
-            //    鼠标穿透（WS_EX_TRANSPARENT，命中测试跳过它）的 STATIC 覆盖层，只在
-            //    「EDIT 为空且未聚焦」时定位到 EDIT 同一像素矩形并显示。文字色 --muted，
-            //    底色即输入框底色。
-            //    注意：不能用 WS_DISABLED 的 STATIC —— 实机验证（PrintWindow 与屏幕
-            //    BitBlt 抓图）禁用态 STATIC 完全不绘制文本；启用后才会画出占位文字，
-            //    而 WS_EX_TRANSPARENT 保证鼠标点击仍落到下面的 EDIT（聚焦逻辑不变）。
+            // ---- 示例占位（Provider name / Base URL / 模型 ID）----------------------
+            // 1) Provider name 与 Base URL：系统 cue banner（空值时显示；wParam=1 → 聚焦
+            //    也保留，直到真正输入字符）由 apply_ui_texts 统一设置。
+            // 2) 多行模型文本域（系统无 cue）：鼠标穿透（WS_EX_TRANSPARENT，命中测试跳过）
+            //    的 STATIC 示例覆盖层，只在 EDIT 为空时定位到同一像素矩形并显示。文字色
+            //    MUTED，底色即输入框底色。API Key 不再创建占位覆盖层，原生密码掩码不受影响。
+            //    注意：不能用 WS_DISABLED 的 STATIC —— 实机抓图显示禁用态 STATIC 不绘制文本；
+            //    WS_EX_TRANSPARENT 保证鼠标点击仍落到下面的 EDIT。
             let parent = self.hwnd;
             let stat_cls = to_wide("STATIC");
             let mk_static = |text: &str, hfont: HFONT, extra: u32| -> HWND {
@@ -4433,7 +4390,6 @@ impl UiState {
                 }
                 h
             };
-            self.h_key_ph = mk_static(t("ph.key"), self.hfont_edit, SS_CENTERIMAGE);
             self.h_models_ph = mk_static(t("ph.models"), self.hfont_mono_ph, 0);
             self.apply_ui_texts();
         }
@@ -4457,13 +4413,8 @@ unsafe extern "system" fn wnd_proc(
     let state = &mut *ptr;
     match msg {
         WM_ERASEBKGND => 1,
-        // 无系统边框/标题栏：客户区覆盖整个窗口矩形，非客户区为零。
-        // 不使用 WS_THICKFRAME（会招来 DWM 的焦点色细边）；原生缩放循环由命中测试的
-        // HTLEFT/HTRIGHT/HTTOP/HTBOTTOM 及其角代码触发。
-        WM_NCCALCSIZE if wparam != 0 => 0,
-        // 最大化不能盖住任务栏，且最大化区域 = 当前显示器的工作区；
-        // 同时给出最小拖动尺寸：逻辑 1000×720，保证主界面底部操作栏在最小窗口下仍完整可见。
-        // 尺寸由布局层统一定义，并随有效缩放（系统 DPI × 大屏舒适系数）换算成物理像素。
+        // 标准窗口：由 DefWindowProc/DWM 处理 WM_NCCALCSIZE、WM_NCHITTEST、非客户区绘制、
+        // 系统菜单、拖动、边缘缩放、贴靠与最大化动画。这里只声明最小尺寸并设定最大化范围。
         WM_GETMINMAXINFO => {
             let mmi = &mut *(lparam as *mut MINMAXINFO);
             let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -4475,141 +4426,70 @@ unsafe extern "system" fn wnd_proc(
                 mmi.ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
                 mmi.ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
             }
+            // ptMinTrackSize 是完整窗口外框尺寸，必须把原生标题栏和边框算进去，
+            // 目标为布局支持的 1000×720 逻辑客户区。但小屏或高缩放下该外框可能高于工作区；
+            // 此时上限取工作区物理尺寸，避免系统把窗口强行拉到任务栏之外/屏幕之外。
+            // 高度低于常规分界时编辑页自动改用整页滚动（见 EditorGeometry::new）。
             let s = state.scale;
-            mmi.ptMinTrackSize.x = (MIN_TRACK_W * s).round() as i32;
-            mmi.ptMinTrackSize.y = (MIN_TRACK_H * s).round() as i32;
+            let dpi = GetDpiForWindow(hwnd);
+            let (mut min_w, mut min_h) = outer_size_for_client(
+                (MIN_TRACK_W * s).round() as i32,
+                (MIN_TRACK_H * s).round() as i32,
+                if dpi == 0 { (s * 96.0).round() as u32 } else { dpi },
+            );
+            if GetMonitorInfoW(mon, &mut mi) != 0 {
+                let work_w = (mi.rcWork.right - mi.rcWork.left).max(1);
+                let work_h = (mi.rcWork.bottom - mi.rcWork.top).max(1);
+                min_w = min_w.min(work_w);
+                min_h = min_h.min(work_h);
+            }
+            mmi.ptMinTrackSize.x = min_w;
+            mmi.ptMinTrackSize.y = min_h;
             0
-        }
-        // 无边框窗口的命中测试：标题条按钮 → 客户区；四边/四角 → 系统的缩放热区；
-        // 标题条其余部分 → HTCAPTION（由系统完成拖动与双击最大化/还原）。
-        WM_NCHITTEST => {
-            let mut pt = POINT {
-                x: (lparam & 0xFFFF) as u16 as i16 as i32,
-                y: ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32,
-            };
-            ScreenToClient(hwnd, &mut pt);
-            let mut rc: RECT = zeroed();
-            GetClientRect(hwnd, &mut rc);
-            let (cw, ch) = (rc.right.max(1), rc.bottom.max(1));
-            let lx = pt.x as f32 / state.scale;
-            let ly = pt.y as f32 / state.scale;
-            let cb = CaptionButtons::new(cw as f32 / state.scale);
-            // 1) 三个自绘窗口按钮永远优先（不受缩放热区、模态弹层影响）。
-            if cb.hit(lx, ly).is_some() {
-                return HTCLIENT as LRESULT;
-            }
-            // 刷新按钮现在位于 Hero 内容区，天然是 HTCLIENT，不需要再从拖动区里单独挖出来。
-            // 2) 未最大化时，窗口边缘约 12 个逻辑像素为缩放热区（四角优先）。
-            //    圆角区域把最尖的角像素裁掉了：半径 24 的圆弧在 45° 方向内缩约 7px，
-            //    热区必须比这更宽，圆角内侧的可见像素才会被判为 HTTOPLEFT 等而不是拖动标题。
-            if IsZoomed(hwnd) == 0 {
-                let b = (12.0 * state.scale).round().max(10.0) as i32;
-                let (left, right, top, bottom) =
-                    (pt.x < b, pt.x >= cw - b, pt.y < b, pt.y >= ch - b);
-                let code = match (left, right, top, bottom) {
-                    (true, _, true, _) => HTTOPLEFT,
-                    (_, true, true, _) => HTTOPRIGHT,
-                    (true, _, _, true) => HTBOTTOMLEFT,
-                    (_, true, _, true) => HTBOTTOMRIGHT,
-                    (true, _, _, _) => HTLEFT,
-                    (_, true, _, _) => HTRIGHT,
-                    (_, _, true, _) => HTTOP,
-                    (_, _, _, true) => HTBOTTOM,
-                    _ => 0,
-                };
-                if code != 0 {
-                    return code as LRESULT;
-                }
-            }
-            // 3) 标题条其余区域：交给系统拖动（双击切换最大化/还原）。
-            if cb.is_drag_at(lx, ly) {
-                return HTCAPTION as LRESULT;
-            }
-            HTCLIENT as LRESULT
-        }
-        // 窗口移动/位置变化时立刻让玻璃外壳跟随（拖动、缩放、程序化 SetWindowPos 都覆盖）。
-        WM_MOVE => {
-            state.sync_glass();
-            0
-        }
-        WM_WINDOWPOSCHANGED => {
-            let r = DefWindowProcW(hwnd, msg, wparam, lparam);
-            state.sync_glass();
-            r
         }
         WM_SYSCOMMAND if is_menu_activation_command(msg, wparam) => 0,
-        WM_ENTERSIZEMOVE => {
-            if let Some(g) = state.glass.as_mut() {
-                g.set_interactive(true);
-            }
-            0
-        }
-        WM_EXITSIZEMOVE => {
-            if let Some(g) = state.glass.as_mut() {
-                g.set_interactive(false);
-            }
-            // 交互式缩放期间外壳纹理被推迟；松手后一次性恢复圆角区域、重建最终尺寸纹理，
-            // 并同步提交最后一帧，避免松手瞬间的空白过渡。
-            state.sync_glass();
-            state.invalidate();
-            unsafe {
-                UpdateWindow(hwnd);
-            }
-            0
-        }
+        // 所有尺寸变化（用户拖边、最大化/还原、系统建议矩形、程序化调整）都收敛到这里：
+        // 只更新逻辑客户区、几何、原生子窗口位置并异步失效。连续缩放时让 DWM/消息循环合并重绘，
+        // 不再每个事件同步整窗 BitBlt，也不切换边框区域或隐藏/重建任何外壳窗口。
         WM_SIZE => {
             let w = (lparam & 0xFFFF) as u16 as i32;
             let h = ((lparam >> 16) & 0xFFFF) as u16 as i32;
-            let mut resized = false;
             if w > 0 && h > 0 {
                 state.client_w = w as f32 / state.scale;
                 state.client_h = h as f32 / state.scale;
                 state.compute_geometries();
                 state.sync_children();
                 state.invalidate();
-                resized = true;
-            }
-            state.sync_glass();
-            // 交互式缩放期间窗口表面会先被系统重新合成；只 post 低优先级 WM_PAINT 时，
-            // 连续的尺寸事件会让父窗口在下一帧之前来不及贴新画布，原生 EDIT 子窗口却已
-            // 各自重绘，于是闪出底下其他窗口/桌面。这里立即同步提交这一尺寸的完整帧；
-            // 外壳的大纹理仍推迟到 WM_EXITSIZEMOVE 一次性重建，不把重活带回拖拽循环。
-            if resized && IsWindowVisible(hwnd) != 0 {
-                UpdateWindow(hwnd);
             }
             0
         }
+        // Per-Monitor V2：只跟随新显示器的系统 DPI，直接采用 Windows 随消息给出的建议外框。
+        // 不再用可变 client_w/client_h 二次乘缩放，也不查询主屏工作区来限制副屏窗口。
+        // 这样跨不同 DPI 屏幕时物理尺寸只随系统比例变化；拖回原屏即恢复原尺寸与位置。
         WM_DPICHANGED => {
-            if !state.hwnd.is_null() {
-                let new_dpi = ((wparam >> 16) & 0xFFFF) as u32;
-                let (ww, wh) = query_work_area();
-                let s = effective_scale(new_dpi, ww, wh);
-                if (s - state.scale).abs() > 0.001 {
+            if !state.hwnd.is_null() && lparam != 0 {
+                let new_dpi = GetDpiForWindow(hwnd).max(((wparam >> 16) & 0xFFFF) as u32);
+                let s = effective_scale(new_dpi);
+                if (s - state.scale).abs() > 0.0001 {
                     state.scale = s;
                     state.apply_ui_fonts();
-                    if let Some(g) = state.glass.as_mut() {
-                        g.set_scale(s);
-                    }
                 }
-                // 保留当前逻辑客户区尺寸，按新的有效缩放重建窗口物理大小；
-                // 无系统边框后窗口矩形 == 客户区矩形（不需要 AdjustWindowRectEx）。
-                // 不使用系统建议矩形（它按纯 DPI 比例给出，与本程序的舒适缩放不一致）。
-                let cw = state.client_w.max(50.0);
-                let ch = state.client_h.max(50.0);
-                let pw = (cw * state.scale).round().max(200.0) as i32;
-                let ph = (ch * state.scale).round().max(200.0) as i32;
-                SetWindowPos(
-                    state.hwnd,
-                    null_mut(),
-                    0,
-                    0,
-                    pw,
-                    ph,
-                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+                let suggested = &*(lparam as *const RECT);
+                let x = suggested.left;
+                let y = suggested.top;
+                let w = (suggested.right - suggested.left).max(200);
+                let h = (suggested.bottom - suggested.top).max(200);
+                SetWindowPos(hwnd, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                // SetWindowPos 同步送达 WM_SIZE；再读一次真实客户区，确保即使系统在
+                // 交互式拖动中合并/抑制了部分尺寸通知，后续字体与布局也基于同一 DPI 基准。
+                let mut rc: RECT = zeroed();
+                GetClientRect(hwnd, &mut rc);
+                if rc.right > 0 && rc.bottom > 0 {
+                    state.client_w = rc.right as f32 / state.scale;
+                    state.client_h = rc.bottom as f32 / state.scale;
+                }
                 state.compute_geometries();
                 state.sync_children();
-                state.sync_glass();
                 state.invalidate();
             }
             0
@@ -4698,12 +4578,12 @@ unsafe extern "system" fn wnd_proc(
                     }
                     state.invalidate();
                 }
-                (ID_EDIT_KEY | ID_EDIT_MODELS, EN_CHANGE) => {
-                    // 占位符覆盖层只关心「空 ↔ 非空」：首字符输入时隐藏、清空且失焦后重现。
-                    // 其余按键无需整帧重绘（原生 EDIT 自己处理文字）。
+                (ID_EDIT_MODELS, EN_CHANGE) => {
+                    // 仅模型文本域的示例覆盖层关心「空 ↔ 非空」：首字符输入时隐藏、
+                    // 清空后重现。Key 已无占位层，原生 EDIT 自己处理文字，无需整帧重绘。
                     let target = lparam as HWND;
                     let empty = unsafe { GetWindowTextLengthW(target) } == 0;
-                    let j = if id == ID_EDIT_KEY { 0 } else { 1 };
+                    let j = 1;
                     if empty || state.ph_shown[j] {
                         state.invalidate();
                     }
@@ -4729,7 +4609,7 @@ unsafe extern "system" fn wnd_proc(
         WM_CTLCOLORSTATIC => {
             let hdc = wparam as HDC;
             let target = lparam as HWND;
-            if target == state.h_key_ph || target == state.h_models_ph {
+            if target == state.h_models_ph {
                 SetBkMode(hdc, 1 /* TRANSPARENT */);
                 SetTextColor(hdc, colorref(MUTED));
                 state.input_brush as LRESULT
@@ -4738,8 +4618,6 @@ unsafe extern "system" fn wnd_proc(
             }
         }
         WM_DESTROY => {
-            // 先销毁玻璃外壳（主窗口随后被系统销毁，属主的 halo 不能留给 Drop 去碰悬空句柄）。
-            state.glass = None;
             unsafe {
                 for id in [
                     TIMER_CHECK_ID,
@@ -4773,7 +4651,8 @@ pub fn run_ui() -> Result<(), String> {
         .map_err(|e| tf("err.init_service", &[("e", &e.to_string())]))?;
     // 在任何首帧/窗口标题创建之前加载 prefs.json（缺失/无效回退系统 UI 语言）。
     let _ = i18n::init_language_for_vault(service.vault_path());
-    let scale = compute_scale();
+    let dpi = unsafe { GetDpiForSystem() };
+    let scale = effective_scale(dpi);
     unsafe {
         let icc = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -4787,44 +4666,36 @@ pub fn run_ui() -> Result<(), String> {
         let ptr: *mut UiState = Box::into_raw(Box::new(state));
         STATE.store(ptr, Ordering::SeqCst);
 
-        // 无系统标题栏/边框：WS_POPUP 去掉外部标题栏与系统菜单。
-        // 不添加 WS_THICKFRAME：Win11 会为带该样式的窗口额外合成随焦点变色的 1px 原生边框
-        // （失焦近白、激活灰黑），即使设了 DWMWA_BORDER_COLOR=NONE、NCRENDERING_POLICY=DISABLED
-        // 仍会残留，叠在自绘玻璃亮沿内。缩放改由 WM_NCHITTEST 返回 HTLEFT/HTRIGHT/... 驱动，
-        // DefWindowProc 对无 WS_THICKFRAME 的弹出窗口同样会进入原生尺寸循环并遵守 ptMinTrackSize；
-        // 标题拖动 HTCAPTION、最大化/最小化/还原也不依赖该样式（均有真实鼠标回归）。
-        let style = WS_POPUP | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN;
-        // 无系统边框后窗口物理矩形 == 客户区物理矩形，不再需要 AdjustWindowRectEx。
-        let rc = RECT {
-            left: 0,
-            top: 0,
-            right: (BASE_CLIENT_W as f32 * scale).round() as i32,
-            bottom: (BASE_CLIENT_H as f32 * scale).round() as i32,
-        };
-        // 默认窗口在工作区居中（不再固定贴左上角）。
+        // 标准 WS_OVERLAPPEDWINDOW：DWM 负责原生标题栏、可缩放边框、阴影、圆角、
+        // 最大化/最小化/贴靠及跨屏 DPI 建议。窗口客户区只承载应用内容。
+        // 默认客户区 1252×920 逻辑单位；用系统非客户区度量反推外框，并在主屏工作区居中。
+        let desired_cw = (BASE_CLIENT_W as f32 * scale).round().max(200.0) as i32;
+        let desired_ch = (BASE_CLIENT_H as f32 * scale).round().max(200.0) as i32;
+        let (mut ow, mut oh) = outer_size_for_client(desired_cw, desired_ch, dpi);
         let mut wa = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         let (mut wx, mut wy) = (0, 0);
         if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut RECT as *mut c_void, 0) != 0 {
             let ww = wa.right - wa.left;
             let wh = wa.bottom - wa.top;
-            let ow = rc.right - rc.left;
-            let oh = rc.bottom - rc.top;
-            if ww > ow && wh > oh {
-                wx = wa.left + (ww - ow) / 2;
-                wy = wa.top + (wh - oh) / 2;
+            if ww > 0 && wh > 0 {
+                // 极小屏幕上首屏不超出工作区；正常 1080p 及以上保持完整默认客户区。
+                ow = ow.min(ww);
+                oh = oh.min(wh);
+                wx = wa.left + ((ww - ow) / 2).max(0);
+                wy = wa.top + ((wh - oh) / 2).max(0);
             }
         }
         let title = to_wide(&i18n::window_title());
         let class = to_wide(MAIN_WINDOW_CLASS);
         let hwnd = CreateWindowExW(
-            WS_EX_APPWINDOW,
+            MAIN_EX_STYLE,
             class.as_ptr(),
             title.as_ptr(),
-            style,
+            MAIN_STYLE,
             wx,
             wy,
-            rc.right - rc.left,
-            rc.bottom - rc.top,
+            ow,
+            oh,
             null_mut(),
             null_mut(),
             hinst,
@@ -4846,8 +4717,6 @@ pub fn run_ui() -> Result<(), String> {
         {
             let state = &mut *ptr;
             state.hwnd = hwnd;
-            // 关掉 DWM 给系统边框/阴影的绘制；圆角区域、霜面与投影全部由 Glass 自绘。
-            glass::disable_system_frame(hwnd);
             let mut client: RECT = zeroed();
             GetClientRect(hwnd, &mut client);
             state.client_w = (client.right - client.left) as f32 / scale;
@@ -4857,15 +4726,8 @@ pub fn run_ui() -> Result<(), String> {
             // 启动时校准开机自启：已登记则把旧路径改写为当前 exe，并读回真实开关状态。
             state.init_autostart();
             state.compute_geometries();
-            // 先给主窗口套上圆角区域并备好外壳，再显示主窗口，避免出现方形/带边框的首帧。
-            state.glass = glass::Glass::new(hwnd, scale);
-            state.sync_glass();
         }
         ShowWindow(hwnd, SW_SHOWDEFAULT);
-        // 主窗口可见后属主的分层外壳才真正显示（属主隐藏时属主窗口会被系统隐藏）。
-        if let Some(g) = (*ptr).glass.as_mut() {
-            g.sync(hwnd);
-        }
         UpdateWindow(hwnd);
 
         let mut msg: MSG = zeroed();
@@ -4940,29 +4802,23 @@ mod tests {
     }
 
     #[test]
-    fn effective_scale_follows_dpi_and_screen_size() {
-        // 1920×1080@100%：维持 1.0
-        assert!((effective_scale(96, 1920, 1040) - 1.0).abs() < 0.01);
-        // 2560×1440@100%：大屏舒适系数 1.333，文字不再细小
-        let s = effective_scale(96, 2560, 1392);
-        assert!((s - 1.333).abs() < 0.01, "s={s}");
-        assert!(13.0 * s >= 17.0);
-        // 2560×1440@150%：被工作区高度限制但明显大于 1.4
-        let s = effective_scale(144, 2560, 1392);
-        assert!(s > 1.40 && s < 1.50, "s={s}");
-        assert!(1252.0 * s <= 2560.0 * 0.94 + 1.0);
-        // 4K@150%：放大到 2.2 倍但仍完整放进工作区
-        let s = effective_scale(144, 3840, 2088);
-        assert!(s > 2.0 && s <= 2.21, "s={s}");
-        assert!(920.0 * s + 56.0 <= 2088.0 + 1.5);
-        // 小屏（1366×768）不放大且窗口不溢出
-        let s = effective_scale(96, 1366, 728);
-        assert!(s < 0.8 && s >= 0.45, "s={s}");
-        // 无工作区信息 / dpi=0 时安全回退
-        assert!((effective_scale(144, 0, 0) - 1.5).abs() < 0.01);
-        assert!((effective_scale(0, 0, 0) - 1.0).abs() < 0.01);
-        assert!((comfort_factor(3840.0, 2088.0) - 1.75).abs() < 0.01);
-        assert!((comfort_factor(0.0, 0.0) - 1.0).abs() < 0.01);
+    fn effective_scale_is_exactly_the_monitor_dpi_ratio_with_no_invented_comfort_factor() {
+        // 当前机器的三块屏幕：192 DPI=200%、120 DPI=125%、144 DPI=150%。
+        // 缩放只取决于窗口所在显示器的 DPI，与屏幕尺寸/工作区/是否主屏无关。
+        for (dpi, expected) in [
+            (96u32, 1.0f32),
+            (120, 1.25),
+            (144, 1.5),
+            (192, 2.0),
+            (288, 3.0),
+            (0, 1.0),
+        ] {
+            assert!((effective_scale(dpi) - expected).abs() < 0.0001, "dpi={dpi}");
+        }
+        // 原生非客户区会计入外框，最小拖动尺寸必须按完整窗口提交。
+        let (client_w, client_h) = (1252, 920);
+        let (outer_w, outer_h) = outer_size_for_client(client_w, client_h, 192);
+        assert!(outer_w >= client_w && outer_h > client_h, "native caption/border must be included: {outer_w}x{outer_h}");
     }
 
     #[test]
@@ -5187,8 +5043,11 @@ mod tests {
     fn placeholder_copy_matches_design_spec() {
         assert!(!t("ph.name").is_empty());
         assert_eq!(t("ph.url"), "https://api.example.com/anthropic");
-        assert!(!t("ph.models_url").is_empty());
-        assert!(!t("ph.key").is_empty());
+        // 可选 Models URL 与 API Key 的浮动占位已按紧凑方案移除；解释由常驻标签与 hint 承担。
+        for key in ["ph.models_url", "ph.key"] {
+            assert!(i18n::TABLE_EN.iter().all(|(k, _)| *k != key));
+            assert!(i18n::TABLE_ZH_CN.iter().all(|(k, _)| *k != key));
+        }
         // 三行占位模型，全部是设计稿里的示例 ID（真实模型目录仍来自用户输入/拉取）
         assert_eq!(
             t("ph.models").split("\r\n").collect::<Vec<_>>(),
@@ -5462,6 +5321,90 @@ mod tests {
     }
 
     #[test]
+    fn constrained_editor_controller_scrolls_with_wheel_and_page_keys_then_resets_when_room_returns() {
+        use std::fs;
+        use std::sync::atomic::AtomicU64;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "claude-switch-ui-editor-scroll-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("settings.json"), r#"{"env":{}}"#).unwrap();
+        let svc = AppService::with_paths(dir.join("settings.json"), dir.join("state.dat")).unwrap();
+        let mut st = UiState::new(svc, 1.0);
+        st.page = PAGE_EDIT;
+        st.client_w = 1000.0;
+        st.client_h = 480.0;
+        st.compute_geometries();
+        let at_top = st.edit_geo.clone().expect("editor geometry");
+        assert!(at_top.max_scroll > 128.0, "fixture viewport must need more than two wheel notches of page scroll");
+        let max_scroll = at_top.max_scroll;
+        assert_eq!(st.edit_scroll, 0.0);
+        assert!(at_top.footer.bottom() > st.client_h, "footer starts below constrained viewport");
+
+        // 滚轮向下：只移动整张表单，原生输入框几何与命中矩形同步跟随。
+        st.on_wheel(100.0, 100.0, -120);
+        assert!((st.edit_scroll - 64.0).abs() < 0.01);
+        let after_wheel = st.edit_geo.as_ref().unwrap();
+        assert!((at_top.name.y - after_wheel.name.y - 64.0).abs() < 0.01);
+        assert!((at_top.footer.bottom() - after_wheel.footer.bottom() - 64.0).abs() < 0.01);
+
+        // End 直达底部：页脚进入视口，保存/取消命中随最终几何更新；向上滚轮可回到中途。
+        assert!(st.page_key(VK_END));
+        let bottom = st.edit_geo.clone().unwrap();
+        assert!((st.edit_scroll - max_scroll).abs() < 0.01);
+        assert!((bottom.footer.bottom() - (st.client_h - PAGE_TOP)).abs() < 0.03);
+        assert_eq!(bottom.hit(bottom.save_btn.cx(), bottom.save_btn.cy(), &st.make_editor_vm()), Some(Hit::Save));
+        st.on_wheel(100.0, 100.0, 120);
+        assert!((st.edit_scroll - (max_scroll - 64.0)).abs() < 0.01);
+
+        // 高度恢复到常规最小值后回弹为 0，编辑页重新整卡可见且不再响应整页滚动/翻页。
+        st.client_h = 720.0;
+        st.compute_geometries();
+        assert_eq!(st.edit_scroll, 0.0);
+        let regular = st.edit_geo.as_ref().unwrap();
+        assert_eq!(regular.max_scroll, 0.0);
+        st.on_wheel(100.0, 100.0, -120);
+        assert_eq!(st.edit_scroll, 0.0);
+        assert!(!st.page_key(VK_NEXT));
+        drop(st);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_success_clears_any_older_toast_before_showing_inline_confirmation() {
+        use std::fs;
+        use std::sync::atomic::AtomicU64;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        // 只构造隔离的 UiState 来验证展示状态；不调用真实剪贴板或任何用户配置。
+        let dir = std::env::temp_dir().join(format!(
+            "claude-switch-ui-copy-feedback-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("settings.json"), r#"{"env":{}}"#).unwrap();
+        let svc = AppService::with_paths(dir.join("settings.json"), dir.join("state.dat")).unwrap();
+        let mut st = UiState::new(svc, 1.0);
+        for stale_tone in [Tone::Error, Tone::Warning, Tone::Info, Tone::Success] {
+            st.toast_now(stale_tone, "stale toast from an earlier action");
+            assert!(st.toast.is_some());
+            st.show_copy_success();
+            assert!(st.copied, "成功反馈应由按钮上的已复制状态承担");
+            assert!(
+                st.toast.is_none(),
+                "旧的 {stale_tone:?} toast 不得与绿色已复制状态并存"
+            );
+        }
+        drop(st);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn applying_feedback_state_machine_switches_to_green_then_idle_and_shows_failure_modal() {
         use std::fs;
         use std::sync::atomic::AtomicU64;
@@ -5600,7 +5543,9 @@ mod tests {
             fetch_caption(true, "https://api.minimax.cn/v1", "https://api.example.com"),
             t("editor.fetch_caption_custom")
         );
-        assert!(!t("editor.fetch_idle").is_empty());
+        // 空闲状态不显示任何说明；只有开始拉取/得到结果后才出现状态行。
+        assert!(i18n::TABLE_EN.iter().all(|(k, _)| *k != "editor.fetch_idle"));
+        assert!(i18n::TABLE_ZH_CN.iter().all(|(k, _)| *k != "editor.fetch_idle"));
     }
 
     #[test]

@@ -1,150 +1,39 @@
-//! 自绘标题条：品牌标记 + 窗口标题 + 开机自启开关 + 语言选择器 + 最小化/最大化(还原)/关闭三个自绘按钮。
+//! 标准原生标题栏之下的客户区工具行：只绘制开机自启开关与语言选择器。
 //!
-//! 只在标题条区域内绘制；整条可拖动区由 [`CaptionButtons`] 决定，绘制与命中共用同一套
-//! 几何。标题条背景不填充（透出被重新贴上的霜面底图），底边也不画分隔线——外观与参考图
-//! 一致：只有圆角毛玻璃外沿，没有系统标题栏、没有实心边框线。
-//!
-//! 窗口按钮（`Hit::Win*`）由 `ui.rs` 的 `perform_click` 触发真实的 `ShowWindow(SW_MINIMIZE /
-//! SW_MAXIMIZE / SW_RESTORE)` 与 `PostMessageW(WM_CLOSE)`；按钮之外整条是 `HTCAPTION` 拖动区。
+//! 最小化、最大化、关闭、拖动、缩放、阴影、圆角和 DPI 转换全部交还 Windows/DWM；
+//! 这里不再自绘伪标题栏或窗口按钮。工具行沿用紧凑设计里右对齐的两个暖色胶囊，
+//! 右缘与工作台内容的 16px 内边距对齐。语言菜单仍由本模块绘制、由控制器定位在当前客户区内。
 
 use super::icons::{self, Icon};
 use super::paint::{Canvas, Family, Font, HAlign, VAlign, Weight};
 use super::theme::*;
-use super::view::{CaptionButtons, Hit, CAPTION_STRIP_H};
+use super::view::{CaptionButtons, Hit};
 use claude_switch::i18n::{self, Lang};
 
-const BRAND_X: f32 = 14.0;
-const BRAND_SIZE: f32 = 20.0;
-const BRAND_GAP: f32 = 9.0;
-const TITLE_FONT: f32 = 12.5;
-const GLYPH_W: f32 = 1.25;
-const ICON_NORMAL: u32 = 0xFF594C42;
-const ICON_HOVER: u32 = 0xFF1F1712;
-const CLOSE_HOVER_BG: u32 = 0xFFE0393E;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ButtonKind {
-    Minimize,
-    Maximize,
-    Restore,
-    Close,
-}
-
-/// 绘制整条标题条。`hover` 为当前悬停命中（只有 `Hit::Win*` 会被本函数使用）；
-/// `maximized` 为 true 时中间按钮画成「还原」双窗口图标；`autostart_on` 是开机自启开关的当前状态
-/// （由控制器每次从注册表读回，不在这里缓存）。
-pub fn paint_caption(
-    c: &mut Canvas,
-    width: f32,
-    hover: Option<Hit>,
-    maximized: bool,
-    autostart_on: bool,
-) {
+/// 绘制客户区顶部工具行。`hover` 只关心 `Hit::Autostart` / `Hit::Language`；
+/// `autostart_on` 是控制器从注册表读回的真实状态，不在绘制层缓存。
+pub fn paint_toolbar(c: &mut Canvas, width: f32, hover: Option<Hit>, autostart_on: bool) {
     if width <= 0.0 {
         return;
     }
     let cb = CaptionButtons::new(width);
     let lang = i18n::current_lang();
-    let layout = i18n::caption_layout(width, lang);
-    // ---- 品牌标记 + 标题 ----
-    let title_left = BRAND_X + BRAND_SIZE + BRAND_GAP;
-    // 标题条中段预留给语言选择器、会话状态徽章与「刷新」按钮；标题可占宽度在它们左侧截止，
-    // 窄窗口时宁可省略标题也不与控件叠字。预留宽度与命中几何同源（i18n::caption_layout）。
-    let title_right = layout.title_right;
-    if width >= 68.0 {
-        let brand = Rect::new(
-            BRAND_X,
-            (CAPTION_STRIP_H - BRAND_SIZE) / 2.0,
-            BRAND_SIZE,
-            BRAND_SIZE,
-        );
-        c.fill_round_rect(brand, 6.0, ACCENT);
-        icons::draw(c, Icon::Sliders, brand.inset(4.5, 4.5), 0xFFFFF8F2, 1.5);
-        let title_rect = Rect::new(title_left, 0.0, title_right - title_left, CAPTION_STRIP_H);
-        if title_rect.w > 12.0 {
-            let f = Font::new(Family::Body, TITLE_FONT, Weight::Medium);
-            let title = i18n::window_title();
-            c.text_ellipsis(
-                &title,
-                title_rect,
-                f,
-                argb(0xD8, FG),
-                HAlign::Left,
-                VAlign::Middle,
-            );
-        }
-    }
-    // ---- 开机自启开关（紧邻语言选择器左侧） ----
     if let Some(r) = cb.autostart {
         paint_autostart_toggle(c, r, lang, autostart_on, hover == Some(Hit::Autostart));
     }
-    // ---- 语言选择器（位于窗口按钮左侧） ----
     if let Some(r) = cb.language {
         paint_language_selector(c, r, lang, width, hover == Some(Hit::Language));
     }
-    // ---- 窗口按钮 ----
-    paint_button(c, cb.minimize, ButtonKind::Minimize, hover == Some(Hit::WinMinimize));
-    paint_button(
-        c,
-        cb.maximize,
-        if maximized { ButtonKind::Restore } else { ButtonKind::Maximize },
-        hover == Some(Hit::WinMaximize),
-    );
-    paint_button(c, cb.close, ButtonKind::Close, hover == Some(Hit::WinClose));
 }
 
-fn paint_button(c: &mut Canvas, r: Rect, kind: ButtonKind, hovered: bool) {
-    let icon_col = if hovered {
-        if kind == ButtonKind::Close {
-            c.fill_round_rect(r, 8.0, CLOSE_HOVER_BG);
-            0xFFFFFFFF
-        } else {
-            c.fill_round_rect(r, 8.0, argb(0x1E, FG));
-            ICON_HOVER
-        }
-    } else {
-        ICON_NORMAL
-    };
-    let cx = r.cx();
-    let cy = r.cy();
-    match kind {
-        ButtonKind::Minimize => {
-            c.line(cx - 5.0, cy, cx + 5.0, cy, icon_col, GLYPH_W);
-        }
-        ButtonKind::Maximize => {
-            c.stroke_round_rect(Rect::new(cx - 4.5, cy - 4.5, 9.0, 9.0), 1.6, icon_col, GLYPH_W);
-        }
-        ButtonKind::Restore => {
-            // 前面一扇完整窗口 + 后面一扇只露出上/右两条边（经典 Windows「还原」字形）。
-            c.stroke_round_rect(Rect::new(cx - 5.0, cy - 2.8, 7.4, 7.4), 1.4, icon_col, GLYPH_W);
-            c.polyline(
-                &[
-                    (cx - 2.6, cy - 3.6),
-                    (cx - 2.6, cy - 5.4),
-                    (cx + 5.0, cy - 5.4),
-                    (cx + 5.0, cy + 1.8),
-                    (cx + 2.2, cy + 1.8),
-                ],
-                icon_col,
-                GLYPH_W,
-                false,
-            );
-        }
-        ButtonKind::Close => {
-            c.line(cx - 4.6, cy - 4.6, cx + 4.6, cy + 4.6, icon_col, GLYPH_W);
-            c.line(cx + 4.6, cy - 4.6, cx - 4.6, cy + 4.6, icon_col, GLYPH_W);
-        }
-    }
-}
-
-/// 标题条上的开机自启开关：与语言选择器同款的暖色圆角胶囊，内部左侧是迷你拨动开关、
+/// 客户区工具行上的开机自启开关：与语言选择器同款的暖色圆角胶囊，内部左侧是迷你拨动开关、
 /// 右侧是本地化标签（English: Autostart / 简体中文: 开机自启）。
 ///
 /// - 开启：陶土色轨道，白色圆钮滑到右端，胶囊带淡赤陶底色与深咖标签，一眼可辨；
 /// - 关闭：灰褐轨道，白色圆钮停在左端，胶囊沿用语言选择器的暖色常态；
 /// - 悬停：整枚胶囊底色与描边加深（开启时轨道也加深一档）。
 ///
-/// 矩形 `r` 来自 `i18n::caption_layout`，与 `CaptionButtons::autostart` 命中几何同源。
+/// 矩形 `r` 来自 `i18n::toolbar_layout`，与 `CaptionButtons::autostart` 命中几何同源。
 fn paint_autostart_toggle(
     c: &mut Canvas,
     r: Rect,
@@ -204,8 +93,8 @@ fn paint_autostart_toggle(
     );
 }
 
-/// 标题条上的语言选择胶囊：暖色圆角底 + 细边 + 悬停态，右侧小 chevron。
-/// 宽度由 `i18n::caption_layout` 按当前文案实测估算，绘制与命中共用同一矩形。
+/// 客户区工具行上的语言选择胶囊：暖色圆角底 + 细边 + 悬停态，右侧小 chevron。
+/// 宽度由 `i18n::toolbar_layout` 按当前文案实测估算，绘制与命中共用同一矩形。
 fn paint_language_selector(c: &mut Canvas, r: Rect, lang: Lang, window_w: f32, hovered: bool) {
     if r.w <= 2.0 || r.h <= 2.0 {
         return;
@@ -302,18 +191,14 @@ pub fn paint_language_menu(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::view::{CAPTION_BTN_H, CAPTION_BTN_W};
+    use crate::ui::view::CAPTION_STRIP_H;
 
-    fn render(width: f32, hover: Option<Hit>, maximized: bool) -> Vec<u32> {
-        render_with(width, hover, maximized, false)
-    }
-
-    fn render_with(width: f32, hover: Option<Hit>, maximized: bool, autostart_on: bool) -> Vec<u32> {
+    fn render(width: f32, hover: Option<Hit>, autostart_on: bool) -> Vec<u32> {
         let w = width.round() as i32;
         let h = CAPTION_STRIP_H.round() as i32;
         let mut c = Canvas::new(w, h, 1.0);
         c.clear(BG);
-        paint_caption(&mut c, width, hover, maximized, autostart_on);
+        paint_toolbar(&mut c, width, hover, autostart_on);
         let mut out = Vec::with_capacity((w * h) as usize);
         for y in 0..h {
             for x in 0..w {
@@ -323,46 +208,25 @@ mod tests {
         out
     }
 
-    fn rgb(p: u32) -> [u8; 3] {
-        [((p >> 16) & 0xFF) as u8, ((p >> 8) & 0xFF) as u8, (p & 0xFF) as u8]
-    }
-
     #[test]
-    fn title_bar_renders_brand_and_buttons_without_touching_middle_band() {
+    fn toolbar_paints_only_the_right_aligned_autostart_and_language_capsules() {
         let width = 800usize;
-        let px = render(800.0, None, false);
-        let at = |x: usize, y: usize| rgb(px[y * width + x]);
-        // 品牌方块在 (14..34, 9..29) 内，应为强调色（偏暗的赤陶）。
-        let brand = at(24, 19);
-        assert!(brand[0] > brand[1] && brand[1] > brand[2], "品牌标记应为暖棕色：{brand:?}");
-        // 留白区域仍是奶油底（标题条不填充任何整条背景）。
-        assert_eq!(at(500, 5), [0xFB, 0xF6, 0xEE]);
-        // 标题文字所在行带上应出现深色像素。
-        let dark = (42..220).any(|x| (2..CAPTION_STRIP_H as usize).any(|y| at(x, y)[0] < 130));
-        assert!(dark, "标题文字应被绘制出来");
-        // 关闭按钮的 X 交叉处一定是图标色。
-        let ccx = 800 - 8 - (CAPTION_BTN_W / 2.0) as usize;
-        let ccy = (CAPTION_STRIP_H / 2.0) as usize;
-        let close_center = at(ccx, ccy);
-        assert!(close_center[0] < 140, "关闭按钮的 X 应落在按钮中心：{close_center:?}");
-    }
-
-    #[test]
-    fn hover_paints_button_backgrounds() {
-        // 关闭按钮左上角的内部点（避开 X 字形本身）。
-        let bx = 800 - 8 - CAPTION_BTN_W as usize + 6;
-        let by = ((CAPTION_STRIP_H - CAPTION_BTN_H) / 2.0) as usize + 3;
-        let idx = by * 800 + bx;
-        let hot = render(800.0, Some(Hit::WinClose), false);
         let cold = render(800.0, None, false);
-        let p = rgb(hot[idx]);
-        assert!(p[0] > 150 && p[0] > p[1] + 60, "关闭按钮悬停应为红色底：{p:?}");
-        assert_eq!(rgb(cold[idx]), [0xFB, 0xF6, 0xEE], "无悬停时按钮不填充底色");
-        // 最小化按钮悬停：应变为带暖灰底、图标更深。
-        let min_idx = by * 800 + 800 - 8 - (CAPTION_BTN_W * 2.5) as usize;
-        let hot_min = render(800.0, Some(Hit::WinMinimize), false);
-        assert_ne!(hot_min[min_idx] & 0x00FF_FFFF, cold[min_idx] & 0x00FF_FFFF, "最小化按钮悬停应有底色");
-        let _ = CAPTION_BTN_H;
+        let hot_lang = render(800.0, Some(Hit::Language), false);
+        assert_ne!(cold, hot_lang, "语言胶囊悬停应重绘自身");
+        let cb = CaptionButtons::new(800.0);
+        let left = cb.autostart.expect("autostart visible").x;
+        let right = cb.language.expect("language visible").right();
+        assert!((right - 784.0).abs() < 0.01, "工具行应贴客户区右缘内缩16px");
+        // 旧品牌、伪标题与窗口按钮区域都保持底色：除两枚胶囊外没有任何墨迹。
+        for y in 0..CAPTION_STRIP_H as usize {
+            for x in 0..width {
+                let outside = (x as f32) < left.floor() || (x as f32) > right.ceil();
+                if outside {
+                    assert_eq!(cold[y * width + x] & 0x00FF_FFFF, BG & 0x00FF_FFFF, "unexpected ink at ({x},{y})");
+                }
+            }
+        }
     }
 
     #[test]
@@ -387,24 +251,22 @@ mod tests {
     }
 
     #[test]
-    fn maximized_and_narrow_widths_paint_without_panic() {
-        for w in [80.0f32, 120.0, 160.0, 800.0] {
-            let px = render(w, Some(Hit::WinMaximize), true);
-            assert!(px.iter().any(|&p| (p & 0x00FF_FFFF) != 0xFBF6EE), "{w}: 应画出品牌/文字/按钮");
+    fn narrow_toolbar_hides_controls_without_painting_ghost_window_buttons() {
+        for w in [40.0f32, 80.0, 120.0, 160.0, 699.0] {
+            let px = render(w, None, true);
+            assert_eq!(px.len(), w as usize * CAPTION_STRIP_H as usize);
+            assert!(px.iter().all(|p| (p & 0x00FF_FFFF) == (BG & 0x00FF_FFFF)), "{w}: 窄工具行不应再画伪标题或按钮");
         }
-        // 极窄：仅有品牌方块的位置，也不应 panic。
-        let px = render(40.0, None, false);
-        assert_eq!(px.len(), 40 * CAPTION_STRIP_H as usize);
     }
 
     #[test]
     fn autostart_toggle_paints_on_off_hover_and_knob_positions() {
         let width = 1280.0f32;
         let w = width as usize;
-        let off = render_with(width, None, false, false);
-        let on = render_with(width, None, false, true);
-        let off_hover = render_with(width, Some(Hit::Autostart), false, false);
-        let on_hover = render_with(width, Some(Hit::Autostart), false, true);
+        let off = render(width, None, false);
+        let on = render(width, None, true);
+        let off_hover = render(width, Some(Hit::Autostart), false);
+        let on_hover = render(width, Some(Hit::Autostart), true);
         assert_ne!(on, off, "on and off must look different");
         assert_ne!(off_hover, off, "hover must repaint the off toggle");
         assert_ne!(on_hover, on, "hover must repaint the on toggle");

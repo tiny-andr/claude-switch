@@ -100,13 +100,12 @@ Linux 只构建 CLI：`cargo build --release --locked --bin ClaudeSwitchCli`，�
 | `src/netcheck.rs` | 用户触发的 Key 检测（最小 `POST /v1/messages`）与模型列表拉取；WinHTTP（Windows）/ ureq（其他平台）。 |
 | `src/instance.rs` | 单写者运行锁：Windows `Local\` 命名互斥体，Linux `flock`；被占用时 CLI 返回 `APP_BUSY`（退出码 3）。 |
 | `src/autostart.rs` | Windows 每用户开机自启开关（`HKCU\...\Run`），注册表是唯一状态来源。 |
-| `src/i18n.rs` | 界面文案表、语言选择、`prefs.json`、按语言估算文本宽度/标题条布局。 |
+| `src/i18n.rs` | 界面文案表、语言选择、`prefs.json`、按语言估算文本宽度/客户区工具行与菜单布局。 |
 | `src/clipboard.rs` | 仅 Windows：用户显式点击「复制已保存 Key」时写剪贴板。 |
 | `src/templates.rs` | 内嵌的 Anthropic Messages 兼容供应商模板（编译期静态数据、运行时零网络）；含拉取过滤与推荐模型兜底清单。 |
 | `src/log.rs` | 脱敏业务日志，写入应用数据目录，超 1 MiB 轮转。 |
-| `src/window_shape.rs` | 无边框玻璃窗的纯几何计算（圆角 SDF、区域多边形、投影），跨平台可测。 |
-| `src/ui.rs` | GUI 控制器：状态机、命中测试、交互、后台线程回收、消息循环；文件很大，改动前先定位对应 `impl UiState` 方法。 |
-| `src/ui/paint.rs`、`glass.rs`、`icons.rs`、`theme.rs` | 自绘引擎 `Canvas`（逻辑像素；GDI+ 矢量 + GDI ClearType）、霜面/圆角玻璃、矢量图标、设计 token。 |
+| `src/ui.rs` | GUI 控制器：状态机、命中测试、交互、后台线程回收、消息循环；顶层为标准 `WS_OVERLAPPEDWINDOW`，标题栏/边框/阴影/圆角及跨屏 DPI 建议由 Windows/DWM 管理，客户区由应用自绘。文件很大，改动前先定位对应 `impl UiState` 方法。 |
+| `src/ui/paint.rs`、`icons.rs`、`theme.rs` | 自绘引擎 `Canvas`（逻辑像素；GDI+ 矢量 + GDI ClearType）、矢量图标、设计 token。 |
 | `src/ui/view.rs` | 纯数据的视图模型 `MainVm`/`EditorVm`、`MainGeometry`/`EditorGeometry`、`Hit`/`Focus` 命中；不调用 Win32，适合单测。 |
 | `src/ui/view_main.rs`、`view_editor.rs`、`view_overlay.rs`、`view_caption.rs`、`view_common.rs` | 各区域绘制。只读视图模型与几何并绘制，不管理状态、不 `present`。 |
 | `tests/cli_acceptance.rs` | 启动真实 `ClaudeSwitchCli` 子进程，在临时沙箱里做黑盒验收（含回环 mock HTTP）。 |
@@ -150,7 +149,7 @@ Linux 只构建 CLI：`cargo build --release --locked --bin ClaudeSwitchCli`，�
 ### GUI 与文案
 
 - GUI 是纯 Win32 原生自绘，不是网页。新增绘制/交互时遵循 `view.rs`（状态与几何的唯一来源，绘制和命中测试共用同一组 rect）→ `view_*.rs`（只画）→ `ui.rs`（控制器/事件）的边界；几何尽量保持为纯函数并加单测。编辑页的 5 个输入框是覆盖在自绘底板上的原生 `EDIT` 子控件，颜色需与绘制底色一致。
-- 视觉 token 在 `src/ui/theme.rs`，设计依据 `docs/ui-design-spec.md`；不要擅自改品牌色、字体层级或无边框玻璃外壳的结构。窗口宽度低至约 1000 逻辑像素仍要可用。
+- 视觉 token 在 `src/ui/theme.rs`，设计依据 `docs/ui-design-spec.md`；不要擅自改品牌色、字体层级或标准原生外壳。顶层窗口只使用系统非客户区和 Per-Monitor V2；缩放因子仅 `dpi/96`，由 `WM_DPICHANGED` 采用系统建议矩形，`WM_SIZE` 只异步失效重绘。不要恢复自绘窗口按钮、`SetWindowRgn` 顶层异形区、第二层 halo 窗口、启动时桌面快照背景或额外舒适缩放系数。编辑页卡片应填满视口、页脚贴底，多出的空间给模型列表与拉取面板。窗口宽度低至约 1000 逻辑像素仍要可用。
 - 界面新增或修改文案时，在 `src/i18n.rs` 的 `TABLE_EN` 和 `TABLE_ZH_CN` 同时添加稳定 key（占位符用 `{name}` 形式）；其余语言表目前为空并回退英文。不要在绘制代码里硬编码只有单一语言的用户可见句子（`view_editor.rs` 中少量沿袭设计稿的固定标签是既有例外，新代码优先走 `t()`/`tf()`/`tnf()`）。
 - CLI 的摘要/错误文案目前以固定中文模板为主，不要把它误当成需要补全多语言的 GUI 表。
 

@@ -1,9 +1,9 @@
 //! 编辑页（「编辑供应商：…」/「新增供应商」）绘制。
 //!
 //! 契约：
-//! - 只画编辑页自身：整窗奶油底与暖色晕光、卡片（含 hero / 标题 / lead）、三节表单的左列说明、
+//! - 只画编辑页自身：整窗奶油底与暖色晕光、卡片（含 hero / eyebrow / 标题）、三节表单的编号标题轨、
 //!   输入框底与焦点环、label / hint、认证下拉框外观、复制按钮、模型目录 aside、footer 的错误 /
-//!   说明 / 取消 / 保存按钮。不调用 `clear` / `present`，不画 topbar / toast / modal
+//!   说明 / 取消 / 保存按钮。解释性段落由标签和页脚单一来源承担，不在 hero/轨道里重复绘制。不调用 `clear` / `present`，不画 topbar / toast / modal
 //!   （由控制器与 overlay 叠加），也不画浏览器式滚动条（原生桌面窗口，滚动由滚轮与
 //!   PageUp/PageDown/Home/End 驱动）。
 //! - 5 个原生 EDIT 子窗口（name / url / models_url / key / models）由控制器按 `EditorGeometry`
@@ -37,12 +37,6 @@ const SECTION_TITLE_KEYS: [&str; 3] = [
     "editor.section2.title",
     "editor.section3.title",
 ];
-const SECTION_DESC_KEYS: [&str; 3] = [
-    "editor.section1.desc",
-    "editor.section2.desc",
-    "editor.section3.desc",
-];
-
 const CARD_RADIUS: f32 = 24.0;
 
 #[inline]
@@ -63,15 +57,6 @@ fn max_lines_for_height(height: f32, line_height: f32) -> usize {
         return 0;
     }
     (((height + 0.5) / line_height).floor().max(0.0)) as usize
-}
-
-/// Hero 引导语的换行宽度：与 `EditorGeometry` 的估行口径一致——
-/// `EDITOR_LEAD_MAX_W.min(hero 内容宽)`。宽屏下封顶在 620px，不被拉成横跨整张卡片的一行；
-/// 窄窗口下退化为 hero 内容宽，继续随窗口收缩。
-fn hero_lead_width(hero: Rect) -> f32 {
-    let pad_x = EDITOR_HERO_PAD_X.max(0.0);
-    let inner_w = (hero.w - pad_x * 2.0).max(0.0);
-    EDITOR_LEAD_MAX_W.min(inner_w)
 }
 
 // ---------------------------------------------------------------------------
@@ -253,8 +238,9 @@ fn paint_hero_copy(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
     // 标题：vm.title（「编辑供应商：xxx」或「新增供应商」），Bold，行高 1.27。
     let title_font = body(g.title_font, Weight::Semibold);
     let title_lh = g.title_font * 1.27;
-    // 标题可用高度到引导语顶部为止；换行超过几何预留时以省略号收尾，不压住引导语。
-    let title_lines = max_lines_for_height(g.lead_y - g.title_y, title_lh);
+    // 标题可用高度到 hero 底部为止；换行超过几何预留时以省略号收尾。
+    // 存储范围由页脚在 Save 旁说明一次，hero 不再重复引导语。
+    let title_lines = max_lines_for_height(hero.bottom() - g.title_y, title_lh);
     c.paragraph(
         &vm.title,
         x,
@@ -264,22 +250,6 @@ fn paint_hero_copy(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
         HERO_TEXT,
         title_lh,
         title_lines,
-    );
-
-    // 引导语：EDITOR_LEAD，13.5px Regular，行高 21.6，surface 78%。
-    // 换行宽度必须与 `EditorGeometry` 估行同源：EDITOR_LEAD_MAX_W.min(内容宽)，
-    // 这样宽屏下不会被拉成横跨整张卡片的一行，行数也与几何预留高度一致。
-    let lead_w = hero_lead_width(hero);
-    let lead_lines = max_lines_for_height(hero.bottom() - g.lead_y, 21.6);
-    c.paragraph(
-        editor_lead(),
-        x,
-        g.lead_y,
-        lead_w,
-        body(13.5, Weight::Regular),
-        on_dark(199),
-        21.6,
-        lead_lines,
     );
 }
 
@@ -662,7 +632,8 @@ fn tracked_width(c: &mut Canvas, s: &str, font: Font, tracking: f32) -> f32 {
 // 三节左列说明
 // ---------------------------------------------------------------------------
 
-/// 左列：section-num 行（14×1 短横线 + Mono 11 Medium 编号）→ h3（17 Bold）→ 描述段落（12.5 Regular）。
+/// 左列：section-num 行（14×1 短横线 + Mono 11 Medium 编号）→ h3（17 Semibold）。
+/// 标题本身已说明该节任务，不再绘制重复的描述段落。
 fn draw_section_head(c: &mut Canvas, head: Rect, index: usize) {
     if index >= SECTION_NUMS.len() || head.w <= 0.0 || head.h <= 0.0 {
         return;
@@ -699,25 +670,7 @@ fn draw_section_head(c: &mut Canvas, head: Rect, index: usize) {
         VAlign::Middle,
     );
 
-    // h3 下 margin-top 5：12.5px Regular / 行高 20.625 / muted，按传入的 head.w 自动换行
-    //（左列宽度由几何决定；h3 与编号行同样只依赖 head 的位置与宽度）。
-    //
-    // 这里必须画完整段落，不能按 head.h 截断：几何用平均字宽估算行数，12.5px 中文在
-    // 184px 左列里实际会占 3 行（61.875px），而 head.h 只预留 2 行（41.25px）。左列下方
-    // 没有别的绘制，section 的高度由右侧字段列决定（各目标尺寸下都远高于 3 行说明），
-    // 因此多出的这一行仍落在本节空白内，不会碰到下一节分隔线。
-    let p_y = h3_y + 23.8 + 5.0;
-    c.paragraph(
-        t(SECTION_DESC_KEYS[index]),
-        head.x,
-        p_y,
-        head.w,
-        body(12.5, Weight::Regular),
-        MUTED,
-        20.625,
-        usize::MAX,
-    );
-}
+    }
 
 // ---------------------------------------------------------------------------
 // 表单字段
@@ -781,7 +734,7 @@ fn paint_fields(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
     // ---- 01 连接信息 ----
     draw_field_label(c, g.name_label, t("editor.label.name"));
     draw_input_frame(c, g.name, INPUT_RADIUS, focus == Some(Focus::EditName));
-    draw_hint(c, g.name_hint, t("editor.name.hint"), MUTED);
+    // 名称字段没有额外 hint：标签与示例占位已足够说明，存储范围见页脚。
 
     draw_field_label(c, g.url_label, t("field.base_url"));
     draw_input_frame(c, g.url, INPUT_RADIUS, focus == Some(Focus::EditUrl));
@@ -1271,7 +1224,8 @@ mod tests {
             auth_index: 0,
             key_hint: "留空保留现有 Key".into(),
             fetch_label: "拉取模型列表".into(),
-            fetch_status: "点击按钮后，才会按当前连接信息请求模型目录。".into(),
+            // 空闲编辑页不显示状态；状态只在拉取开始或返回结果后出现。
+            fetch_status: String::new(),
             fetch_tone: Tone::Neutral,
             editing: true,
             enabled: EnabledVm::all_enabled(),
@@ -1302,12 +1256,12 @@ mod tests {
             assert!((g.hero.x - g.card.x).abs() < 0.01, "{w}×{h}: hero 必须与卡片左缘对齐");
             assert!((g.hero.w - g.card.w).abs() < 0.01, "{w}×{h}: hero 必须与卡片同宽");
             assert!((g.hero.right() - g.card.right()).abs() < 0.01);
-            // 内容（左列说明 + 字段区）始终在卡片 32px 内边距以内，不横向溢出。
-            assert!(g.s1_head.x >= g.card.x + 32.0 - 0.01, "{w}×{h}: s1_head 越过左侧内边距");
-            assert!(g.s1_fields.x >= g.s1_head.right() - 0.01, "{w}×{h}: 字段区压住左列说明");
-            assert!(g.s1_fields.right() <= g.card.right() - 32.0 + 0.01, "{w}×{h}: 字段区越过右侧内边距");
-            assert!(g.s2_fields.right() <= g.card.right() - 32.0 + 0.01);
-            assert!(g.s3_fields.right() <= g.card.right() - 32.0 + 0.01);
+            // 内容（编号标题轨 + 字段区）始终在卡片 24px 内边距以内，不横向溢出。
+            assert!(g.s1_head.x >= g.card.x + EDITOR_HERO_PAD_X - 0.01, "{w}×{h}: s1_head 越过左侧内边距");
+            assert!((g.s1_fields.x - (g.s1_head.right() + SECTION_GAP)).abs() < 0.01, "{w}×{h}: 字段区与标题轨间距不符");
+            assert!(g.s1_fields.right() <= g.card.right() - EDITOR_BODY_PAD_X + 0.01, "{w}×{h}: 字段区越过右侧内边距");
+            assert!(g.s2_fields.right() <= g.card.right() - EDITOR_BODY_PAD_X + 0.01);
+            assert!(g.s3_fields.right() <= g.card.right() - EDITOR_BODY_PAD_X + 0.01);
             // 三节内的字段都落在各自 fields 列内（没有旧固定宽度残留导致的越界）。
             assert!(g.name.x >= g.s1_fields.x - 0.01 && g.url.right() <= g.s1_fields.right() + 0.01);
             assert!(g.models_url.right() <= g.s1_fields.right() + 0.01);
@@ -1315,8 +1269,11 @@ mod tests {
             assert!(g.models.right() <= g.s3_fields.right() + 0.01);
             assert!(g.fetch_aside.right() <= g.s3_fields.right() + 0.01);
             // footer 的按钮不越出卡片右侧内边距。
-            assert!(g.save_btn.right() <= g.card.right() - 32.0 + 0.01, "{w}×{h}: 保存按钮越界");
-            assert!(g.cancel_btn.x >= g.card.x + 32.0 - 0.01);
+            assert!(g.save_btn.right() <= g.card.right() - EDITOR_BODY_PAD_X + 0.01, "{w}×{h}: 保存按钮越界");
+            assert!(g.cancel_btn.x >= g.card.x + EDITOR_BODY_PAD_X - 0.01);
+            assert!((g.name.h - INPUT_H).abs() < 0.01 && (g.auth.h - INPUT_H).abs() < 0.01);
+            assert!((g.fetch_btn.h - control::BUTTON).abs() < 0.01);
+            assert!((g.save_btn.h - control::BUTTON_PRIMARY).abs() < 0.01 && (g.cancel_btn.h - control::BUTTON).abs() < 0.01);
         }
     }
 
@@ -1334,9 +1291,9 @@ mod tests {
         assert!(g_wide.models_url.w > g_narrow.models_url.w + 300.0);
         assert!(g_wide.models.w > g_narrow.models.w + 300.0);
         assert!(g_wide.fetch_aside.w > g_narrow.fetch_aside.w);
-        // 左列说明保持设计宽度，不随窗口被拉伸。
+        // 编号标题轨保持固定宽度，不随窗口被拉伸。
         assert!((g_wide.s1_head.w - g_narrow.s1_head.w).abs() < 0.01);
-        assert!((g_wide.s1_head.w - 184.0).abs() < 0.01);
+        assert!((g_wide.s1_head.w - SECTION_HEAD_W).abs() < 0.01);
         // 窄窗下字段列仍为正宽，未折叠成负值。
         let g_small = EditorGeometry::new(960.0, 700.0, &vm, 0.0);
         assert!(g_small.url.w > 100.0 && g_small.models.w > 100.0 && g_small.fetch_aside.w >= 200.0);
@@ -1344,25 +1301,21 @@ mod tests {
     }
 
     #[test]
-    fn lead_copy_is_capped_and_tracks_available_width() {
+    fn compact_hero_and_rails_omit_repeated_explanations() {
         let vm = sample_vm();
-        for w in [960.0f32, 1252.0, 1920.0, 3840.0] {
-            let g = EditorGeometry::new(w, 1040.0, &vm, 0.0);
-            let lead_w = hero_lead_width(g.hero);
-            let expected = EDITOR_LEAD_MAX_W.min(g.hero.w - EDITOR_HERO_PAD_X * 2.0);
-            assert!((lead_w - expected).abs() < 0.01, "{w}: lead_w={lead_w} expected={expected}");
-            // 宽屏（≥1920）下引导语宽度不超过 hero 的一半，不横跨整张卡片。
-            if w >= 1920.0 {
-                assert!(lead_w <= g.hero.w * 0.5 + 0.01, "{w}: lead 过宽 {lead_w} / hero {}", g.hero.w);
+        for w in [1000.0f32, 1252.0, 1920.0, 3840.0] {
+            let g = EditorGeometry::new(w, 920.0, &vm, 0.0);
+            let title_lh = g.title_font * 1.27;
+            assert!(g.title_y + title_lh <= g.hero.bottom() + 0.01, "{w}: 单行标题应完整落在 Hero 内");
+            // 删除引导段后 Hero 只含 eyebrow、标题和上下留白，不再为额外段落预留高度。
+            assert_eq!(g.eyebrow_y, g.hero.y + 12.0);
+            assert!(g.title_y - g.eyebrow_y <= 17.5 + 6.0 + 0.01);
+            assert!(g.hero.h < 100.0, "{w}: hero.h={}", g.hero.h);
+            for head in [g.s1_head, g.s2_head, g.s3_head] {
+                assert!((head.w - SECTION_HEAD_W).abs() < 0.01);
+                assert!((head.h - (20.5 + 17.0 * 1.4)).abs() < 0.01, "轨道只容纳编号行和 h3");
             }
-            // 任何宽度下都不超出 hero 的文字内容区。
-            assert!(lead_w <= g.hero.w - EDITOR_HERO_PAD_X * 2.0 + 0.01);
         }
-        // 窄于封顶值 + 两侧留白时，换行宽度退化为 hero 内容宽，与几何估行一致。
-        let tiny = Rect::new(16.0, 0.0, 500.0, 160.0);
-        let expected = 500.0 - EDITOR_HERO_PAD_X * 2.0;
-        assert!((hero_lead_width(tiny) - expected).abs() < 0.01);
-        assert!(hero_lead_width(tiny) < EDITOR_LEAD_MAX_W);
     }
 
     #[test]
@@ -1520,9 +1473,9 @@ mod tests {
 
     #[test]
     fn default_copy_is_not_truncated_and_stays_within_its_layout() {
-        // 带 max_lines 保护的自绘段落用真实 GDI 测量确认正常文案在三个目标尺寸下没有被
-        // 几何低估而提前出现省略号（测量高度 <= 几何预留高度）；左列三节说明不截断，
-        // 另行确认其完整高度仍落在各自 section 内、不碰下一节。
+        // 带 max_lines 保护的自绘段落用真实 GDI 测量确认正常文案在各目标尺寸下没有被
+        // 几何低估而提前出现省略号（测量高度 <= 几何预留高度）。Hero 引导语、轨道说明、
+        // 名称 hint 与空闲状态已移除，其余可见说明仍逐项测量。
         let mut issues: Vec<String> = Vec::new();
         for (w, h) in [(1000.0f32, 720.0f32), (1252.0, 920.0), (1920.0, 1040.0), (960.0, 700.0)] {
             let vm = sample_vm();
@@ -1535,45 +1488,22 @@ mod tests {
                 body(g.title_font, Weight::Semibold),
                 title_lh,
             );
-            if title_need > g.lead_y - g.title_y + 0.01 {
+            let title_avail = g.hero.bottom() - g.title_y;
+            if title_need > title_avail + 0.01 {
                 issues.push(format!(
-                    "{w}×{h}: 标题需要 {title_need}，几何只预留 {}",
-                    g.lead_y - g.title_y
+                    "{w}×{h}: 标题需要 {title_need}，可用 {title_avail}"
                 ));
             }
-            let lead_need = c.measure_paragraph(
-                editor_lead(),
-                hero_lead_width(g.hero),
-                body(13.5, Weight::Regular),
-                21.6,
-            );
-            if lead_need > g.hero.bottom() - g.lead_y + 0.01 {
-                issues.push(format!(
-                    "{w}×{h}: 引导语需要 {lead_need}，几何只预留 {}",
-                    g.hero.bottom() - g.lead_y
-                ));
-            }
-            for (i, (head, sec)) in [g.s1_head, g.s2_head, g.s3_head]
+            for (head, title) in [g.s1_head, g.s2_head, g.s3_head]
                 .into_iter()
-                .zip([g.sec1, g.sec2, g.sec3])
-                .enumerate()
+                .zip(["editor.section1.title", "editor.section2.title", "editor.section3.title"])
             {
-                let need = c.measure_paragraph(
-                    t(SECTION_DESC_KEYS[i]),
-                    head.w,
-                    body(12.5, Weight::Regular),
-                    20.625,
-                );
-                let p_y = head.y + 20.5 + 23.8 + 5.0;
-                assert!(
-                    p_y + need <= sec.bottom() + 0.01,
-                    "{w}×{h}: 第 {} 节说明完整高度 {need} 溢出 section（余量 {}）",
-                    i + 1,
-                    sec.bottom() - p_y
-                );
+                let need = c.measure_paragraph(t(title), head.w, body(17.0, Weight::Semibold), 23.8);
+                if head.y + 20.5 + need > head.bottom() + 0.01 {
+                    issues.push(format!("{w}×{h}: {title} 超出编号标题轨"));
+                }
             }
             for (name, r, text) in [
-                ("name_hint", g.name_hint, t("editor.name.hint")),
                 ("url_hint", g.url_hint, t("editor.url.hint")),
                 ("models_url_hint", g.models_url_hint, t("editor.models_url.hint")),
                 ("key_hint", g.key_hint, vm.key_hint.as_str()),
@@ -1583,6 +1513,7 @@ mod tests {
                     issues.push(format!("{w}×{h}: {name} 需要 {need}，预留 {}", r.h));
                 }
             }
+            assert!(g.fetch_status.is_none(), "{w}×{h}: 空闲时不应绘制状态块");
             if let Some(sr) = g.fetch_status {
                 let need = c.measure_paragraph(
                     &vm.fetch_status,
@@ -1623,6 +1554,173 @@ mod tests {
             }
         }
         assert!(issues.is_empty(), "真实 GDI 测量超出几何预留：\n{}", issues.join("\n"));
+    }
+
+    fn localized_compact_editor_vm(lang: claude_switch::i18n::Lang, editing: bool) -> EditorVm {
+        use claude_switch::i18n::{interpolate, t_for};
+        let title_key = if editing { "editor.title.edit" } else { "editor.title.new" };
+        let title = interpolate(
+            t_for(lang, title_key),
+            &[("name", if lang == claude_switch::i18n::Lang::En { "Main workspace" } else { "主力工作台" })],
+        );
+        let fetch_caption = if editing {
+            interpolate(t_for(lang, "editor.fetch_caption.editing"), &[("token", "https://api.example.com/anthropic")])
+        } else {
+            interpolate(t_for(lang, "editor.fetch_caption.new"), &[("token", "{Base URL}")])
+        };
+        EditorVm {
+            title,
+            auth_index: 0,
+            key_hint: t_for(lang, if editing { "editor.key_hint.existing" } else { "editor.key_hint.new" }).into(),
+            fetch_label: t_for(lang, "editor.fetch_models").into(),
+            fetch_status: String::new(),
+            fetch_tone: Tone::Neutral,
+            fetch_caption,
+            template_enabled: !editing,
+            editing,
+            enabled: EnabledVm::all_enabled(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn real_gdi_compact_editor_copy_fits_without_ellipsis_in_en_and_zh() {
+        use claude_switch::i18n::{self, Lang};
+        let mut issues = Vec::new();
+        for lang in [Lang::En, Lang::ZhCn] {
+            // 仅在本测试线程覆盖 Body 字体族与文案，再用真实 GDI+ 离屏绘制/测量。
+            // 不改进程全局语言，避免并行测试读到临时切换后的语言。
+            i18n::with_lang(lang, || {
+            for editing in [false, true] {
+                let mut vm = localized_compact_editor_vm(lang, editing);
+                for error in [None, Some(i18n::t_for(lang, "editor.error.key_required"))] {
+                    vm.edit_error = error.map(str::to_string);
+                    for (w, h) in [(1000.0f32, 720.0f32), (1252.0, 920.0), (1920.0, 1040.0)] {
+                        let (natural, _) = EditorGeometry::layout(w, h, &vm, 0.0, EditorLineLimits::HARD);
+                        if natural.max_scroll > 0.0 {
+                            issues.push(format!("{lang:?} editing={editing} error={} {w}×{h}: 自然排版需要额外 {:.2}px", vm.edit_error.is_some(), natural.max_scroll));
+                        }
+                        let g = paint_offscreen(w, h, 1.0, &vm, 0.0);
+                        assert_eq!(g.max_scroll, 0.0);
+                        let mut c = Canvas::new(w as i32, h as i32, 1.0);
+                        let inner_w = g.hero.w - EDITOR_HERO_PAD_X * 2.0;
+                        let title_lh = g.title_font * 1.27;
+                        let title_w = c.text_width(&vm.title, body(g.title_font, Weight::Semibold));
+                        if !editing && title_w > g.tpl_select.x - (g.hero.x + EDITOR_HERO_PAD_X) - space::S24 + 0.01 {
+                            issues.push(format!("{lang:?} {w}×{h}: 标题 ({title_w:.1}) 与模板触发器碰撞"));
+                        }
+                        let title_need = c.measure_paragraph(&vm.title, inner_w, body(g.title_font, Weight::Semibold), title_lh);
+                        if title_need > g.hero.bottom() - g.title_y + 0.01 {
+                            issues.push(format!("{lang:?} editing={editing} {w}×{h}: 标题需要 {title_need:.2} > {}", g.hero.bottom() - g.title_y));
+                        }
+                        // 标题需要的高度已包含行距；几何只在其后追加底部留白，不超过即不被截断。
+                        for (name, r, text) in [
+                            ("url_hint", g.url_hint, t("editor.url.hint")),
+                            ("models_url_hint", g.models_url_hint, t("editor.models_url.hint")),
+                            ("key_hint", g.key_hint, vm.key_hint.as_str()),
+                        ] {
+                            let need = c.measure_paragraph(text, r.w, body(12.0, Weight::Regular), 18.6);
+                            if need > r.h + 0.01 {
+                                issues.push(format!("{lang:?} editing={editing} {w}×{h}: {name} 实际需要 {need:.2}，几何 {}，会省略", r.h));
+                            }
+                        }
+                        let cap_need = c.measure_paragraph(fetch_caption_text(&vm), g.aside_caption.w, body(11.5, Weight::Regular), 17.825);
+                        if cap_need > g.aside_caption.h + 0.01 {
+                            issues.push(format!("{lang:?} editing={editing} {w}×{h}: fetch caption 需要 {cap_need:.2}，几何 {}", g.aside_caption.h));
+                        }
+                        let note_need = c.measure_paragraph(editor_note(), g.note.w - 21.0, body(12.0, Weight::Regular), 19.2);
+                        if note_need > g.note.h + 0.01 {
+                            issues.push(format!("{lang:?} {w}×{h}: footer note 需要 {note_need:.2}，几何 {}", g.note.h));
+                        }
+                        if let Some(err) = vm.edit_error.as_deref() {
+                            let er = g.error.expect("校验错误必须可见");
+                            let need = c.measure_paragraph(err, er.w - 24.0, body(13.0, Weight::Medium), 20.15);
+                            if need > er.h + 0.01 {
+                                issues.push(format!("{lang:?} editing={editing} {w}×{h}: 必填错误需要 {need:.2}，几何 {}", er.h));
+                            }
+                        }
+                    }
+                }
+            }
+            });
+        }
+        assert!(issues.is_empty(), "真实 GDI 紧凑编辑页截断/溢出：\n{}", issues.join("\n"));
+    }
+
+    #[test]
+    fn dynamic_fetch_states_fit_naturally_and_measure_within_geometry_at_minimum_size() {
+        use claude_switch::i18n::{self, Lang, interpolate, t_for};
+        let summary_ok = "已拉取 24 个模型（1 页，HTTP 200，312 ms）";
+        let summary_empty = "接口调用成功，但未返回任何模型（HTTP 200，312 ms）";
+        let summary_timeout = "拉取超时：在限定时间内未完成模型列表拉取，请检查网络或稍后重试（312 ms）";
+        let mut issues = Vec::new();
+        for lang in [Lang::En, Lang::ZhCn] {
+            i18n::with_lang(lang, || {
+            for editing in [false, true] {
+                let mut states: Vec<(&str, Option<String>, String, Tone)> = vec![
+                    ("running", None, t_for(lang, "editor.fetch_running").to_string(), Tone::Info),
+                    ("success", None, interpolate(t_for(lang, "editor.fetch_success"), &[("summary", summary_ok)]), Tone::Success),
+                    ("empty", None, interpolate(t_for(lang, "editor.fetch_empty"), &[("summary", summary_empty)]), Tone::Warning),
+                    ("failed", None, interpolate(t_for(lang, "editor.fetch_failed"), &[("summary", summary_timeout)]), Tone::Error),
+                ];
+                if !editing {
+                    // 模板筛选只作用于新增草稿；部分支持模板失败后还同时显示「填入推荐模型」。
+                    states.push(("filtered", None, interpolate(t_for(lang, "editor.fetch_success_filtered"), &[("summary", summary_ok), ("kept", "18"), ("total", "24")]), Tone::Success));
+                    states.push(("no_confirmed", Some(t_for(lang, "editor.use_suggested_models").replace("{n}", "12")), interpolate(t_for(lang, "editor.fetch_no_confirmed"), &[("summary", summary_ok), ("total", "24")]), Tone::Warning));
+                }
+                for (state, suggested, status, tone) in states {
+                    let mut vm = localized_compact_editor_vm(lang, editing);
+                    vm.fetching = state == "running";
+                    vm.fetch_status = status;
+                    vm.fetch_tone = tone;
+                    vm.suggested_models_label = suggested;
+                    for (w, h) in [(1000.0f32, 720.0f32), (1252.0, 920.0), (1920.0, 1040.0)] {
+                        let (natural, _) = EditorGeometry::layout(w, h, &vm, 0.0, EditorLineLimits::HARD);
+                        let g = EditorGeometry::new(w, h, &vm, 0.0);
+                        let room = ((h - 720.0) / 160.0).clamp(0.0, 1.0);
+                        let floor = 140.0 + (TEXTAREA_H - 140.0) * room;
+                        if natural.max_scroll > 0.0 {
+                            issues.push(format!("{lang:?} editing={editing} {state} {w}×{h}: 自然排版溢出 {:.2}px", natural.max_scroll));
+                        }
+                        if g.card != natural.card {
+                            issues.push(format!("{lang:?} editing={editing} {state} {w}×{h}: 自动截短被触发"));
+                        }
+                        if g.models.h < floor - 0.01 {
+                            issues.push(format!("{lang:?} editing={editing} {state} {w}×{h}: 文本域 {} 低于下限 {floor}", g.models.h));
+                        }
+                        paint_offscreen(w, h, 1.0, &vm, 0.0);
+                        let mut c = Canvas::new(w as i32, h as i32, 1.0);
+                        let sr = g.fetch_status.expect("活动状态应有可见 rect");
+                        let need = c.measure_paragraph(&vm.fetch_status, sr.w - 24.0, body(13.0, Weight::Regular), 21.84);
+                        if need > sr.h + 0.01 {
+                            issues.push(format!("{lang:?} editing={editing} {state} {w}×{h}: 实际状态需要 {need:.2}px ≈{:.1} 行，几何仅 {}px ({:.1} 行)", need / 21.84, sr.h, sr.h / 21.84));
+                        }
+                        if g.card.bottom() > h + 0.01 || g.footer.bottom() > h {
+                            issues.push(format!("{lang:?} editing={editing} {state} {w}×{h}: 底边溢出 card={} footer={}", g.card.bottom(), g.footer.bottom()));
+                        }
+                        // 模板兜底按钮占用底部槽位时不再绘制 caption；其余状态用真实 GDI 测量说明是否完整。
+                        if g.suggested_btn.is_none() {
+                            let cap = c.measure_paragraph(fetch_caption_text(&vm), g.aside_caption.w, body(11.5, Weight::Regular), 17.825);
+                            if cap > g.aside_caption.h + 0.01 {
+                                issues.push(format!("{lang:?} editing={editing} {state} {w}×{h}: 底部说明需要 {cap:.2}px，几何仅 {}px", g.aside_caption.h));
+                            }
+                        }
+                        if w == 1000.0 && h == 720.0 && lang == Lang::En && !editing && state == "no_confirmed" {
+                            // 最紧正常状态：真实 GDI 和保守估行均已覆盖，自然排版无需触发截断保护。
+                            assert!((natural.content_height - 707.93).abs() < 0.03, "worst natural bottom={}", natural.content_height);
+                            assert!(720.0 - natural.content_height >= 12.0);
+                            // 视口填充：自然内容没有变高，但卡片铺到视口底部，多出的高度交给文本域，
+                            // footer 因而固定在底部而不是跟着内容悬在上方。
+                            assert!((g.card.bottom() - (720.0 - PAGE_TOP)).abs() < 0.03);
+                            assert!(g.models.h >= floor - 0.01);
+                            assert!(sr.h >= 6.0 * 21.84 - 0.01);
+                        }
+                    }
+                }
+            }
+            });
+        }
+        assert!(issues.is_empty(), "动态拉取状态的几何/GDI 检查失败：\n{}", issues.join("\n"));
     }
 
     // ---- 供应商模板：Hero 触发器的几何/命中、分组下拉布局与离屏绘制 ----
@@ -1729,7 +1827,7 @@ mod tests {
     }
 
     #[test]
-    fn template_trigger_sits_in_hero_right_without_overlapping_lead() {
+    fn template_trigger_sits_in_hero_right_without_overlapping_title() {
         for (w, h) in [(1252.0f32, 920.0f32), (1920.0, 1040.0), (1000.0, 720.0)] {
             let mut vm = sample_vm();
             vm.editing = false;
@@ -1738,12 +1836,12 @@ mod tests {
             let g = EditorGeometry::new(w, h, &vm, 0.0);
             let r = g.tpl_select;
             assert!((240.0..=340.0).contains(&r.w));
-            assert!((r.h - 44.0).abs() < 0.01);
+            assert!((r.h - INPUT_H).abs() < 0.01);
             assert!(r.y >= g.hero.y && r.bottom() <= g.hero.bottom(), "{w}×{h}: 触发器超出 Hero");
             assert!((r.right() - (g.card.right() - EDITOR_BODY_PAD_X)).abs() < 0.01, "{w}×{h}: 右缘未对齐输入区");
             assert!(
-                r.x >= g.hero.x + EDITOR_HERO_PAD_X + hero_lead_width(g.hero) + 24.0 - 0.01,
-                "{w}×{h}: 触发器侵入左侧引导语区域"
+                r.x >= g.hero.x + EDITOR_HERO_PAD_X + EDITOR_TITLE_MAX_W + space::S24 - 0.01,
+                "{w}×{h}: 触发器侵入左侧标题保留区域"
             );
             assert_eq!(g.hit(r.x + r.w / 2.0, r.y + r.h / 2.0, &vm), Some(Hit::TemplateSelect));
             // 编辑已有供应商：同一块 Hero 位置不再响应，也不绘制。

@@ -12,6 +12,7 @@
 //! - Preferences live in `prefs.json` next to the vault (`state.dat`), never inside
 //!   the vault and never exported/imported.
 
+use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -164,7 +165,23 @@ pub fn body_font_family(lang: Lang) -> &'static str {
 
 static CURRENT_LANG: AtomicU8 = AtomicU8::new(Lang::En as u8);
 
+thread_local! {
+    /// 当前线程临时的语言覆盖；只由 [`with_lang`] 的 RAII 守卫写入，不改变其他线程。
+    static SCOPED_LANG: Cell<Option<Lang>> = const { Cell::new(None) };
+}
+
+struct ScopedLangRestore(Option<Lang>);
+
+impl Drop for ScopedLangRestore {
+    fn drop(&mut self) {
+        SCOPED_LANG.with(|scope| scope.set(self.0));
+    }
+}
+
 pub fn current_lang() -> Lang {
+    if let Some(lang) = SCOPED_LANG.with(Cell::get) {
+        return lang;
+    }
     match CURRENT_LANG.load(Ordering::SeqCst) {
         1 => Lang::ZhCn,
         2 => Lang::Es,
@@ -178,6 +195,15 @@ pub fn current_lang() -> Lang {
 
 pub fn set_lang(lang: Lang) {
     CURRENT_LANG.store(lang as u8, Ordering::SeqCst);
+}
+
+/// 仅在当前线程、本次调用期间把活动语言覆盖为 `lang`，返回或 panic 时都会恢复。
+/// 用于按显式语言渲染/测量（例如 GDI 对中英文的真实字宽检查），不会像 [`set_lang`]
+/// 那样改变全进程的活动语言；界面切语言仍须调用 [`set_lang`] 触发整窗刷新。
+pub fn with_lang<R>(lang: Lang, render: impl FnOnce() -> R) -> R {
+    let previous = SCOPED_LANG.with(|scope| scope.replace(Some(lang)));
+    let _restore = ScopedLangRestore(previous);
+    render()
 }
 
 // ---------------------------------------------------------------------------
@@ -380,7 +406,7 @@ pub const TABLE_EN: &[(&str, &str)] = &[
     ("status.check_result", "{summary} ({provider} / {model})"),
     (
         "status.check_idle",
-        "Key check: not run yet. Select a provider and model, then click \"Test selected key\".",
+        "Key check: not run yet.",
     ),
     (
         "status.last_switch",
@@ -388,23 +414,23 @@ pub const TABLE_EN: &[(&str, &str)] = &[
     ),
     (
         "status.last_switch_none",
-        "Last switch: none (nothing to undo)",
+        "Last switch: none",
     ),
     (
         "status.guard_idle_no_process",
-        "Running Claude sessions: idle (no running Claude session detected)",
+        "Claude sessions: none running · safe to switch",
     ),
     (
         "status.guard_idle_sessions.one",
-        "Running Claude sessions: idle ({n} session not replying, PID {pids}); safe to switch or undo.",
+        "Claude sessions: idle ({n} not replying, PID {pids}) · safe to switch or undo.",
     ),
     (
         "status.guard_idle_sessions.other",
-        "Running Claude sessions: idle ({n} sessions not replying, PID {pids}); safe to switch or undo.",
+        "Claude sessions: idle ({n} not replying, PID {pids}) · safe to switch or undo.",
     ),
     (
         "status.guard_busy_sessions",
-        "Running Claude sessions: replying/busy (PID {pids}); wait for the current reply to finish before switching or undoing.",
+        "Claude sessions: busy (PID {pids}) · finish or interrupt the reply before switching or undoing.",
     ),
     (
         "status.guard_unknown_process",
@@ -412,14 +438,10 @@ pub const TABLE_EN: &[(&str, &str)] = &[
     ),
     (
         "status.guard_unknown_detail",
-        "Running Claude sessions: unable to confirm idle ({detail}); switching and undo will be refused.",
+        "Claude sessions: idle unconfirmed ({detail}) · switching and undo blocked.",
     ),
     // Main page
     ("main.title", "Providers & Models"),
-    (
-        "main.subtitle",
-        "Choose a provider and model, then test or apply to Claude.",
-    ),
     ("main.providers_header", "Providers"),
     ("main.providers_count.one", "{n} provider"),
     ("main.providers_count.other", "{n} providers"),
@@ -428,7 +450,6 @@ pub const TABLE_EN: &[(&str, &str)] = &[
         "main.empty_providers_body",
         "Click \"Add provider\"\nto create your first provider.",
     ),
-    ("main.double_click_hint", "Double-click to edit"),
     ("main.models_header", "Models"),
     ("main.models_count.one", "{n} model"),
     ("main.models_count.other", "{n} models"),
@@ -449,7 +470,6 @@ pub const TABLE_EN: &[(&str, &str)] = &[
         "Click \"Add provider\" to get started.",
     ),
     ("details.provider_id", "Provider ID · {id}"),
-    ("details.label.name", "Name"),
     ("details.openai_compatible", "OpenAI-compatible"),
     (
         "details.models_url_unset",
@@ -473,18 +493,6 @@ pub const TABLE_EN: &[(&str, &str)] = &[
     ("editor.section1.title", "Connection"),
     ("editor.section2.title", "Credentials"),
     ("editor.section3.title", "Model catalog"),
-    (
-        "editor.section1.desc",
-        "Give the provider a name and enter the compatible endpoint that Claude Code will use.",
-    ),
-    (
-        "editor.section2.desc",
-        "Choose an authentication mode and enter the matching credentials according to the provider's Anthropic-compatible docs.",
-    ),
-    (
-        "editor.section3.desc",
-        "Maintain the list manually or fetch it from the provider's API. The first model becomes this provider's default.",
-    ),
     ("editor.label.name", "Provider name"),
     (
         "editor.label.models_url",
@@ -497,48 +505,36 @@ pub const TABLE_EN: &[(&str, &str)] = &[
     ("auth.bearer", "Bearer auth (AUTH_TOKEN)"),
     ("auth.api_key", "API Key auth (x-api-key)"),
     (
-        "editor.name.hint",
-        "Used to distinguish providers; stored locally only.",
-    ),
-    (
         "editor.url.hint",
         "Do not end with /v1; Claude Code appends /v1/messages.",
     ),
     (
         "editor.models_url.hint",
-        "Can be a base URL (e.g. https://api.minimax.cn/v1) or a full /v1/models URL; used only by this tool to fetch the model catalog, never written to Claude configuration.",
-    ),
-    (
-        "editor.lead",
-        "Update connection info and model catalog. Saving only writes to this tool's provider library and never changes Claude configuration.",
+        "Base URL or full /v1/models URL; only used here to fetch models, never written to Claude config.",
     ),
     (
         "editor.note",
-        "Fetched results only fill the editor fields; saving only updates this tool's provider library and never changes Claude configuration.",
+        "Saves to this tool's provider library only — Claude config is unchanged.",
     ),
     (
         "editor.fetch_caption_default",
         "Reads at most 1 MiB per response and waits up to 15 seconds.",
     ),
     (
-        "editor.fetch_idle",
-        "Click the button to request the model catalog using the current connection info.",
-    ),
-    (
         "editor.fetch_caption_custom",
-        "Custom models URL set: will request /models under that URL.",
+        "Custom models URL: requests /models under it.",
     ),
     (
         "editor.fetch_caption.editing",
-        "Using main Base URL: will request {token}/v1/models, paging up to 20 pages automatically.",
+        "Uses main Base URL: {token}/v1/models (up to 20 pages).",
     ),
     (
         "editor.fetch_caption.new",
-        "When no models URL is set, requests {token}/v1/models by default.",
+        "If empty, requests {token}/v1/models.",
     ),
     (
         "editor.key_hint.new",
-        "Required: paste your API key. The field is masked and never shows plain text.",
+        "Required · input is masked.",
     ),
     (
         "editor.key_hint.existing",
@@ -554,21 +550,12 @@ pub const TABLE_EN: &[(&str, &str)] = &[
     ("ph.name", "e.g. Main workspace"),
     ("ph.url", "https://api.example.com/anthropic"),
     (
-        "ph.models_url",
-        "Leave blank to use /v1/models from the main Base URL",
-    ),
-    ("ph.key", "Paste API Key or Token"),
-    (
         "ph.models",
         "claude-opus-5-5\r\nclaude-sonnet-5-5\r\nclaude-haiku-5-5",
     ),
     ("editor.fetch_cancelling", "Cancelling…"),
     ("editor.fetch_cancel", "Cancel fetch"),
     ("editor.fetch_models", "Fetch models"),
-    (
-        "editor.fetch_cancelling_wait",
-        "Cancelling fetch, please wait…",
-    ),
     (
         "editor.fetch_missing_provider",
         "Could not fetch: this provider no longer exists.",
@@ -580,7 +567,7 @@ pub const TABLE_EN: &[(&str, &str)] = &[
     ),
     (
         "editor.fetch_running",
-        "Fetching model list… (up to 15 seconds; you can click \"Cancel fetch\"; fields and save are temporarily locked)",
+        "Fetching models… up to 15 s. Inputs and Save are locked.",
     ),
     (
         "editor.fetch_spawn_failed",
@@ -588,19 +575,19 @@ pub const TABLE_EN: &[(&str, &str)] = &[
     ),
     (
         "editor.fetch_success",
-        "{summary} replaced the model list on the left; it is written to the provider library only after you click \"Save provider\".",
+        "{summary} Save provider to keep this list.",
     ),
     (
         "editor.fetch_empty",
-        "{summary} The list on the left was not changed; retry later or continue editing manually.",
+        "{summary} Models unchanged. Retry later or enter them manually.",
     ),
     (
         "editor.fetch_cancelled",
-        "{summary} The list on the left was not changed.",
+        "{summary} Models unchanged.",
     ),
     (
         "editor.fetch_failed",
-        "{summary} The list on the left was not changed; adjust and retry or continue editing manually.",
+        "{summary} Models unchanged. Adjust and retry, or edit manually.",
     ),
     ("editor.template.placeholder", "Start from a template…"),
     ("editor.template.group.vendor", "MODEL PROVIDERS"),
@@ -613,11 +600,11 @@ pub const TABLE_EN: &[(&str, &str)] = &[
     ),
     (
         "editor.fetch_success_filtered",
-        "{summary} Kept {kept} of {total} models that this template confirms support Anthropic Messages; they replaced the list on the left. Review them, then click “Save provider”.",
+        "{summary} Kept {kept}/{total} models confirmed for Anthropic Messages. Review, then Save provider.",
     ),
     (
         "editor.fetch_no_confirmed",
-        "{summary} None of the {total} fetched models is confirmed by this template to support Anthropic Messages, so the list on the left was not changed. Use the suggested models or edit manually.",
+        "{summary} This template confirms 0 of {total} models for Anthropic Messages. Models unchanged; use suggested or edit manually.",
     ),
     ("modal.template_overwrite.title", "Use the “{name}” template?"),
     (
@@ -674,33 +661,32 @@ pub const TABLE_EN: &[(&str, &str)] = &[
     ("err.apply_failed_generic", "Apply failed"),
     (
         "toast.undo_success",
-        "Undid last switch ({provider} / {model}). Previous configuration restored. Please start a new Claude session.",
+        "Undid last switch ({provider} / {model}); previous config restored. Start a new Claude session.",
     ),
     ("modal.undo_failed", "Undo failed: {e}"),
     ("modal.undo_failed_title", "Unable to undo last switch"),
     ("modal.apply_failed.title", "Failed to apply configuration"),
     (
         "modal.apply_failed.session_busy",
-        "No configuration was written.\nA Claude session is active; please interrupt it or wait for the active Claude session.",
+        "No configuration was written. Interrupt the active Claude session or wait for its reply to finish, then retry.",
     ),
     ("modal.delete.title", "Delete provider?"),
     (
         "modal.delete.message.one",
-        "Delete provider \"{name}\"?\nIts {n} model configuration will also be removed and cannot be recovered.\n\nThis only modifies this tool's encrypted provider library and does not change Claude configuration.",
+        "\"{name}\" and its {n} model configuration will be removed and cannot be recovered.\n\nOnly this tool's encrypted provider library changes; Claude configuration is not touched.",
     ),
     (
         "modal.delete.message.other",
-        "Delete provider \"{name}\"?\nIts {n} model configurations will also be removed and cannot be recovered.\n\nThis only modifies this tool's encrypted provider library and does not change Claude configuration.",
+        "\"{name}\" and its {n} model configurations will be removed and cannot be recovered.\n\nOnly this tool's encrypted provider library changes; Claude configuration is not touched.",
     ),
     (
         "toast.refreshed",
-        "Refreshed: re-read Claude configuration, provider library, and running session status.",
+        "Refreshed.",
     ),
     (
         "toast.copy_missing_provider",
         "Copy failed: this provider no longer exists.",
     ),
-    ("toast.key_copied", "API key copied to clipboard."),
     (
         "toast.copy_failed_clipboard",
         "Copy failed: cannot access the clipboard.",
@@ -828,7 +814,7 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
     ("status.check_result", "{summary}（{provider} / {model}）"),
     (
         "status.check_idle",
-        "Key 检测：尚未检测。选择供应商与模型后点击“测试所选 Key”。",
+        "Key 检测：尚未进行。",
     ),
     (
         "status.last_switch",
@@ -836,23 +822,23 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
     ),
     (
         "status.last_switch_none",
-        "上次切换：无（没有可撤销的切换）",
+        "上次切换：无",
     ),
     (
         "status.guard_idle_no_process",
-        "运行中 Claude 会话：空闲（未检测到正在运行的 Claude 会话）",
+        "Claude 会话：未运行 · 可切换",
     ),
     (
         "status.guard_idle_sessions.one",
-        "运行中 Claude 会话：空闲（{n} 个会话均未在回复，PID {pids}）；可切换或撤销。",
+        "Claude 会话：空闲（{n} 个未在回复，PID {pids}）· 可切换或撤销。",
     ),
     (
         "status.guard_idle_sessions.other",
-        "运行中 Claude 会话：空闲（{n} 个会话均未在回复，PID {pids}）；可切换或撤销。",
+        "Claude 会话：空闲（{n} 个未在回复，PID {pids}）· 可切换或撤销。",
     ),
     (
         "status.guard_busy_sessions",
-        "运行中 Claude 会话：正在回复/忙碌中（PID {pids}）；请等当前回复结束后再切换或撤销。",
+        "Claude 会话：忙碌（PID {pids}）· 结束或中断当前回复后再切换或撤销。",
     ),
     (
         "status.guard_unknown_process",
@@ -860,14 +846,10 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
     ),
     (
         "status.guard_unknown_detail",
-        "运行中 Claude 会话：无法确认是否空闲（{detail}）；切换与撤销会被拒绝。",
+        "Claude 会话：无法确认空闲（{detail}）· 已禁用切换与撤销。",
     ),
     // Main page
     ("main.title", "供应商与模型"),
-    (
-        "main.subtitle",
-        "选择供应商与模型，再检测或应用到 Claude。",
-    ),
     ("main.providers_header", "供应商列表"),
     ("main.providers_count.one", "{n} 家"),
     ("main.providers_count.other", "{n} 家"),
@@ -876,7 +858,6 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
         "main.empty_providers_body",
         "点击“新增供应商”\n创建第一个供应商。",
     ),
-    ("main.double_click_hint", "双击可编辑"),
     ("main.models_header", "模型列表"),
     ("main.models_count.one", "{n} 个"),
     ("main.models_count.other", "{n} 个"),
@@ -897,7 +878,6 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
         "可点击“新增供应商”开始创建。",
     ),
     ("details.provider_id", "供应商 ID · {id}"),
-    ("details.label.name", "名称"),
     ("details.openai_compatible", "OpenAI 兼容"),
     (
         "details.models_url_unset",
@@ -921,18 +901,6 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
     ("editor.section1.title", "连接信息"),
     ("editor.section2.title", "认证凭据"),
     ("editor.section3.title", "模型目录"),
-    (
-        "editor.section1.desc",
-        "给供应商起个名字，并填写 Claude Code 要访问的兼容地址。",
-    ),
-    (
-        "editor.section2.desc",
-        "按供应商的 Anthropic 兼容文档，选择认证方式并填写对应凭据。",
-    ),
-    (
-        "editor.section3.desc",
-        "手动维护，或从供应商接口拉取列表。第一行模型将作为该供应商的默认选择。",
-    ),
     ("editor.label.name", "供应商名称"),
     (
         "editor.label.models_url",
@@ -945,48 +913,36 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
     ("auth.bearer", "Bearer 认证（AUTH_TOKEN）"),
     ("auth.api_key", "API Key 认证（x-api-key）"),
     (
-        "editor.name.hint",
-        "用于区分不同供应商，仅保存在本地。",
-    ),
-    (
         "editor.url.hint",
         "勿以 /v1 结尾；Claude Code 会追加 /v1/messages。",
     ),
     (
         "editor.models_url.hint",
-        "可填基址（如 https://api.minimax.cn/v1）或完整 /v1/models；只用于本工具拉取模型目录，不会写入 Claude 配置。",
-    ),
-    (
-        "editor.lead",
-        "更新连接信息与模型目录。保存只写入本工具的供应商库，不会改动 Claude 配置。",
+        "可填基址或完整 /v1/models 地址；仅用于本工具拉取列表，不会写入 Claude 配置。",
     ),
     (
         "editor.note",
-        "拉取结果只填入当前编辑框；保存只会更新本工具的供应商库，不会修改 Claude 配置。",
+        "仅保存到本工具的供应商库，不会改动 Claude 配置。",
     ),
     (
         "editor.fetch_caption_default",
         "单次响应最多读取 1 MiB，最长等待 15 秒。",
     ),
     (
-        "editor.fetch_idle",
-        "点击按钮后，才会按当前连接信息请求模型目录。",
-    ),
-    (
         "editor.fetch_caption_custom",
-        "已单独设置模型列表地址：将请求该地址下的 /models。",
+        "已设模型列表地址：请求该地址下的 /models。",
     ),
     (
         "editor.fetch_caption.editing",
-        "沿用主 Base URL：将请求 {token}/v1/models，自动翻页最多 20 页。",
+        "沿用主 Base URL：{token}/v1/models（最多 20 页）。",
     ),
     (
         "editor.fetch_caption.new",
-        "未填写模型列表地址时，默认请求 {token}/v1/models。",
+        "留空时请求 {token}/v1/models。",
     ),
     (
         "editor.key_hint.new",
-        "必填：请粘贴 API Key；输入框为密码样式，不会显示明文。",
+        "必填 · 输入内容会隐藏。",
     ),
     (
         "editor.key_hint.existing",
@@ -1002,21 +958,12 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
     ("ph.name", "例如：主力工作台"),
     ("ph.url", "https://api.example.com/anthropic"),
     (
-        "ph.models_url",
-        "留空则沿用主 Base URL 的 /v1/models",
-    ),
-    ("ph.key", "粘贴 API Key 或 Token"),
-    (
         "ph.models",
         "claude-opus-5-5\r\nclaude-sonnet-5-5\r\nclaude-haiku-5-5",
     ),
     ("editor.fetch_cancelling", "正在取消…"),
     ("editor.fetch_cancel", "取消拉取"),
     ("editor.fetch_models", "拉取模型列表"),
-    (
-        "editor.fetch_cancelling_wait",
-        "正在取消拉取，请稍候…",
-    ),
     (
         "editor.fetch_missing_provider",
         "无法拉取：该供应商已不存在。",
@@ -1028,7 +975,7 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
     ),
     (
         "editor.fetch_running",
-        "正在拉取模型列表…（最多等待 15 秒；可点击“取消拉取”，期间输入框和保存暂时锁定）",
+        "正在拉取模型…最多 15 秒；输入与保存已锁定。",
     ),
     (
         "editor.fetch_spawn_failed",
@@ -1036,19 +983,19 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
     ),
     (
         "editor.fetch_success",
-        "{summary} 已替换左侧模型列表；点击“保存供应商”后才会写入供应商库。",
+        "{summary} 点击“保存供应商”后才会写入供应商库。",
     ),
     (
         "editor.fetch_empty",
-        "{summary} 左侧列表未改动；可稍后重试或继续手动填写。",
+        "{summary} 模型列表未改动；可稍后重试或继续手动填写。",
     ),
     (
         "editor.fetch_cancelled",
-        "{summary} 左侧列表未改动。",
+        "{summary} 模型列表未改动。",
     ),
     (
         "editor.fetch_failed",
-        "{summary} 左侧列表未改动；可修改后重试或继续手动填写。",
+        "{summary} 模型列表未改动；请调整后重试或继续手动填写。",
     ),
     ("editor.template.placeholder", "从模板开始（可选）…"),
     ("editor.template.group.vendor", "模型厂商"),
@@ -1061,11 +1008,11 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
     ),
     (
         "editor.fetch_success_filtered",
-        "{summary} 已按模板筛选出 {kept}/{total} 个确认支持 Anthropic Messages 的模型，并替换左侧列表；请检查后点击“保存供应商”。",
+        "{summary} 已筛选出 {kept}/{total} 个确认支持 Anthropic Messages 的模型；检查后点击“保存供应商”。",
     ),
     (
         "editor.fetch_no_confirmed",
-        "{summary} 拉取到的 {total} 个模型中，没有模板确认支持 Anthropic Messages 的模型，左侧列表未改动；可填入下方推荐模型或手动填写。",
+        "{summary} 模板未确认这 {total} 个模型支持 Anthropic Messages；模型列表未改动，可填入推荐模型或手动填写。",
     ),
     ("modal.template_overwrite.title", "使用“{name}”模板？"),
     (
@@ -1122,33 +1069,32 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
     ("err.apply_failed_generic", "应用失败"),
     (
         "toast.undo_success",
-        "已撤销上次切换（{provider} / {model}）。已恢复到切换前的配置。请新开 Claude 会话。",
+        "已撤销上次切换（{provider} / {model}），之前的配置已恢复。请新开 Claude 会话。",
     ),
     ("modal.undo_failed", "撤销失败：{e}"),
     ("modal.undo_failed_title", "无法撤销上次切换"),
     ("modal.apply_failed.title", "配置应用失败"),
     (
         "modal.apply_failed.session_busy",
-        "未写入任何配置，\nclaude会话活动中，请中断或等待当前活动的claude会话。",
+        "未写入任何配置。请中断当前 Claude 会话，或等它完成回复后重试。",
     ),
     ("modal.delete.title", "确认删除供应商"),
     (
         "modal.delete.message.one",
-        "确定要删除供应商「{name}」吗？\n将同时删除它的 {n} 个模型配置，且无法恢复。\n\n此操作只修改本工具的加密供应商库，不会修改 Claude 配置。",
+        "将永久删除「{name}」及其 {n} 个模型配置，且无法恢复。\n\n仅修改本工具的加密供应商库，不会改动 Claude 配置。",
     ),
     (
         "modal.delete.message.other",
-        "确定要删除供应商「{name}」吗？\n将同时删除它的 {n} 个模型配置，且无法恢复。\n\n此操作只修改本工具的加密供应商库，不会修改 Claude 配置。",
+        "将永久删除「{name}」及其 {n} 个模型配置，且无法恢复。\n\n仅修改本工具的加密供应商库，不会改动 Claude 配置。",
     ),
     (
         "toast.refreshed",
-        "已刷新：重新读取 Claude 配置、供应商库与运行中会话状态。",
+        "已刷新。",
     ),
     (
         "toast.copy_missing_provider",
         "复制失败：该供应商已不存在。",
     ),
-    ("toast.key_copied", "已复制 API Key 到剪贴板。"),
     (
         "toast.copy_failed_clipboard",
         "复制失败：无法访问剪贴板。",
@@ -1387,9 +1333,6 @@ impl RectF {
 }
 
 pub const CAPTION_STRIP_H: f32 = 38.0;
-pub const CAPTION_BTN_W: f32 = 44.0;
-pub const CAPTION_BTN_H: f32 = 30.0;
-pub const CAPTION_BTN_RIGHT: f32 = 8.0;
 pub const LANGUAGE_SELECTOR_H: f32 = 26.0;
 pub const LANGUAGE_SELECTOR_GAP: f32 = 8.0;
 pub const LANGUAGE_SELECTOR_FONT: f32 = 12.5;
@@ -1457,116 +1400,40 @@ pub fn autostart_width_for(lang: Lang) -> f32 {
         + 2.0
 }
 
-/// Refresh capsule width in the caption (kept for title/badge reservation).
+/// Refresh capsule width used by the main page Hero eyebrow.
 pub fn caption_refresh_width_for(lang: Lang) -> f32 {
     button_width(t_for(lang, "btn.refresh"), Some(16.0), 12.0, 13.0, 6.0).max(68.0)
 }
 
-/// Reserve width for the widest session-guard badge in the caption.
-pub fn caption_badge_reserve_for(lang: Lang) -> f32 {
-    ["status.guard_idle", "status.guard_busy", "status.guard_unknown"]
-        .iter()
-        .map(|k| estimate_text_width(t_for(lang, k), 13.0).ceil() + 56.0)
-        .fold(44.0f32, f32::max)
-}
-
+/// 标准原生标题栏之下，客户区顶部工具行的右侧控件。
+/// 窗口最小化/最大化/关闭已交还 DWM 的非客户区，不再为它们预留右侧 132px。
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CaptionLayout {
-    pub minimize: RectF,
-    pub maximize: RectF,
-    pub close: RectF,
-    /// `None` when the window is too narrow (< ~700 px) or the selector is hidden.
+pub struct ToolbarLayout {
     pub language: Option<RectF>,
-    /// 开机自启开关（语言选择器左侧）；与语言选择器同时显隐，窗口过窄时为 `None`。
     pub autostart: Option<RectF>,
-    /// Reserved refresh pill slot (left of the autostart switch and language selector).
-    pub refresh: RectF,
-    /// Reserved session badge slot (left of refresh).
-    pub badge: RectF,
-    /// Right edge available to the window title.
-    pub title_right: f32,
 }
 
-/// Shared caption-strip geometry: window buttons, language selector, reserved
-/// badge/refresh slots, and the title's right boundary.
-pub fn caption_layout(window_w: f32, lang: Lang) -> CaptionLayout {
+/// 客户区工具行：只包含语言选择器与开机自启开关，右缘留 16px，与主界面内边距一致。
+pub fn toolbar_layout(window_w: f32, lang: Lang) -> ToolbarLayout {
     let width = window_w.max(0.0);
-    let top = ((CAPTION_STRIP_H - CAPTION_BTN_H) / 2.0).round();
-    let right = width - CAPTION_BTN_RIGHT;
-    let close = RectF::new(right - CAPTION_BTN_W, top, CAPTION_BTN_W, CAPTION_BTN_H);
-    let maximize = RectF::new(
-        close.x - CAPTION_BTN_W,
-        top,
-        CAPTION_BTN_W,
-        CAPTION_BTN_H,
-    );
-    let minimize = RectF::new(
-        maximize.x - CAPTION_BTN_W,
-        top,
-        CAPTION_BTN_W,
-        CAPTION_BTN_H,
-    );
-
     let mode = language_selector_mode(width);
     let language = if mode == SelectorMode::Hidden {
         None
     } else {
         let w = language_selector_width_for(lang, mode);
-        let sel_right = minimize.x - LANGUAGE_SELECTOR_GAP;
-        let sel_y = ((CAPTION_STRIP_H - LANGUAGE_SELECTOR_H) / 2.0).round();
-        Some(RectF::new(sel_right - w, sel_y, w, LANGUAGE_SELECTOR_H))
+        let y = ((CAPTION_STRIP_H - LANGUAGE_SELECTOR_H) / 2.0).round();
+        Some(RectF::new(width - 16.0 - w, y, w, LANGUAGE_SELECTOR_H))
     };
-
-    // 开机自启开关紧贴在语言选择器左侧；语言选择器隐藏时它一并隐藏，
-    // 避免在窄标题条里留下一个没有语言下拉可对照的孤立控件。
     let autostart = language.map(|sel| {
         let w = autostart_width_for(lang);
-        RectF::new(
-            sel.x - LANGUAGE_SELECTOR_GAP - w,
-            sel.y,
-            w,
-            sel.h,
-        )
+        RectF::new(sel.x - LANGUAGE_SELECTOR_GAP - w, sel.y, w, sel.h)
     });
-
-    let refresh_w = caption_refresh_width_for(lang);
-    let refresh_right = match autostart {
-        Some(toggle) => toggle.x - LANGUAGE_SELECTOR_GAP,
-        // Preserve the pre-localization geometry when the selector is hidden.
-        None => minimize.x - 10.0,
-    };
-    let refresh_y = ((CAPTION_STRIP_H - LANGUAGE_SELECTOR_H) / 2.0).round();
-    let refresh = RectF::new(
-        refresh_right - refresh_w,
-        refresh_y,
-        refresh_w,
-        LANGUAGE_SELECTOR_H,
-    );
-
-    let badge_w = caption_badge_reserve_for(lang);
-    let badge = RectF::new(
-        refresh.x - 8.0 - badge_w,
-        refresh_y + 1.0,
-        badge_w,
-        LANGUAGE_SELECTOR_H - 2.0,
-    );
-    let title_right = (badge.x - 12.0).max(0.0);
-
-    CaptionLayout {
-        minimize,
-        maximize,
-        close,
-        language,
-        autostart,
-        refresh,
-        badge,
-        title_right,
-    }
+    ToolbarLayout { language, autostart }
 }
 
 /// Selector rect for the current window width / locale, if visible.
 pub fn language_selector_rect(window_w: f32, lang: Lang) -> Option<RectF> {
-    caption_layout(window_w, lang).language
+    toolbar_layout(window_w, lang).language
 }
 
 pub const LANG_MENU_PAD: f32 = 6.0;
@@ -1744,12 +1611,16 @@ mod tests {
                 1,
                 &[("name", "Demo")]
             ),
-            "Delete provider \"Demo\"?\nIts 1 model configuration will also be removed and cannot be recovered.\n\nThis only modifies this tool's encrypted provider library and does not change Claude configuration."
+            "\"Demo\" and its 1 model configuration will be removed and cannot be recovered.\n\nOnly this tool's encrypted provider library changes; Claude configuration is not touched."
         );
-        assert!(tnf_for(Lang::En, "modal.delete.message", 2, &[("name", "Demo")])
-            .contains("2 model configurations"));
-        assert!(tnf_for(Lang::ZhCn, "modal.delete.message", 2, &[("name", "Demo")])
-            .contains("它的 2 个模型配置"));
+        let plural = tnf_for(Lang::En, "modal.delete.message", 2, &[("name", "Demo")]);
+        assert!(plural.contains("\"Demo\" and its 2 model configurations will be removed"));
+        assert!(plural.contains("cannot be recovered"));
+        assert!(plural.contains("encrypted provider library"));
+        assert!(plural.contains("Claude configuration is not touched"));
+        let zh = tnf_for(Lang::ZhCn, "modal.delete.message", 2, &[("name", "Demo")]);
+        assert!(zh.contains("将永久删除「Demo」及其 2 个模型配置，且无法恢复"));
+        assert!(zh.contains("仅修改本工具的加密供应商库，不会改动 Claude 配置"));
     }
 
     #[test]
@@ -1759,8 +1630,42 @@ mod tests {
         assert_eq!(t_for(Lang::ZhCn, "status.guard_idle"), "会话空闲 · 可切换");
         assert_eq!(
             t_for(Lang::ZhCn, "editor.key_hint.new"),
-            "必填：请粘贴 API Key；输入框为密码样式，不会显示明文。"
+            "必填 · 输入内容会隐藏。"
         );
+        assert_eq!(t_for(Lang::En, "editor.key_hint.new"), "Required · input is masked.");
+        assert_eq!(t_for(Lang::En, "editor.note"), "Saves to this tool's provider library only — Claude config is unchanged.");
+        assert_eq!(t_for(Lang::ZhCn, "editor.note"), "仅保存到本工具的供应商库，不会改动 Claude 配置。");
+    }
+
+    #[test]
+    fn compact_copy_removes_only_redundant_entries_and_keeps_safety_text() {
+        let retired = [
+            "main.subtitle", "main.double_click_hint", "details.label.name", "editor.lead",
+            "editor.section1.desc", "editor.section2.desc", "editor.section3.desc", "editor.name.hint",
+            "ph.key", "ph.models_url", "editor.fetch_idle", "editor.fetch_cancelling_wait", "toast.key_copied",
+        ];
+        for key in retired {
+            assert!(lookup_in(TABLE_EN, key).is_none(), "retired EN key still present: {key}");
+            assert!(lookup_in(TABLE_ZH_CN, key).is_none(), "retired ZH key still present: {key}");
+        }
+        // 精简不等于删除必要信息：凭据必填/遮罩、URL 限制、保存范围、忙碌阻塞原因与恢复动作仍在。
+        for (lang, fragments) in [
+            (Lang::En, vec!["Required · input is masked.", "Do not end with /v1", "Claude config is unchanged", "switching and undo blocked", "finish or interrupt the reply"]),
+            (Lang::ZhCn, vec!["必填 · 输入内容会隐藏。", "勿以 /v1 结尾", "不会改动 Claude 配置", "已禁用切换与撤销", "结束或中断当前回复"]),
+        ] {
+            let all = lang.table().iter().map(|(_, v)| *v).collect::<Vec<_>>().join("\n");
+            for fragment in fragments {
+                assert!(all.contains(fragment), "{lang:?} missing retained meaning: {fragment}");
+            }
+        }
+        let overwrite = lookup_in(TABLE_EN, "modal.template_overwrite.message").unwrap();
+        for fact in ["provider name", "Base URL", "authentication mode", "models URL", "API Key", "model list", "fetch status", "Saved providers are not changed"] {
+            assert!(overwrite.contains(fact), "template overwrite lost fact: {fact}");
+        }
+        let busy = lookup_in(TABLE_EN, "modal.apply_failed.session_busy").unwrap();
+        for fact in ["No configuration was written", "Interrupt", "wait", "retry"] {
+            assert!(busy.contains(fact), "session busy lost fact: {fact}");
+        }
     }
 
     #[test]
@@ -1837,6 +1742,27 @@ mod tests {
     }
 
     #[test]
+    fn scoped_language_override_is_thread_local_and_restores_on_return_and_panic() {
+        let before = current_lang();
+        let other_thread_saw = with_lang(Lang::ZhCn, || {
+            assert_eq!(current_lang(), Lang::ZhCn);
+            assert_eq!(t("btn.refresh"), t_for(Lang::ZhCn, "btn.refresh"));
+            std::thread::scope(|scope| scope.spawn(current_lang).join().unwrap())
+        });
+        assert_eq!(other_thread_saw, before, "线程内的语言覆盖不得泄漏到并行线程");
+        assert_eq!(current_lang(), before);
+
+        let panicked = std::panic::catch_unwind(|| {
+            with_lang(Lang::Ja, || {
+                assert_eq!(current_lang(), Lang::Ja);
+                panic!("fixture panic must still restore the scope");
+            })
+        });
+        assert!(panicked.is_err());
+        assert_eq!(current_lang(), before, "作用域即使因 panic 退出也必须恢复语言");
+    }
+
+    #[test]
     fn language_selector_degrades_name_to_code_to_hidden() {
         assert_eq!(language_selector_mode(1280.0), SelectorMode::Full);
         assert_eq!(language_selector_mode(1000.0), SelectorMode::Full);
@@ -1861,53 +1787,38 @@ mod tests {
     }
 
     #[test]
-    fn caption_layout_never_overlaps_at_min_width_and_1280() {
+    fn toolbar_layout_is_right_anchored_and_never_overlaps() {
         for lang in Lang::ALL {
             for width in [700.0f32, 820.0, 1000.0, 1280.0, 1920.0] {
-                let g = caption_layout(width, lang);
-                assert!(g.minimize.right() <= g.maximize.x + 0.01);
-                assert!(g.maximize.right() <= g.close.x + 0.01);
-                assert!(g.close.right() <= width - CAPTION_BTN_RIGHT + 0.01);
-                if width >= LANGUAGE_SELECTOR_HIDE_BELOW {
-                    let sel = g.language.expect("selector visible at >= 700");
-                    assert!(
-                        sel.right() <= g.minimize.x - LANGUAGE_SELECTOR_GAP + 0.01,
-                        "{lang:?}@{width}: selector overlaps minimize"
-                    );
-                    assert!(sel.y >= 0.0 && sel.bottom() <= CAPTION_STRIP_H + 0.01);
-                    let toggle = g
-                        .autostart
-                        .expect("autostart switch visible alongside language selector");
-                    assert!(
-                        toggle.right() <= sel.x - LANGUAGE_SELECTOR_GAP + 0.01,
-                        "{lang:?}@{width}: autostart switch must sit left of language selector"
-                    );
-                    assert!(toggle.x >= 0.0, "{lang:?}@{width}: autostart pushed off-left");
-                    assert!(toggle.y >= 0.0 && toggle.bottom() <= CAPTION_STRIP_H + 0.01);
-                    assert!(
-                        ((toggle.y) - sel.y).abs() < 0.01 && ((toggle.h) - sel.h).abs() < 0.01,
-                        "{lang:?}@{width}: autostart switch must share the selector's row"
-                    );
-                    assert!(
-                        g.refresh.right() <= toggle.x - LANGUAGE_SELECTOR_GAP + 0.01,
-                        "{lang:?}@{width}: refresh overlaps autostart switch"
-                    );
-                } else {
-                    assert!(g.language.is_none());
-                    assert!(g.autostart.is_none());
-                }
-                assert!(g.badge.right() <= g.refresh.x - 8.0 + 0.01);
-                assert!(g.badge.x >= 0.0, "{lang:?}@{width}: badge pushed off-left");
-                assert!(g.title_right <= g.badge.x - 12.0 + 0.01);
-                assert!(g.title_right > 0.0);
+                let g = toolbar_layout(width, lang);
+                let sel = g.language.expect("selector visible at >= 700");
+                // 客户区工具行贴右内边距对齐，不再为原生窗口按钮预留伪命中区。
+                assert!(
+                    ((sel.right()) - (width - 16.0)).abs() < 0.01,
+                    "{lang:?}@{width}: selector must anchor to the content inset"
+                );
+                assert!(sel.y >= 0.0 && sel.bottom() <= CAPTION_STRIP_H + 0.01);
+                let toggle = g
+                    .autostart
+                    .expect("autostart switch visible alongside language selector");
+                assert!(
+                    toggle.right() <= sel.x - LANGUAGE_SELECTOR_GAP + 0.01,
+                    "{lang:?}@{width}: autostart switch must sit left of language selector"
+                );
+                assert!(toggle.x >= 0.0, "{lang:?}@{width}: autostart pushed off-left");
+                assert!(toggle.y >= 0.0 && toggle.bottom() <= CAPTION_STRIP_H + 0.01);
+                assert!(
+                    ((toggle.y) - sel.y).abs() < 0.01 && ((toggle.h) - sel.h).abs() < 0.01,
+                    "{lang:?}@{width}: autostart switch must share the selector's row"
+                );
             }
-            // Hidden selector restores the legacy refresh anchor.
-            let hidden = caption_layout(600.0, lang);
-            assert!(hidden.language.is_none());
-            assert!(hidden.autostart.is_none());
-            assert!((hidden.refresh.right() - (hidden.minimize.x - 10.0)).abs() < 0.01);
+            for width in [0.0f32, 300.0, 600.0, LANGUAGE_SELECTOR_HIDE_BELOW - 0.1] {
+                let hidden = toolbar_layout(width, lang);
+                assert!(hidden.language.is_none());
+                assert!(hidden.autostart.is_none());
+            }
             // At minimum track width the selector uses the full native name.
-            let min = caption_layout(1000.0, lang);
+            let min = toolbar_layout(1000.0, lang);
             let sel = min.language.unwrap();
             assert!(
                 ((sel.w) - language_selector_width_for(lang, SelectorMode::Full)).abs() < 0.01

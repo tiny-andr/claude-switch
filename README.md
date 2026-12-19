@@ -46,7 +46,9 @@ On Windows this produces `target/release/ClaudeSwitch.exe` and `ClaudeSwitchCli.
 5. Start a new Claude Code session; running sessions are not refreshed
 6. "Undo last switch" restores the fields changed by the last apply
 
-The GUI is available in English and 简体中文; the language selector is in the title bar.
+The GUI uses the standard Windows title bar and window frame, so dragging, resizing, snapping, and moving between monitors with different display scaling follow Windows. The language selector sits at the right of the app's own top toolbar just below the title bar, and the Home screen's language and autostart controls are laid out from the right edge of that toolbar.
+
+The default layout uses a compact density: tighter spacing, smaller control chrome, and fewer repeated helper sentences, so more providers and models fit on screen without scrolling. Validation, masking, destructive-action, busy and recovery notices remain visible. Copying an existing key is confirmed by the button changing to “Copied” for 1.5 seconds; it does not also show a success toast. In Add/Edit Provider, the save footer stays at the bottom of the window; when the window is taller than the form needs, the extra space goes to the model list and its fetch panel instead of leaving a blank area under the footer.
 
 To the left of the language selector is the autostart switch: a knob on the right with an accent-tinted capsule means on; a knob on the left on the neutral warm capsule means off. Turning it on launches ClaudeSwitch whenever you sign in to Windows. Turning it off deletes both the startup entry in the current user's registry and its same-named Windows approval record, leaving nothing behind. After moving or updating the app, run the new `ClaudeSwitch.exe` once and it rewrites the registered path to itself.
 
