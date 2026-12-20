@@ -10,9 +10,9 @@ use super::icons::{self, Icon};
 use super::paint::{self, Canvas, Family, Font, HAlign, VAlign, Weight};
 use super::theme::*;
 use super::view::{
-    hero_detail_label_w, hero_slots_label_w, hero_stacked, ApplyVisual, ButtonStyle, DetailsVm, Focus, Hit,
-    MainGeometry, MainVm, ProviderRowVm, Tone, HERO_COL_GAP, HERO_DETAIL_GAP, HERO_DETAIL_ROW_H,
-    HERO_DETAIL_VALUE_GAP, HERO_EYEBROW_H, HERO_PAD_X, HERO_SLOT_H, HERO_SLOTS_TOP_GAP, HERO_STACK_GAP,
+    hero_slots_label_w, hero_stacked, ApplyVisual, ButtonStyle, DetailsVm, Focus, Hit,
+    HeroCopyKind, MainGeometry, MainVm, ProviderRowVm, Tone, HERO_COL_GAP, HERO_DETAIL_ROW_H,
+    HERO_EYEBROW_H, HERO_PAD_X, HERO_SLOT_H, HERO_SLOTS_TOP_GAP, HERO_STACK_GAP,
 };
 use claude_switch::i18n::{t, tf, tnf};
 use super::view_common::{apply_opacity, draw_button, draw_focus_ring, draw_hero_backdrop, on_dark, BtnState};
@@ -444,42 +444,26 @@ fn paint_hero_content(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
         shown_lines,
     );
 
-    // ---- 右侧（窄屏为下方）：Base URL / 认证 Key，标签与值同一行，密而不挤 ----
+    // ---- 右侧（窄屏为下方）：Base URL / Auth Key，值单行截断，Copy 固定在右缘 ----
     let d = g.hero_details;
     if d.w > 60.0 && d.h > 1.0 {
         let label_font = Font::new(Family::Body, 11.0, Weight::Medium);
         let value_font = Font::new(Family::Mono, 11.5, Weight::Regular);
         let label_track = 0.33f32;
-        let value_x = d.x + hero_detail_label_w() + HERO_DETAIL_VALUE_GAP;
-        let value_w = (d.right() - value_x).max(40.0);
-        let mut fy = d.y;
-        tracked_line(c, t("field.base_url"), d.x, fy, HERO_DETAIL_ROW_H, label_font, on_dark(168), label_track);
-        let (n_base, _) = tracked_paragraph(
-            c,
-            &vm.hero.base_url,
-            value_x,
-            fy,
-            value_w,
-            value_font,
-            on_dark(244),
-            HERO_DETAIL_ROW_H,
-            0.0,
-            usize::MAX,
-        );
-        fy += n_base.max(1) as f32 * HERO_DETAIL_ROW_H + HERO_DETAIL_GAP;
-        tracked_line(c, t("hero.auth_key"), d.x, fy, HERO_DETAIL_ROW_H, label_font, on_dark(168), label_track);
-        tracked_paragraph(
-            c,
-            &vm.hero.auth_text,
-            value_x,
-            fy,
-            value_w,
-            value_font,
-            on_dark(244),
-            HERO_DETAIL_ROW_H,
-            0.0,
-            usize::MAX,
-        );
+        for (i, (label, value, value_rect, copy_rect, kind)) in [
+            (t("field.base_url"), vm.hero.base_url.as_str(), g.hero_base_value, g.hero_copy_base, HeroCopyKind::BaseUrl),
+            (t("hero.auth_key"), vm.hero.auth_text.as_str(), g.hero_auth_value, g.hero_copy_auth, HeroCopyKind::AuthKey),
+        ].into_iter().enumerate() {
+            let _ = i;
+            tracked_line(c, label, d.x, value_rect.y, HERO_DETAIL_ROW_H, label_font, on_dark(168), label_track);
+            let shown = tracked_fit(c, value, value_font, value_rect.w, 0.0);
+            tracked_line(c, &shown, value_rect.x, value_rect.y, HERO_DETAIL_ROW_H, value_font, on_dark(244), 0.0);
+            let enabled = match kind { HeroCopyKind::BaseUrl => vm.hero.can_copy_base, HeroCopyKind::AuthKey => vm.hero.can_copy_key };
+            let copied = vm.hero.copied == Some(kind);
+            let hit = match kind { HeroCopyKind::BaseUrl => Hit::CopyBaseUrl, HeroCopyKind::AuthKey => Hit::CopyAuthKey };
+            let focus = match kind { HeroCopyKind::BaseUrl => Focus::CopyBaseUrl, HeroCopyKind::AuthKey => Focus::CopyAuthKey };
+            paint_hero_copy(c, copy_rect, copied, enabled, vm.hover == Some(hit), vm.pressed == Some(hit), vm.focus == Some(focus));
+        }
     }
 
     // ---- 可选槽位：左侧小标题 + 右侧紧凑键值格 ----
@@ -520,6 +504,36 @@ fn paint_hero_content(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
             tracked_line(c, &shown_val, r.x, val_top, HERO_SLOT_H - 15.0, f_val, on_dark(238), 0.0);
         }
     }
+}
+
+/// Inline dark-surface copy control. Its rect is fixed-width and right-anchored in geometry;
+/// only the label/icon changes for the 1.5 s copied confirmation, so the value never reflows.
+fn paint_hero_copy(c: &mut Canvas, r: Rect, copied: bool, enabled: bool, hover: bool, pressed: bool, focused: bool) {
+    if r.w <= 1.0 || r.h <= 1.0 { return; }
+    const GREEN: u32 = 0xFFA8E6AE;
+    let (bg, border, fg) = if copied {
+        (argb(38, GREEN), argb(146, GREEN), GREEN)
+    } else if !enabled {
+        (on_dark(9), on_dark(24), on_dark(104))
+    } else if pressed {
+        (on_dark(72), on_dark(124), HERO_TEXT)
+    } else if hover {
+        (on_dark(46), on_dark(96), HERO_TEXT)
+    } else {
+        (on_dark(24), on_dark(62), on_dark(232))
+    };
+    let radius = 8.0f32;
+    c.fill_round_rect(r, radius, bg);
+    c.stroke_round_rect(r, radius, border, 1.0);
+    let font = Font::new(Family::Body, 11.5, Weight::Medium);
+    let label = if copied { t("btn.copied") } else { t("btn.copy") };
+    let tw = c.text_width(label, font);
+    let icon = 14.0f32;
+    let gap = 5.0f32;
+    let start = r.x + ((r.w - icon - gap - tw) / 2.0).max(7.0);
+    icons::draw(c, if copied { Icon::Check } else { Icon::Copy }, Rect::new(start, r.cy() - icon / 2.0, icon, icon), fg, 1.8);
+    c.text(label, Rect::new(start + icon + gap, r.y, tw + 3.0, r.h), font, fg, HAlign::Left, VAlign::Middle);
+    if focused && enabled { draw_focus_ring(c, r, radius, argb(190, 0xFFF4D8A8)); }
 }
 
 // ---------------------------------------------------------------------------
@@ -566,7 +580,7 @@ fn paint_wb_head(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
     let h2 = Font::new(Family::Body, WORKBENCH_TITLE_PX, Weight::Semibold);
     // 单行标题与右侧新增按钮共用同一条垂直中线；操作由按钮自身说明，不再加第二行导语。
     let ty = head.cy() - h2_lh / 2.0;
-    let avail = (g.add_btn.x - space::S16 - hx).max(0.0);
+    let avail = (g.settings_btn.x - space::S8 - hx).max(0.0);
 
     let title = t("main.title");
     if avail > 1.0 {
@@ -578,6 +592,14 @@ fn paint_wb_head(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
             tracked_line(c, &shown, hx, ty, h2_lh, h2, FG, 0.095);
         }
     }
+
+    // Settings: same Soft capsule as Add provider, immediately right of the title.
+    let mut ss = BtnState::under(SURFACE);
+    ss.disabled = !vm.enabled.settings;
+    ss.hover = vm.hover == Some(Hit::Settings) && !ss.disabled;
+    ss.pressed = vm.pressed == Some(Hit::Settings) && !ss.disabled;
+    ss.focused = vm.focus == Some(Focus::Settings);
+    draw_button(c, g.settings_btn, ButtonStyle::Soft, Some(Icon::Settings), t("btn.settings"), 14.0, 18.0, 8.0, 16.0, 16.0, &ss);
 
     // 新增供应商：Soft 胶囊。
     let mut st = BtnState::under(SURFACE);
@@ -1240,60 +1262,8 @@ fn paint_deck(c: &mut Canvas, vm: &MainVm, g: &MainGeometry, d_bg: u32) {
         );
     }
 
-    // ---- 测试 / 取消检测 ----
-    paint_test_button(c, vm, g, d_bg);
-
     // ---- 应用所选模型到 Claude：Primary，文字在前、箭头在后 ----
     paint_apply_button(c, vm, g, d_bg);
-}
-
-fn paint_test_button(c: &mut Canvas, vm: &MainVm, g: &MainGeometry, d_bg: u32) {
-    let r = g.test_btn;
-    let mut bs = BtnState::under(d_bg);
-    if vm.checking {
-        // 检测中：Soft。未请求取消 → X 图标 +「取消检测」仍可点；取消请求中 → spinner + 禁用。
-        let cancelling = vm.check_cancelling;
-        bs.disabled = !vm.enabled.test || cancelling;
-        bs.hover = vm.hover == Some(Hit::Test) && !bs.disabled;
-        bs.pressed = vm.pressed == Some(Hit::Test) && !bs.disabled;
-        bs.focused = vm.focus == Some(Focus::Test);
-        let label = t("btn.cancel_check");
-        if !cancelling {
-            draw_button(c, r, ButtonStyle::Soft, Some(Icon::X), label, 14.0, 18.0, 8.0, 14.0, 16.0, &bs);
-        } else {
-            // 禁用底色（Soft）由 draw_button 统一绘制，spinner 与文案再叠加禁用色。
-            draw_button(c, r, ButtonStyle::Soft, None, "", 14.0, 18.0, 8.0, 14.0, 16.0, &bs);
-            let f = Font::new(Family::Body, 14.0, Weight::Medium);
-            let tw = c.text_width(label, f);
-            let slot = 18.0f32;
-            let gap = 8.0f32;
-            let content_w = slot + gap + tw;
-            let start_x = r.x + 13.0f32.max((r.w - content_w) / 2.0);
-            let col = apply_opacity(FG, d_bg, 0.42);
-            let spin = Rect::new(start_x + 1.0, r.cy() - 8.0, 16.0, 16.0);
-            icons::draw_spinner(c, spin, col, 1.8, vm.spin_angle);
-            let tr = Rect::new(start_x + slot + gap, r.y, tw + 4.0, r.h);
-            c.text(label, tr, f, col, HAlign::Left, VAlign::Middle);
-        }
-    } else {
-        bs.disabled = !vm.enabled.test;
-        bs.hover = vm.hover == Some(Hit::Test) && !bs.disabled;
-        bs.pressed = vm.pressed == Some(Hit::Test) && !bs.disabled;
-        bs.focused = vm.focus == Some(Focus::Test);
-        draw_button(
-            c,
-            r,
-            ButtonStyle::Outline,
-            Some(Icon::Key),
-            t("btn.test_key"),
-            14.0,
-            18.0,
-            8.0,
-            14.0,
-            16.0,
-            &bs,
-        );
-    }
 }
 
 fn paint_apply_button(c: &mut Canvas, vm: &MainVm, g: &MainGeometry, d_bg: u32) {

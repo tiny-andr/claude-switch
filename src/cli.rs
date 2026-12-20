@@ -3712,6 +3712,7 @@ mod tests {
             elapsed_ms: 10,
             summary: "timeout".into(),
             reply_preview: None,
+            raw_http: None,
         };
         let failure = map_check_failure(&timeout_check);
         assert_eq!((failure.exit, failure.code, failure.retryable), (EXIT_FAILURE, "TIMEOUT", true));

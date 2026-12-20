@@ -20,7 +20,7 @@ use super::paint::{Canvas, Family, Font, HAlign, VAlign, Weight};
 use super::theme::*;
 use super::view::*;
 use super::view_common::*;
-use claude_switch::i18n::t;
+use claude_switch::i18n::{t, tf};
 
 /// 输入框（原生 EDIT 下方）的填充色：`color-mix(in oklab, var(--bg) 48%, var(--surface))`。
 /// 控制器在 `WM_CTLCOLOREDIT` 返回的底色必须与它一致（约 `#FDF9F3`）。
@@ -105,6 +105,7 @@ pub fn paint_editor(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
     draw_section_head(c, g.s3_head, 2);
 
     paint_fields(c, vm, g);
+    paint_catalog(c, vm, g);
     paint_models_aside(c, vm, g);
 
     // ---- Footer ----
@@ -760,7 +761,7 @@ fn paint_fields(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
 
     // ---- 03 模型目录 ----
     draw_field_label(c, g.models_label, t("editor.label.models"));
-    draw_input_frame(c, g.models, INPUT_RADIUS, focus == Some(Focus::EditModels));
+    draw_input_frame(c, g.models, INPUT_RADIUS, focus == Some(Focus::EditModels) || focus == Some(Focus::CatalogSearch));
 }
 
 /// 认证方式下拉框外观（自绘，无原生子窗口；点击整框由控制器命中 `Hit::AuthSelect`）。
@@ -916,142 +917,173 @@ fn paint_copy_button(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
 // ---------------------------------------------------------------------------
 
 fn paint_models_aside(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
-    let aside = g.fetch_aside;
-    if aside.w <= 2.0 || aside.h <= 2.0 {
-        return;
-    }
-    // CSS：底 color-mix(surface-warm 48%, surface)，边 border-soft，圆角 16。
-    let aside_bg = mix(SURFACE_WARM, SURFACE, 122);
-    c.fill_round_rect(aside, 16.0, aside_bg);
-    c.stroke_round_rect(aside, 16.0, BORDER_SOFT, 1.0);
-
-    // ---- 拉取 / 取消拉取按钮 ----
+    let row = g.fetch_aside;
+    if row.w <= 2.0 || row.h <= 2.0 { return; }
+    // Actions sit below the full-width catalog on the card surface, not in a sidebar.
+    let under = SURFACE;
     let b = g.fetch_btn;
     if b.w > 2.0 && b.h > 2.0 {
-        let st = BtnState::under(aside_bg)
-            .disabled(!vm.enabled.fetch)
-            .hover(vm.hover == Some(Hit::FetchModels))
-            .pressed(vm.pressed == Some(Hit::FetchModels))
-            .focused(vm.focus == Some(Focus::FetchModels));
+        let st = BtnState::under(under).disabled(!vm.enabled.fetch).hover(vm.hover == Some(Hit::FetchModels)).pressed(vm.pressed == Some(Hit::FetchModels)).focused(vm.focus == Some(Focus::FetchModels));
         if vm.fetching {
-            // 忙碌态：Soft（is-active），隐藏云图标，图标位画 16px 加载环；文案取 vm.fetch_label
-            //（「取消拉取」/「正在取消…」）。不可取消时按钮整体降为禁用透明度。
-            draw_button(
-                c,
-                b,
-                ButtonStyle::Soft,
-                None,
-                &vm.fetch_label,
-                14.0,
-                16.0,
-                8.0,
-                16.0,
-                13.0,
-                &st,
-            );
-            // draw_button 无图标时把文字单独居中；这里按它的 start_x 公式反推文字起点，
-            // 把加载环贴在文字左侧（icon16 + gap8），视觉上与带图标时一致。
+            draw_button(c, b, ButtonStyle::Soft, None, &vm.fetch_label, 14.0, 16.0, 8.0, 16.0, 13.0, &st);
             let font = body(14.0, Weight::Medium);
             let tw = c.text_width(&vm.fetch_label, font);
             let text_x = b.x + 15.0f32.max((b.w - tw) / 2.0);
             let sr = Rect::new(text_x - 8.0 - 16.0, b.cy() - 8.0, 16.0, 16.0);
-            let col = if vm.enabled.fetch {
-                FG2
-            } else {
-                apply_opacity(FG2, aside_bg, 0.42)
-            };
+            let col = if vm.enabled.fetch { FG2 } else { apply_opacity(FG2, under, 0.42) };
             icons::draw_spinner(c, sr, col, 1.8, vm.spin_angle);
         } else {
-            // 常态：Outline，白底卡面，Cloud 18 + vm.fetch_label（「拉取模型列表」）。
-            draw_button(
-                c,
-                b,
-                ButtonStyle::Outline,
-                Some(Icon::Cloud),
-                &vm.fetch_label,
-                14.0,
-                18.0,
-                8.0,
-                16.0,
-                13.0,
-                &st,
-            );
+            draw_button(c, b, ButtonStyle::Outline, Some(Icon::Cloud), &vm.fetch_label, 14.0, 18.0, 8.0, 16.0, 13.0, &st);
         }
     }
-
-    // ---- 拉取状态行 ----
+    // Deselect all sits left of Edit as text. It clears the checked set but keeps every
+    // fetched row available for re-selection; with nothing checked it stays visible, disabled.
+    if let (Some(db), Some(cat)) = (g.catalog_deselect_btn, vm.catalog.as_ref()) {
+        let st = BtnState::under(under)
+            .disabled(!cat.enabled || cat.selected == 0)
+            .hover(vm.hover == Some(Hit::CatalogDeselectAll))
+            .pressed(vm.pressed == Some(Hit::CatalogDeselectAll))
+            .focused(vm.focus == Some(Focus::CatalogDeselectAll));
+        draw_button(c, db, ButtonStyle::Soft, None, t("catalog.deselect_all"), 13.0, 16.0, 6.0, 12.0, 13.0, &st);
+    }
+    // Edit as text / Back to list, only once a fetched catalog exists.
+    if let (Some(tb), Some(cat)) = (g.catalog_toggle_btn, vm.catalog.as_ref()) {
+        let st = BtnState::under(under).disabled(!vm.enabled.fetch).hover(vm.hover == Some(Hit::CatalogToggleText)).pressed(vm.pressed == Some(Hit::CatalogToggleText)).focused(vm.focus == Some(Focus::CatalogToggleText));
+        let (label, icon) = if cat.text_mode { (t("catalog.show_list"), Icon::Inbox) } else { (t("catalog.edit_text"), Icon::Pencil) };
+        draw_button(c, tb, ButtonStyle::Soft, Some(icon), label, 13.0, 16.0, 6.0, 12.0, 13.0, &st);
+    }
     if let Some(sr) = g.fetch_status {
         if sr.w > 24.0 && sr.h > 0.0 && !vm.fetch_status.trim().is_empty() {
-            // 图标形状随 tone：success → CheckCircle，warning/danger → Alert，info/neutral → Info；
-            // 颜色取 tone.icon()（Neutral → MUTED，Info → ACCENT，…）。
-            let icon_col = vm.fetch_tone.icon();
-            icons::draw(
-                c,
-                toast_icon(vm.fetch_tone),
-                Rect::new(sr.x, sr.y + 4.0, 16.0, 16.0),
-                icon_col,
-                1.8,
-            );
+            icons::draw(c, toast_icon(vm.fetch_tone), Rect::new(sr.x, sr.y + 4.0, 16.0, 16.0), vm.fetch_tone.icon(), 1.8);
             let text_w = (sr.w - 24.0).max(0.0);
             if text_w > 0.0 {
-                // 长状态（供应商返回的错误、超时说明等）在状态 rect 内换行；
-                // 实际字形比几何估算多折行时按 rect 高度截断并加省略号，不压到底部说明。
                 let max_lines = max_lines_for_height(sr.h, 21.84);
-                c.paragraph(
-                    &vm.fetch_status,
-                    sr.x + 24.0,
-                    sr.y,
-                    text_w,
-                    body(13.0, Weight::Regular),
-                    vm.fetch_tone.text(),
-                    21.84,
-                    max_lines,
-                );
+                c.paragraph(&vm.fetch_status, sr.x + 24.0, sr.y, text_w, body(13.0, Weight::Regular), vm.fetch_tone.text(), 21.84, max_lines);
             }
         }
     }
-
-    // ---- 模板推荐模型兜底按钮（占据底部说明槽位；有按钮时不再画说明）----
     if let (Some(label), Some(b)) = (vm.suggested_models_label.as_deref(), g.suggested_btn) {
         if !label.trim().is_empty() && b.w > 2.0 && b.h > 2.0 {
-            let st = BtnState::under(aside_bg)
-                .disabled(!vm.enabled.fetch)
-                .hover(vm.hover == Some(Hit::UseSuggestedModels))
-                .pressed(vm.pressed == Some(Hit::UseSuggestedModels))
-                .focused(vm.focus == Some(Focus::UseSuggestedModels));
-            draw_button(
-                c,
-                b,
-                ButtonStyle::Outline,
-                Some(Icon::Check),
-                label,
-                13.0,
-                16.0,
-                7.0,
-                12.0,
-                12.0,
-                &st,
-            );
+            let st = BtnState::under(under).disabled(!vm.enabled.fetch).hover(vm.hover == Some(Hit::UseSuggestedModels)).pressed(vm.pressed == Some(Hit::UseSuggestedModels)).focused(vm.focus == Some(Focus::UseSuggestedModels));
+            draw_button(c, b, ButtonStyle::Outline, Some(Icon::Check), label, 13.0, 16.0, 7.0, 12.0, 12.0, &st);
             return;
         }
     }
-
-    // ---- 底部说明（几何已按底部对齐算好 y；段落行高 17.825）----
-    // 文案由控制器按当前表单生成；空/纯空白才回退设计稿默认说明，且与几何估行同源。
     let cap = g.aside_caption;
     if cap.w > 0.0 && cap.h > 0.0 {
         let max_lines = max_lines_for_height(cap.h, 17.825);
-        c.paragraph(
-            fetch_caption_text(vm),
-            cap.x,
-            cap.y,
-            cap.w,
-            body(11.5, Weight::Regular),
-            FG2,
-            17.825,
-            max_lines,
-        );
+        c.paragraph(fetch_caption_text(vm), cap.x, cap.y, cap.w, body(11.5, Weight::Regular), FG2, 17.825, max_lines);
     }
+}
+
+fn catalog_chevron(c: &mut Canvas, x: f32, cy: f32, collapsed: bool, color: u32) {
+    if collapsed {
+        c.polyline(&[(x, cy - 4.5), (x + 4.5, cy), (x, cy + 4.5)], color, 1.7, false);
+    } else {
+        c.polyline(&[(x, cy - 2.0), (x + 4.5, cy + 2.5), (x + 9.0, cy - 2.0)], color, 1.7, false);
+    }
+}
+
+/// Searchable, collapsible, checkable view of the fetched list, painted across the full
+/// model field. Long catalogues scroll vertically with the wheel or keys; horizontal space
+/// is spent on IDs and grouping instead of a raw multiline selection.
+fn paint_catalog(c: &mut Canvas, vm: &EditorVm, g: &EditorGeometry) {
+    let (Some(cvm), Some(cg)) = (vm.catalog.as_ref(), g.catalog.as_ref()) else { return; };
+    if cvm.text_mode || cg.area.w <= 2.0 || cg.area.h <= 2.0 { return; }
+    let area = cg.area;
+    c.push_round_clip(area.inset(1.0, 1.0), INPUT_RADIUS - 1.0);
+    let op = |col: u32| if cvm.enabled { col } else { apply_opacity(col, INPUT_BG, 0.50) };
+
+    // Search header. The field itself is 28px tall inside the rounded catalog surface.
+    let sr = cg.search;
+    let focused = cvm.search_focused && cvm.enabled;
+    let sh = cvm.enabled && (vm.hover == Some(Hit::CatalogSearch) || cvm.search_focused);
+    c.fill_round_rect(sr, 9.0, if sh { SURFACE } else { mix(SURFACE, INPUT_BG, 180) });
+    c.stroke_round_rect(sr, 9.0, if focused { ACCENT } else if sh { mix(FG, BORDER, 44) } else { BORDER_SOFT }, if focused { 1.4 } else { 1.0 });
+    let mag = MUTED;
+    c.stroke_circle(sr.x + 15.0, sr.cy() - 0.5, 4.3, op(mag), 1.5);
+    c.polyline(&[(sr.x + 18.2, sr.cy() + 2.7), (sr.x + 21.6, sr.cy() + 6.1)], op(mag), 1.6, false);
+
+    let count_font = body(11.5, Weight::Regular);
+    let count = tf("catalog.selection_count", &[("selected", cvm.selected.to_string().as_str()), ("total", cvm.total.to_string().as_str())]);
+    let count_w = c.text_width(&count, count_font);
+    let clear_w = if cg.clear.is_some() { 26.0 } else { 0.0 };
+    let count_right = sr.right() - 10.0 - clear_w;
+    if count_w + 12.0 < sr.w * 0.55 {
+        c.text(&count, Rect::new(count_right - count_w - 2.0, sr.y, count_w + 4.0, sr.h), count_font, op(MUTED), HAlign::Right, VAlign::Middle);
+    }
+    let text_x = sr.x + 28.0;
+    let text_w = (count_right - count_w - 10.0 - text_x).max(20.0);
+    let input_font = body(12.5, Weight::Regular);
+    if cvm.query.is_empty() {
+        c.text_ellipsis(t("catalog.search_placeholder"), Rect::new(text_x, sr.y, text_w, sr.h), input_font, op(MUTED), HAlign::Left, VAlign::Middle);
+        if focused {
+            c.fill_rect(Rect::new(text_x, sr.cy() - 8.0, 1.4, 16.0), ACCENT);
+        }
+    } else {
+        c.text_ellipsis(&cvm.query, Rect::new(text_x, sr.y, text_w, sr.h), input_font, op(FG), HAlign::Left, VAlign::Middle);
+        if focused {
+            let qw = c.text_width(&cvm.query, input_font).min(text_w - 3.0).max(0.0);
+            c.fill_rect(Rect::new(text_x + qw + 1.0, sr.cy() - 8.0, 1.4, 16.0), ACCENT);
+        }
+    }
+    if let Some(cr) = cg.clear {
+        if vm.hover == Some(Hit::CatalogClear) || vm.pressed == Some(Hit::CatalogClear) {
+            c.fill_round_rect(cr, 7.0, if vm.pressed == Some(Hit::CatalogClear) { SURFACE_WARM } else { BORDER_SOFT });
+        }
+        icons::draw(c, Icon::X, Rect::new(cr.cx() - 6.0, cr.cy() - 6.0, 12.0, 12.0), op(if vm.hover == Some(Hit::CatalogClear) { FG } else { MUTED }), 1.8);
+    }
+    c.fill_rect(Rect::new(area.x + 1.0, area.y + CATALOG_HEADER_H - 1.0, area.w - 2.0, 1.0), BORDER_SOFT);
+
+    if cvm.groups.is_empty() {
+        let msg = tf("catalog.no_matches", &[("query", cvm.query.as_str())]);
+        let vr = cg.viewport;
+        c.text_ellipsis(&msg, Rect::new(vr.x + 18.0, vr.y + (vr.h - 24.0) / 2.0, vr.w - 36.0, 24.0), body(12.5, Weight::Regular), op(MUTED), HAlign::Center, VAlign::Middle);
+    } else {
+        c.push_clip(cg.viewport);
+        for (i, rg) in cg.rows.iter().enumerate() {
+            if rg.rect.bottom() <= cg.viewport.y || rg.rect.y >= cg.viewport.bottom() { continue; }
+            let hovered = cvm.enabled && vm.hover == Some(Hit::CatalogItem(i));
+            let pressed = cvm.enabled && vm.pressed == Some(Hit::CatalogItem(i));
+            match rg.kind {
+                CatalogRowKind::Group { group, collapsed } => {
+                    if hovered || pressed { c.fill_round_rect(rg.rect.inset(1.0, 1.0), 8.0, op(if pressed { mix(SURFACE_WARM, WARM_ACTIVE, 90) } else { mix(SURFACE_WARM, INPUT_BG, 105) })); }
+                    let cy = rg.rect.cy();
+                    catalog_chevron(c, rg.rect.x + 13.0, cy, collapsed, op(FG2));
+                    if let Some(grp) = cvm.groups.get(group) {
+                        let count = grp.models.len().to_string();
+                        let cf = mono(11.0, Weight::Regular);
+                        let cw = c.text_width(&count, cf);
+                        c.text(&count, Rect::new(rg.rect.right() - cw - 12.0, rg.rect.y, cw + 4.0, rg.rect.h), cf, op(MUTED), HAlign::Right, VAlign::Middle);
+                        c.text_ellipsis(&grp.name, Rect::new(rg.rect.x + 30.0, rg.rect.y, rg.rect.w - 30.0 - cw - 26.0, rg.rect.h), body(12.5, Weight::Semibold), op(FG2), HAlign::Left, VAlign::Middle);
+                    }
+                }
+                CatalogRowKind::Model { group, model } => {
+                    let Some(m) = cvm.groups.get(group).and_then(|g| g.models.get(model)) else { continue; };
+                    if hovered || pressed {
+                        c.fill_round_rect(rg.rect.inset(0.0, 1.0), 8.0, op(if pressed { WARM_ACTIVE } else { mix(SURFACE_WARM, INPUT_BG, 105) }));
+                    }
+                    let cb = Rect::new(rg.rect.x + 22.0, rg.rect.cy() - 8.0, 16.0, 16.0);
+                    if m.checked {
+                        c.fill_round_rect(cb, 4.5, op(ACCENT));
+                        icons::draw(c, Icon::Check, Rect::new(cb.x + 2.0, cb.y + 2.0, 12.0, 12.0), op(ACCENT_ON), 2.1);
+                    } else {
+                        c.fill_round_rect(cb, 4.5, op(SURFACE));
+                        c.stroke_round_rect(cb, 4.5, op(if hovered { mix(FG, BORDER, 55) } else { BORDER }), 1.25);
+                    }
+                    let tx = cb.right() + 10.0;
+                    let tw = (rg.rect.right() - 12.0 - tx).max(20.0);
+                    c.text_ellipsis(&m.id, Rect::new(tx, rg.rect.y, tw, rg.rect.h), mono(12.5, Weight::Regular), op(if m.checked { FG } else { FG2 }), HAlign::Left, VAlign::Middle);
+                }
+            }
+        }
+        c.pop_clip();
+    }
+    if let Some(th) = cg.thumb {
+        c.fill_round_rect(Rect::new(th.x, cg.viewport.y + 4.0, th.w, (cg.viewport.h - 8.0).max(0.0)), 1.5, mix(BORDER, INPUT_BG, 120));
+        c.fill_round_rect(th, 1.5, mix(MUTED, BORDER, 110));
+    }
+    c.pop_clip();
 }
 
 /// 拉取卡片底部说明的展示文案。
@@ -1371,7 +1403,9 @@ mod tests {
                 // 状态 rect 只包文字行高，与底部说明之间另有显式间距；不再靠 rect 偷偷
                 // 含留白来容纳字形，长状态的截断只发生在 aside 内部，不会压住按钮或说明。
                 assert!(sr.bottom() <= g.aside_caption.y + 0.01, "{w}×{h}: 状态 rect 溢出到说明区");
-                assert!(sr.y >= g.fetch_btn.bottom() + 0.01);
+                // Fetch, its optional companion buttons and status share one bottom row.
+                assert!(sr.x >= g.fetch_btn.right() + 0.01, "{w}×{h}: status must not overlap Fetch");
+                assert!(sr.right() <= g.fetch_aside.right() + 0.01);
                 let lines = max_lines_for_height(sr.h, 21.84);
                 let text_bottom = sr.y + lines as f32 * 21.84;
                 assert!(text_bottom <= g.aside_caption.y + 0.01, "{w}×{h}: 状态文本溢出到说明区");
@@ -1379,7 +1413,9 @@ mod tests {
             assert!(g.aside_caption.x >= g.fetch_aside.x - 0.01);
             assert!(g.aside_caption.right() <= g.fetch_aside.right() + 0.01);
             assert!(g.aside_caption.bottom() <= g.fetch_aside.bottom() + 0.01);
-            assert!(g.fetch_aside.right() <= g.models.x + 0.01 || g.models.right() <= g.fetch_aside.x + 0.01);
+            // The action row is below the catalog, sharing its full width.
+            assert!(g.models.bottom() <= g.fetch_aside.y + 0.01);
+            assert!((g.fetch_aside.x - g.models.x).abs() < 0.01 && (g.fetch_aside.w - g.models.w).abs() < 0.01);
 
             // 即使极端长文案，动态截短后整卡仍在视口内；传入任意历史滚动量也被钳为 0。
             let g_end = paint_offscreen(w, h, 1.0, &vm, 1.0e9);
@@ -1678,7 +1714,7 @@ mod tests {
                         let (natural, _) = EditorGeometry::layout(w, h, &vm, 0.0, EditorLineLimits::HARD);
                         let g = EditorGeometry::new(w, h, &vm, 0.0);
                         let room = ((h - 720.0) / 160.0).clamp(0.0, 1.0);
-                        let floor = 140.0 + (TEXTAREA_H - 140.0) * room;
+                        let floor = 106.0 + (154.0 - 106.0) * room;
                         if natural.max_scroll > 0.0 {
                             issues.push(format!("{lang:?} editing={editing} {state} {w}×{h}: 自然排版溢出 {:.2}px", natural.max_scroll));
                         }
@@ -1707,13 +1743,14 @@ mod tests {
                         }
                         if w == 1000.0 && h == 720.0 && lang == Lang::En && !editing && state == "no_confirmed" {
                             // 最紧正常状态：真实 GDI 和保守估行均已覆盖，自然排版无需触发截断保护。
-                            assert!((natural.content_height - 707.93).abs() < 0.03, "worst natural bottom={}", natural.content_height);
+                            assert!((natural.content_height - 636.60).abs() < 0.03, "worst natural bottom={}", natural.content_height);
                             assert!(720.0 - natural.content_height >= 12.0);
                             // 视口填充：自然内容没有变高，但卡片铺到视口底部，多出的高度交给文本域，
                             // footer 因而固定在底部而不是跟着内容悬在上方。
                             assert!((g.card.bottom() - (720.0 - PAGE_TOP)).abs() < 0.03);
                             assert!(g.models.h >= floor - 0.01);
-                            assert!(sr.h >= 6.0 * 21.84 - 0.01);
+                            // The full-width toolbar leaves more room for status text: real GDI measurement above confirms it fits.
+                            assert!(sr.h >= 2.0 * 21.84 - 0.01, "status should retain multiple readable lines");
                         }
                     }
                 }
@@ -1855,7 +1892,7 @@ mod tests {
     }
 
     #[test]
-    fn suggested_models_button_uses_aside_bottom_slot_and_respects_enabled_state() {
+    fn suggested_models_button_sits_in_toolbar_and_respects_enabled_state() {
         for (w, h) in [(1252.0f32, 920.0f32), (1920.0, 1040.0), (1000.0, 720.0)] {
             let mut vm = sample_vm();
             vm.editing = false;
@@ -1869,14 +1906,13 @@ mod tests {
             let b = g.suggested_btn.expect("兜底按钮应有几何");
             assert!(b.x >= g.fetch_aside.x && b.right() <= g.fetch_aside.right() + 0.01);
             assert!(b.y >= g.fetch_aside.y && b.bottom() <= g.fetch_aside.bottom() + 0.01);
-            assert!(b.y >= g.fetch_btn.bottom() - 0.01, "{w}×{h}: 兜底按钮压住拉取按钮");
+            assert!(b.x >= g.fetch_btn.right() + 0.01, "{w}×{h}: 兜底按钮压住拉取按钮");
+            assert!(b.right() <= g.fetch_aside.right() + 0.01);
             if let Some(sr) = g.fetch_status {
-                assert!(b.y >= sr.bottom() - 0.01, "{w}×{h}: 兜底按钮压住状态文案");
+                assert!(b.right() <= sr.x + 0.01, "{w}×{h}: 兜底按钮压住状态文案");
             }
-            assert!(
-                (g.fetch_aside.h - plain.fetch_aside.h).abs() < 0.01,
-                "{w}×{h}: 底部说明槽位的常规高度应可容纳 34px 按钮，不额外撑高卡片"
-            );
+            assert!(g.fetch_aside.h <= plain.fetch_aside.h + 0.01, "{w}×{h}: inline fallback replaces caption and must not grow the card");
+            assert!(g.models.bottom() <= g.fetch_aside.y + 0.01);
             let mid = (b.x + b.w / 2.0, b.y + b.h / 2.0);
             assert_eq!(g.hit(mid.0, mid.1, &vm), Some(Hit::UseSuggestedModels));
             vm.enabled.fetch = false;

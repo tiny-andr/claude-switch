@@ -10,4 +10,5 @@ pub mod netcheck;
 pub mod service;
 pub mod settings;
 pub mod templates;
+pub mod update;
 pub mod vault;

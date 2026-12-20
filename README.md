@@ -9,12 +9,14 @@ Two entry points: a native Windows GUI, and a console CLI for Windows and Linux 
 ## Features
 
 - Manage providers: name, base URL, auth mode (`bearer` / `api_key`), key, models, default model and an optional separate models URL
-- Fetch a provider's model list online and check a key with one minimal request
+- Fetch a provider's model list online and browse it as a searchable, collapsible checklist, with **Deselect all** and a lossless multiline text fallback
+- Check one model at a time with a minimal request and inspect the upstream HTTP status and raw response body in a modal; probes to the official OpenCode Go endpoint include the session routing header it requires
+- A Settings dialog for interface language, launch at sign-in, masking saved keys on screen, and a manual GitHub release check
 - Apply: write the base URL, key and model into Claude Code's `settings.json`, and register the key as trusted in Claude Code's own config so it does not ask again
 - Undo the last apply
 - Export / import all providers as plaintext JSON
 - Before writing, check for running Claude Code sessions; refuse when busy or when the state is unknown
-- Optional autostart: start with Windows for the current user; toggle it in the title bar, left of the language selector, with no administrator rights required
+- Autostart for the current user, on by default for a new setup and controlled from Settings, with no administrator rights required
 
 ## Platforms
 
@@ -39,18 +41,22 @@ On Windows this produces `target/release/ClaudeSwitch.exe` and `ClaudeSwitchCli.
 
 ## Using the GUI
 
-1. The hero shows the config currently active on disk (base URL, masked key, primary model)
-2. Under "Providers & Models" add a provider: base URL, auth mode, key, then fetch the model list or type model IDs, and save. Saving only writes ClaudeSwitch's own store, never Claude's config
-3. Pick a model, click "Test selected key" to confirm it works
-4. Click "Apply selected model to Claude"
-5. Start a new Claude Code session; running sessions are not refreshed
-6. "Undo last switch" restores the fields changed by the last apply
+1. The hero shows the config currently active on disk: primary model, base URL, and the Auth Key value only (no `ANTHROPIC_AUTH_TOKEN =` / `ANTHROPIC_API_KEY =` prefix). With "Mask keys" on, the key is masked; turn it off in Settings to see the full value. Each of the base URL and Auth Key rows has its own Copy button fixed on the right. Long values are ellipsized in the flexible value column and never push Copy out; Copy always puts the complete underlying value on the clipboard. Confirmation is inline: the button turns green with a check and “Copied” for 1.5 seconds, with no additional success toast.
+2. Click **Settings** immediately to the right of **Providers & Models** (same capsule style as **Add provider**). It contains the language dropdown, **Launch at sign-in**, **Mask keys**, and **Check for updates** with its result shown directly to the right of the button. Close it with Done, the ×, or Esc.
+3. Under "Providers & Models" add or edit a provider: base URL, auth mode, key, then fetch the model list or type model IDs, and save. Saving only writes ClaudeSwitch's own store, never Claude's config. After a successful fetch, the full-width model area becomes a structured catalog below its search field: group headers collapse and expand, each model has a checkbox, and the list scrolls vertically with the mouse wheel or Page Up/Down/Home/End. Changing a checkbox updates the canonical model list. **Deselect all** sits between **Fetch models** and **Edit as text**: it clears every checked model, including filtered-out or manually added checked entries, while keeping all fetched rows available to re-check. With zero selected it stays in place, disabled. **Edit as text** switches to the lossless multiline editor; edits there are parsed back into checked rows, and IDs not in the fetched list are preserved as checked rows (IDs with no recognized family appear under "Other models"). Fetching again replaces the fetched catalog. A successful fetch reports only its result; the permanent footer note already explains that Save writes to this tool's library and leaves Claude's config unchanged.
+4. Pick exactly one model in the Models column. Right-click that row (right-click itself selects it) and choose the single action **Test selected model**. The bottom of the workbench no longer has a Test button, and there is no multi-select test.
+5. The check dialog opens immediately and shows progress, then the HTTP status, elapsed time, and the **Response body (raw)** exactly as returned by the upstream (wrapped only to the panel width; scroll for long bodies). It is not a friendly rewrite of the response. A transport failure has no HTTP body and shows its diagnostic instead. A valid HTTP 200 message that stopped because it reached the output-token cap (`stop_reason: "max_tokens"`) is still a usable key/model response. The request timeout remains 15 seconds. Close with Esc or Close; Cancel stops a check in progress.
 
-The GUI uses the standard Windows title bar and window frame, so dragging, resizing, snapping, and moving between monitors with different display scaling follow Windows. The language selector sits at the right of the app's own top toolbar just below the title bar, and the Home screen's language and autostart controls are laid out from the right edge of that toolbar.
+   OpenCode Go's official Messages endpoint requires a stable conversation identifier in `x-opencode-session`; Claude Code sends its own native session identifier when you chat, which is why a provider can work in Claude Code yet fail a bare probe with HTTP 400 `MissingSessionID`. For OpenCode Go's official bases `https://opencode.ai/inference/go` and `https://opencode.ai/inference/go/anthropic` (the base used by the built-in template and existing saved providers), ClaudeSwitch sends that header with a fresh opaque UUID for each standalone probe. The identifier is routing metadata, not a credential: it is generated from OS randomness, is not saved, and is never logged. No routing header is sent to other providers or to the separate OpenCode Zen/Anthropic endpoint.
+6. Click "Apply selected model to Claude", then start a new Claude Code session; running sessions are not refreshed. "Undo last switch" restores the fields changed by the last apply.
 
-The default layout uses a compact density: tighter spacing, smaller control chrome, and fewer repeated helper sentences, so more providers and models fit on screen without scrolling. Validation, masking, destructive-action, busy and recovery notices remain visible. Copying an existing key is confirmed by the button changing to “Copied” for 1.5 seconds; it does not also show a success toast. In Add/Edit Provider, the save footer stays at the bottom of the window; when the window is taller than the form needs, the extra space goes to the model list and its fetch panel instead of leaving a blank area under the footer.
+The GUI uses only the standard Windows title bar and window frame; there is no second in-client toolbar. Content starts directly below the native title bar with consistent margins, and dragging, resizing, snapping, and moving between monitors with different display scaling follow Windows. Language and autostart live only in Settings.
 
-To the left of the language selector is the autostart switch: a knob on the right with an accent-tinted capsule means on; a knob on the left on the neutral warm capsule means off. Turning it on launches ClaudeSwitch whenever you sign in to Windows. Turning it off deletes both the startup entry in the current user's registry and its same-named Windows approval record, leaving nothing behind. After moving or updating the app, run the new `ClaudeSwitch.exe` once and it rewrites the registered path to itself.
+The layout keeps the compact density: tighter spacing, smaller control chrome, and fewer repeated helper sentences. Validation, masking, destructive-action, busy and recovery notices remain visible. In Add/Edit Provider the fields span the card width, **Fetch models**, **Deselect all**, and **Edit as text** sit in one row below the model catalog, and the save footer stays at the bottom of the window. Settings keeps a retained baseline of the dimmed page and dialog: hovering its controls or moving through the language list restores and repaints only that control's damaged rectangle instead of rebuilding the whole window. When the window is taller than the form needs, the extra height goes to the structured model catalog; there is no right-hand fetch panel. Rounded corners and circular controls are rasterized with analytic coverage, so edges stay smooth at 100%, 125%, 150%, and 200% display scaling.
+
+**Launch at sign-in** is on by default for a new setup. It is applied once when the app first runs with registry access; if Windows already records an enabled or deliberately disabled startup state, that state is kept. Turning it on launches ClaudeSwitch whenever you sign in to Windows. Turning it off deletes both the startup entry in the current user's registry and its same-named Windows approval record, leaving nothing behind. After moving or updating the app, run the new `ClaudeSwitch.exe` once and it rewrites the registered path to itself. **Mask keys** is also on by default; it only changes what is shown on screen and in the saved-key fields, never what Copy or the provider store holds.
+
+**Check for updates** runs only when you click it inside Settings. It asks the public GitHub API for this repository's latest release over HTTPS (no API key or provider credentials are sent), compares it with the running version, and reports in place whether an update is available or this is the current version. Offline, timeout, rate-limit, and invalid-response cases have their own inline messages. It does not download or install anything and does not check in the background.
 
 ## Using the CLI
 
@@ -87,7 +93,7 @@ Exit codes: 0 success; 2 usage or input error; 3 busy, retryable; 4 blocked (for
 |---|---|
 | `%USERPROFILE%\.claude\settings.json` (Linux: `$HOME/.claude/settings.json`) | Only whitelisted fields (base URL, key, models); the content is validated before writing |
 | `%USERPROFILE%\.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`) | Adds the last 20 characters of the applied key to `customApiKeyResponses.approved` so Claude Code stops asking to trust it |
-| `%LOCALAPPDATA%\ClaudeSwitch\` | ClaudeSwitch's own data: provider store `state.dat`, log, lock file, GUI preferences (`prefs.json`) |
+| `%LOCALAPPDATA%\ClaudeSwitch\` | ClaudeSwitch's own data: provider store `state.dat`, log, lock file, and non-secret GUI preferences in `prefs.json` (language, on-screen mask preference, and a one-time autostart-default marker — not the live autostart switch state) |
 | Linux: `$XDG_DATA_HOME/claude-switch/` (default `~/.local/share/claude-switch/`) | Same as above |
 | Registry `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` | Only when autostart is on: value `ClaudeSwitch` (`REG_SZ`, the quoted path of the current exe) |
 | Registry `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run` | Enabled/disabled state recorded by Windows; the same-named value for ClaudeSwitch is deleted on enable and disable, so it is absent when on normally and nothing remains when off |
@@ -99,6 +105,10 @@ Provider store: on Windows `state.dat` is encrypted with DPAPI for the current u
 - Before writing, running Claude Code sessions are checked; writing only proceeds when all are idle. Unknown state is treated as busy
 - The GUI and the CLI share one lock; two processes never write the store concurrently
 - Undo restores only the fields changed by the last apply
+- Provider credentials and model-list requests go only to the provider you configured. The only other network request is the opt-in **Check for updates** click, which sends an anonymous HTTPS GET to GitHub's public releases API for this repository
+- Raw upstream response bodies from a connection test stay in GUI memory for the result dialog and are never written to logs, the provider store, CLI stdout/stderr, or error messages. The dialog displays at most the first 64 KiB; the underlying network read remains bounded to 1 MiB
+- The OpenCode Go session header is added only for the official HTTPS Go Messages endpoints (`/inference/go/v1/messages` and `/inference/go/anthropic/v1/messages`). It is a random per-probe routing ID, never an authentication secret or persistent user identifier; authentication still uses only the provider key you configured
+- **Mask keys** affects display and the saved-key field only. Explicit Copy actions always copy the complete value even while it is masked
 
 ## Build and test
 
@@ -113,6 +123,10 @@ The Windows target needs the MSVC toolchain. Tests do not touch the network, the
 - No support for multiple Claude profiles, or for a `settings.json` under a custom `CLAUDE_CONFIG_DIR`
 - Applying does not restart running Claude Code sessions
 - Model list fetching only understands `GET {base URL}/v1/models` (Anthropic-style `data[].id`) or an explicitly configured OpenAI-compatible models URL
+- Catalog grouping is a conservative presentation heuristic: explicit `namespace/model` IDs use the namespace, well-known model families are grouped by name, and everything else goes under "Other models". The saved model list is still the exact IDs; use **Edit as text** whenever you want to see or change it without grouping
+- The raw response viewer shows the first 64 KiB; an upstream body over 1 MiB is cut off and flagged. Non-200 responses still keep their real HTTP status and raw body instead of being turned into a summarized success or failure
+- The update checker only reports GitHub's latest published release; it does not download, install, or run an update itself
+- OpenCode Go compatibility is scoped to the official HTTPS Go Messages endpoints under `https://opencode.ai/inference/go` and `https://opencode.ai/inference/go/anthropic`. A proxy, mirror, or custom path that also rejects requests without `x-opencode-session` is not detected automatically, and model-list requests do not claim to be chat sessions
 - Session detection only recognizes `claude` processes and `node`/`bun` processes whose command line contains `@anthropic-ai/claude-code`; other launch methods are not detected, exit those sessions yourself
 - No GUI and no autostart on Linux
 - Autostart applies only to the current Windows user's sign-in; it is not a system service, and Windows may delay `Run` entries at its own discretion

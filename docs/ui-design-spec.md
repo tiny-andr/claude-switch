@@ -981,6 +981,107 @@ hero / editor-hero 深色底上的暖白 surface 透明度一览：
 - `cargo test --locked --test cli_acceptance -- --test-threads=1`：**4 passed**；`cargo test --locked --test lead_acceptance`：**3 passed**。CLI/服务安全语义未改。
 - `cargo build --release --locked`：退出码0，产出 `target/release/ClaudeSwitch.exe`（962048字节）与 `target/release/ClaudeSwitchCli.exe`（719872字节）。不涉及版本号变更，不自动提交；便携 zip 仅在提交/发版时重新生成。
 
+## 附录 E：设置、无工具条、原始响应、结构目录与解析抗锯齿（2026-12-20 增量）
+
+本附录记录用户审阅紧凑版后批准的新契约。正文 §1–§4 与附录 C/D 保留为原型及上一阶段的历史依据；与本节冲突的旧描述（客户区顶部工具行、Hero 环境变量前缀、底部测试按钮、编辑页右侧拉取卡片、GDI+ 矢量提交）以本节为准。实现仍保持 `view.rs` 的唯一几何 → `view_*.rs` 只画 → `ui.rs` 控制器的边界。
+
+### E.1 设置与默认值
+
+- 工作台标题栏左侧是完整标题，紧接着 Soft 胶囊「设置」（齿轮矢量图标），「新增供应商」仍在最右；两者同高/同圆角/同阴影 token。几何给 18px Semibold 逐字 GDI 标题预留含 DPI hinting 的宽度，宽窗口下「供应商与模型」和「Providers & Models」都必须完整，不得被截成省略号或压到按钮下面。
+- 图标 `Icon::Settings` 是第 23 枚矢量图标。设置弹窗 `SettingsGeometry` 宽 560 逻辑 px、三行分组控件各 54px：语言下拉框（右侧实时弹出原语言菜单）、「登录时自动启动」拨钮、「隐藏密钥」拨钮；下方同一行左侧「检查更新」按钮、右侧内联结果图标+最多两行文字；底部版本号与 Primary「完成」。×、Esc、完成均可关闭；关闭/退出会取消并回收在途更新线程。
+- `prefs.json` 仅存 `language`、`mask_keys`（serde 缺省 true）与 `autostart_default_applied`（缺省 false）。旧版只有 `language` 的文件读入后隐藏密钥仍默认开。实时自启状态不进 prefs。
+- 新配置默认开启自启：首次运行按 `default_autostart_action` 决策——已将默认落定则无事；注册表读不到则稍后重试；已启用或 Windows 明确停用（含 `StartupApproved` 记录）则保留；只有确认未启用且无用户停用记录才调用一次 `enable_current`，成功后写标记并回读。关闭行为及清理不变。该默认决策有纯函数单测；任何 GUI 沙箱必须预置已落定标记，禁止对真实注册表验证默认写入。
+
+### E.2 更新检查
+
+- `src/update.rs` 不新增依赖。只由点击触发 `GET https://api.github.com/repos/tiny-andr/claude-switch/releases/latest`；HTTPS、15 秒、1 MiB、不跟随重定向、不发任何 Key/凭据，解析最新稳定 Release 的语义版本并与 `CARGO_PKG_VERSION` 比较；Release 跳转链接只接受同仓库。
+- `UpdateStatus` 区分可更新、已最新、无 Release、取消、超时、网络、HTTP 状态、限流、响应无效/过大/输入无效。GUI 在按钮右侧以成功/信息/警告/错误 tone 显示内联结果或旋转忙碌态；无自动下载、安装、后台轮询。CLI 无此命令，帮助与输出契约未改。
+
+### E.3 去工具条与全局圆角抗锯齿
+
+- 不再调用客户区旧工具行绘制；主页面从原生标题栏下方 `PAGE_TOP=S8` 直接开始，Hero 与工作台保持紧凑间距；编辑页 `doc_top=PAGE_TOP`。原生 EDIT 可占满客户区高度，整页滚动仍仅在受限矮视口兜底。
+- `paint.rs` 移除 GDI+ 矢量栅格化，改为自有 CPU 解析覆盖率：圆角矩形填充/描边/裁剪、圆、椭圆、环、渐变、线段圆帽与折线连接均按像素覆盖面积混合 alpha，再以 GDI 提交像素与 ClearType 文字。覆盖计算不依赖 GDI+ 抗锯齿质量或显示缩放取整。
+- 回归：在 100%/125%/150%/200% 与独立 24×24 超采样参考比较圆角填充/描边/裁剪、圆填充/圆环对称、圆裁剪渐变连续性；最大覆盖率误差约 0.024，平均 ≤0.0009（内部线性/感知通道说明见测试）。光栅化性能不在自动化测试中承诺；以 release 实机响应为准。
+
+### E.4 Hero 值与固定右侧复制
+
+- Hero 的认证行只显示 Auth Key 的**值**，不显示 `ANTHROPIC_AUTH_TOKEN =` / `ANTHROPIC_API_KEY =`；有 token 用 token，否则用 api_key，均无则未设置。隐藏密钥开启时显示 `mask_key`（已有 token 沿用其打码规则），关闭时显示完整原值；连接档案里的已保存 Key 同步遵守同一偏好，编辑框仍保持既有掩码/密码焦点规则。
+- Base URL 与认证 Key 各占固定右对齐的一行，标签列之后是可伸缩值列，最右是固定宽度复制按钮胶囊（宽度取 Copy/Copied 较宽者，状态变化不推挤值列）。值超宽只在自身矩形内以省略号收尾，绝不覆盖/挤掉按钮；按钮深色半透底，hover/pressed/disabled/focus 齐备。
+- 点复制读取完整底层字符串（检测到的当前配置地址或原始 token/key，不是打码文本、不是界面省略号文本）写剪贴板。成功仅在所点按钮上显示绿色对勾 + 「已复制」保持 1.5 秒，同一计时器互斥更新 Base/Key，不弹成功 toast；失败才走错误 toast。控制器测试覆盖显示值随偏好切换而复制源不变；隔离 release 实测关闭打码后复制到剪贴板的假 token 为完整 36 字符原值，按钮原地变绿，无额外 toast。
+
+### E.5 单模型检测与原始响应模态
+
+- 底部操作台永久移除测试按钮，只保留 Undo/Apply 与既有三行状态；没有多选检测。主界面在可见 Models 行上右键（`WM_RBUTTONDOWN/UP`）先单选中该行，再在指针附近弹出 `ContextMenuGeometry`：小圆角浮层，唯一动作带 Key 图标与「测试所选模型」，锚点及面板夹在当前客户区安全边距内。点击动作、Enter/Space 执行该行；Esc/点外部/滚轮收起，不串到旧选择。
+- 打开即建 `TestResultVm` 并模态显示 Provider/模型副标题、进行中/取消中状态；完成后给 HTTP 状态、耗时、tone 与既有简短诊断。`TestResultGeometry` 最大 720×520，随客户区收缩；底部进行中显示取消动作，结束显示 Primary 关闭。Esc 进行中取消、结束关闭；方向键/PageUp/PageDown/Home/End 与滚轮滚动原始正文。
+- `netcheck::KeyCheckResult.raw_http: Option<RawHttpResponse>` 保存实际 HTTP 状态、正文与截断标志。HTTP 200 与所有非 200 状态都附真实正文；非 200 仍保留原分类/tone，不因有正文改成成功。传输失败/取消没有 HTTP 体则 `None`，弹窗只显示传输诊断。GUI 原始正文上限 64 KiB（UTF-8 字符边界截断并标注），网络读取上限仍 1 MiB。原始正文不重排 JSON、不美化、不摘要；只在视口内按宽折行、保留换行/缩进/制表，滚动显示。模态只展示，不写日志/库/CLI。
+- `max_tokens` 语义：请求示例上限 32 限制的是**输出 token**，不是字符数；英文/中文/符号的 token 数与可见字符数不可直接等同，返回超过 32 字符合法。达到上限时上游通常仍返回合法 HTTP 200 Anthropic `message`（`stop_reason:"max_tokens"`），这正是截断而非失败的信号。`parse_message_reply` 的成功条件仍是 message 对象、content 为非空数组；新增回归用超过 32 字符的合成回复与 `stop_reason:"max_tokens"` 确认判为可用。15 秒请求超时保留（用户接受路由排队可能耗时）；界面可取消。CLI 摘要/JSON 不输出原始正文，契约未改。
+- 回归确认 HTTP 200 原始正文逐字保留、429 错误体逐字保留且分类不变、摘要仍不泄露正文、`max_tokens` 可用。隔离 release 用手工回环假上游实际看到：200 绿色弹窗原样 JSON 至 `usage.output_tokens: 32`，键盘翻页显示余下右花括号；429 琥珀弹窗显示真实 `rate_limit_error` 原文；`.invalid` 无 HTTP 时只显示传输诊断。未向任何真实供应商发送请求。
+
+### E.6 通栏模型目录与结构化目录
+
+- 字段宽度全部铺满卡片内容列。拉取按钮行在模型区下方：Outline「拉取模型列表」（拉取中变取消/正在取消并禁用）、成功后 Soft「改为文本编辑」/「返回列表」、其右为既有状态图标+文案与建议模型兜底；说明在下方。剩余高度只扩大 `g.models`；不再画右侧 aside。默认 1252×920 与1000×720都保持页脚贴底、整卡可见，自然底边由 GDI 断言。
+- 只有成功且过滤后保留的拉取才 `init_catalog`：按接口顺序保存 fetched、默认全选；原生多行 EDIT 持有规范文本，视觉模式下隐藏但值仍在，勾选/取消通过 `write_catalog_to_models_edit` 回写换行分隔的原始 ID。取消/失败/空结果不替换目录或文本；再次成功拉取重置目录、清查询与折叠。
+- 标题「Model IDs…/模型 ID…」下是圆角框：顶部 44px 头部内嵌搜索框（放大镜、placeholder/query/caret、右侧可见范围已选计数与有查询时的清除 ×），下方 1px 分隔线和裁剪视口。每个分组标题 30px：折叠/展开箭头、组名、数量；每个模型行 28px：自定义方形复选框（accent 填充 + 对勾）与等宽 ID。组标题和行 hover/pressed 不同暖色底，禁用时整体淡化；活动滚动条是视口右侧 3px 圆头滑块，真实内容高/视口/滑块位置由 `CatalogGeometry` 计算。
+- 搜索对可见 ID 做大小写不敏感子串过滤；查询非空时只显示匹配项、临时忽略折叠让命中全部可见，计数只算可见组/可见已选；无匹配显示本地化空态。清除/退格/实时输入更新；当前自绘搜索处理 ASCII/Unicode `WM_CHAR`，未实现中文输入法组合窗（可用英文子串或改文本编辑）。关闭查询后原折叠状态恢复。
+- 分组故意保守：含显式 `namespace/id` 用 namespace；否则已知家族（Claude、GPT、OpenAI o-series、Gemini、DeepSeek、Qwen、Llama、Mistral、Grok、GLM、Kimi、Doubao、MiniMax、Phi、Command、Sonar、ERNIE、Yi）在名称等于家族名或后缀为分隔符/版本数字时归组（如 `qwen3-coder-plus`→Qwen，`yield-model` 不误入 Yi）；未知统一「其他模型」。这是显示层启发式，不改保存的 ID，也不承诺上游命名空间语义；第一版供用户实机审阅后再决定是否调整规则。
+- 滚轮在目录区域按每格三行滚动并夹紧 `[0,max_scroll]`，不带动整页；搜索框聚焦时方向键/PageUp/PageDown/Home/End同样滚动。控制器回归直接断言默认1252×920上映射指针(599,521)一格=84px、上下夹紧、`edit_scroll`不动、`qwen3` 归入 Qwen；release 实机键盘翻页实际滚到 Gemini/DeepSeek 后续组；`WM_MOUSEWHEEL` 消息路径另用带临时诊断的 debug 实例（诊断代码已移除）校正跨 DPI 合成坐标后确认 `catalog.scroll` 由 0→84→168，最终 release 的清洗代码与控制器回归见下。
+- 「改为文本编辑」无损显示底层多行 EDIT（选中集合同步写回，取消勾选的 ID 确实不在文本中）；手动增删改后「返回列表」重新解析去重：fetch 内 ID 还原勾选/顺序，未知自定义 ID 作为 extras 保留并勾选、按同一规则显示在分组中，不静默丢弃。实机用假上游49个模型验证折叠/重排、取消勾选计数48/49、错误拼写空态、正确搜索亚组、清空恢复、手动追加 `my-manual-model` 后返回列表保留为 Other models 且可搜索。取消编辑不写库。
+
+### E.7 本轮最终验证（2026-12-20）
+
+- `cargo check --locked --all-targets`：成功，无警告；`git diff --check`：成功。
+- `cargo test --locked --lib`：**199 passed, 1 failed**；唯一失败为既有已知环境差异 `i18n::tests::prefs_round_trip_invalid_and_missing`（ZhCn/En 回退）。包含新增 `update` 模块、`KeyCheckResult.raw_http` 成功/非200原文、`max_tokens` 可用、`UiPrefs` 旧文件打码默认等。非 Windows 的 `update`/ureq 分支本机未编译运行。
+- `cargo test --locked --bin ClaudeSwitch -- --test-threads=1`：**134 passed, 1 failed, 1 ignored**。唯一失败为既有基线 `ui::paint::tests::translucent_text_and_tracked_text_handle_negative_and_offscreen_coordinates`（`got 89`，本轮未改该 GDI 半透明文字路径）；忽略项是需显式触发的真实剪贴板测试。包含 view 32项、view_editor 全量、paint 圆角新测试、设置/默认自启纯决策、打码/复制源、目录滚轮控制器回归。
+- `cargo test --locked --test cli_acceptance -- --test-threads=1`：**4 passed**；`cargo test --locked --test lead_acceptance`：**3 passed**。CLI 契约未改。
+- `cargo build --release --locked`：退出码0（最终时间/哈希见交付报告），同时产出 GUI 与 CLI。隔离 `tmp/compact-visual/` 沙箱只含假 Key/假库，`prefs.json` 预置自启默认已处理；通过 release GUI 实际查看主界面中/英、设置默认开打码、语言切换持久化、关闭打码、Hero复制内联反馈与过期、中文旧标题截断修复、右键单选菜单。以仅监听 `127.0.0.1` 的临时假上游查看拉取目录、折叠、取消勾选、搜索/清空、文本回退、手动 ID 保留、真实纵向滚动，以及弹窗原始 HTTP 200/429。设置里的「检查更新」由测试者主动点击一次真实 GitHub 公共 API，按钮先显示 Checking…，随后绿色内联「You're up to date (1.1.0)」。这些开发脚本、导出夹具和截图均在忽略目录，不进入仓库或便携包；本轮没有提交、推送或重新生成 zip。
+
+## 附录 F：设置响应、按钮宽度与目录收尾（2026-12-20 增量，优先于前文）
+
+用户验收确认附录 E 的其余项目通过后，只针对以下四项做聚焦修改；不改变品牌色、字号层级、布局骨架、原生窗口外壳或既有安全不变量。
+
+### F.1 设置悬停延迟：保留式合成
+
+- 根因不是语言列表自身慢，而是旧 `UiState::paint` 每次 `WM_PAINT` 都新建 `Canvas` 并 `render_frame` 全窗 CPU 重画：设置打开时，每个鼠标移动仍重画被遮罩的主页（背景 24 层椭圆、Hero 64 层椭圆、圆角裁剪、文字）、整屏压暗、四层弹窗投影与全部控件。指针事件每次占满一帧，后续高亮只能排队追赶。
+- 现在 `UiState` 保留一块与设备像素同尺寸的前台 `Canvas`，并为设置场景分层：`settings_backdrop` 是中性指针状态的压暗主页（及可能存在的 toast），`settings_baseline` 是遮罩之上带中性 hover 的设置弹窗/语言菜单底图。打开弹窗或任何可见状态变化仍走 `invalidate()`，下一帧重建底图；仅切换“改为文本编辑/返回列表”、定时更新检查的 spinner 这类不改主页的弹层变化走 `invalidate_overlay_only()`，复用已压暗的主页。
+- `on_mouse_move` 在设置和已展开的语言列表中只调用 `invalidate_hover_move(old)`：记录旧、新高亮控件的并集矩形（向外 4px），不触发全窗重建。下一帧 `paint_settings_retained` 从 `settings_baseline` 用 `Canvas::copy_rect_from` 恢复这些逻辑矩形，再对这些矩形 `push_clip` 后调用**同一个** `paint_settings_surface` / `paint_language_menu`。恢复旧区域不会带回旧高亮；新区域按实时 hover/pressed、焦点与字体由原绘制器重新合成。圆角、ClearType、投影、裁剪与无障碍命中均没有第二套实现。
+- `paint_settings` 仍是“压暗+弹窗”的完整入口（测试/独立调用）；控制器复用不含遮罩的 `paint_settings_surface`。`Canvas` 新增 `copy_all_from` / `copy_rect_from`，在拷贝前 flush 双方 GDI 批处理，整像素外扩夹紧；不新增 crate、不换 GDI+、不把设置改成位图控件。
+- 隔离的 release 微基准（同一测试进程，逻辑 1252×920、200% DPI，设备 2504×1840；`paint_settings_retained` 含 CPU 合成，不含系统呈现等待）：旧的全窗路径主页单次约 96ms、整屏压暗约 13ms、设置叠层约 40ms，每次高亮约 140ms；修改后首次建立分层约 150ms，打开语言列表的 overlay-only 重建约 42.5ms，设置控件间悬停约 **1.1–3.8ms**，语言列表七个条目间移动约 **5.1–6.2ms**。这些是开发机测量值，不是所有硬件的帧率承诺；回归以像素等价与事件路径为准。
+- 新增控制器回归 `retained_settings_compositing_matches_full_repaint_for_hover_press_and_menu`：在 125% DPI 下逐个比较保留帧与正常 `render_frame` 的整帧像素，覆盖初始、六个设置控件 hover、语言列表全部条目、移出、按下某语言项、关闭菜单、纯弹层动画重建；全部 0 像素差异，并断言普通 hover 不设 `repaint_full`、损坏矩形保持局部。`profile_*` 临时计时探针已移除。
+
+### F.2 「检查更新」按钮文字溢出
+
+- 根因是 `settings_layout` 用 `upd_idle.max(upd_busy)` 取宽度，其中 `.max` 是字符串字典序：英文空格排在 `i` 前，因此选中的是较窄的 `Checking…`，而不是实际空闲文案 `Check for updates`；按钮估算宽度过小，文字越过右侧描边。
+- 改为分别用与绘制一致的参数（刷新图标 18、图标间距 8、Medium 14、左右 padding 16）计算空闲与忙碌宽度后取数值最大，再保留 148px 下限。纯几何回归 `settings_update_button_reserves_the_wider_idle_or_busy_label` 用真实 GDI 字宽在 EN/简体中文、1000/1252/1920 宽与 100%/125%/150%/175%/200% 缩放下断言两种标签、图标及左右最小内边距都落在按钮与面板内。
+
+### F.3 OpenCode Go 检测 400 `MissingSessionID`
+
+- 事实依据：[OpenCode Go 官方文档](https://opencode.ai/docs/console/go/) 要求对推理请求用 `x-opencode-session` 发送稳定的会话标识，并说明网关识别 Claude Code 的原生会话头。因此 Claude Code 聊天可用，并不等于无会话的裸 `POST /v1/messages` 也应成功；截图中的 400 是网关路由校验，不是 Key 或 `deepseek-v4.1-flash` 失效。
+- **首次返工仍报 400 的根因（已用用户明确授权的真实配置复现并修正）：** 第一版只匹配了 `/inference/go/v1/messages`，但本机真实供应商 `opencode go`（id=2，`deepseek-v4.1-flash`，`ApiKey`）以及 `src/templates.rs` 的内置模板保存的是更长的官方 Claude 专用前缀 `https://opencode.ai/inference/go/anthropic`，实际请求路径为 `/inference/go/anthropic/v1/messages`，因此没有命中判定、仍未发送会话头。修正为只在 HTTPS 主机 `opencode.ai`（ASCII 不区分大小写）且路径恰为 `/inference/go/v1/messages` **或** `/inference/go/anthropic/v1/messages` 时追加 `x-opencode-session: <uuid>`；`/inference/anthropic`、`/inference/zen`、同前缀其他子路径、相似域名及模型 GET 仍排除。UUID 为 RFC 4122 v4；Windows 用系统首选随机源 `BCryptGenRandom`，不可用或非 Windows 时退回标准库随机键控 hasher + 时间/进程/原子序号，并清楚标注它是路由元数据而非认证凭据。每次独立探测生成新标识，不持久化、不写日志、不进入结果摘要，随 `PreparedRequest` 头缓冲一起清零；认证头、Bearer/ApiKey 选择、15 秒、正文上限、重定向策略都不变。
+- 该头不加给其他供应商、普通 Anthropic 兼容网关、`/inference/anthropic`（Zen）、相似主机/路径或模型列表 GET。现有 WinHTTP/ureq agent 本来就标识 `ClaudeSwitch/<version> netcheck`，不伪装成原生 Claude Code 或通用 SDK。GUI 与 CLI 都经同一 `netcheck` 入口，CLI 的 JSON/摘要契约不变。
+- 纯构造单测对两个官方 Base（各含大写主机/尾斜杠归一化，长前缀含实际 `.../go/anthropic`）检查实际路径、UUIDv4 格式、每次不同、认证头和负载 `model=deepseek-v4.1-flash, max_tokens=32`，并检查 Zen、非 Go 路径、相似域名与 HTTP 不带此头；回环传输测试确认普通供应商捕获的请求没有该头。自动测试仍全部使用假 Key、不访问外网。
+- **真实配置实测（经用户本轮明确授权，仅测 `opencode go`，未测其他未充值供应商）：** 首次通过 CLI `check --provider 2 --json` 复现 HTTP 400。读取真实库时只查看 id=2 的非秘密字段（名称、Base URL、认证方式、模型），Key 仅在进程内存中供认证，未打印或落盘。对真实官方端点手动发送带 `x-opencode-session` 的同一最小请求得到 HTTP 200，正文为 Anthropic `message`（含 thinking 与 text 块、`stop_reason:"max_tokens"`），确认长前缀需要同一头且 UUID 形式被接受。修正路径判定并重建最终 release 后，再次只对 id=2 运行 `ClaudeSwitchCli.exe check --provider 2 --json`：退出码 **0**，`usable:true`、`http_status:200`、`elapsed_ms:2083`，摘要「Key 可用：模型已正常回应（HTTP 200，2083 ms）」。CLI 与 GUI 共用该请求构造，本轮未对其他供应商发请求、未应用或修改真实 Claude 配置/供应商库。
+
+### F.4 编辑页「取消全选」与移除多余保存提醒
+
+- `EditorGeometry.catalog_deselect_btn: Option<Rect>` 在结构化目录存在且非文本模式时出现，顺序为 **拉取模型列表 → 取消全选 → 改为文本编辑 / 返回列表 → 可选推荐模型 → 状态**。Soft 次按钮沿用编辑页既有圆角/字体/焦点环 token；英文 `Deselect all`，简体中文 `取消全选`。文本模式回归原生多行编辑，不显示该按钮也不留空槽。1000×720 起三种宽度与中英文均由几何/命中回归检查不相交、不越出工具栏。
+- 点击 `Hit::CatalogDeselectAll` 调用 `deselect_all_catalog_models`：清空整个 `selected`（包括被搜索隐藏、或在文本中手动添加后勾选的条目），经 `write_catalog_to_models_edit` 把规范多行 EDIT 同步为空串；`fetched`、`extras`、搜索、滚动位置和拉取结果均保留，所有已拉取行以未勾选状态继续显示，可再逐项勾选。0 项已选或忙碌时按钮仍在但禁用；键盘焦点从已禁用的取消全选归还目录搜索，Tab 顺序不包含禁用的它。控制器回归用 36 个假模型、搜索过滤、额外手动条目及部分选择验证清空、幂等、保留与禁用/焦点归还。
+- `editor.fetch_success` 双语只保留 `{summary}`，不再追加“点击‘保存供应商’后才会写入供应商库。”/“Save provider to keep this list.”；过滤成功的 `editor.fetch_success_filtered` 同步去掉尾部的保存提示，只报告保留数量。失败/取消/空结果仍说明模型列表未改动及可采取的下一步；常驻页脚 `editor.note`（仅保存到本工具供应商库、不改 Claude 配置）保留，以免混淆“保存供应商”与“应用到 Claude”。拉取运行中/结束的输入锁定行为不变。
+
+### F.5 本轮验证与交付状态
+
+- 静态：`cargo check --locked --all-targets` 成功且无警告；`git diff --check` 成功。
+- 自动：`cargo test --locked --lib` **200 passed, 1 failed**（既有 `i18n::tests::prefs_round_trip_invalid_and_missing`：ZhCn/En 回退）；新增 OpenCode Go 头纯构造回归在内均通过。`cargo test --locked --bin ClaudeSwitch -- --test-threads=1` **138 passed, 1 failed, 1 ignored**（唯一失败为既有 `ui::paint::tests::translucent_text_and_tracked_text_handle_negative_and_offscreen_coordinates`，`got 89`；忽略为需显式触发、会改剪贴板的 `clipboard::tests::clipboard_round_trip_and_restore`）；新增更新按钮真字宽、目录几何/命中、取消全选控制器、保留帧整像素对照四项均通过。`cargo test --locked --test cli_acceptance -- --test-threads=1` **4 passed**；`cargo test --locked --test lead_acceptance` **3 passed**。
+- Release：用户手动退出正在运行的旧版后，`cargo build --release --locked` 退出码 0；附录 G 修正真实 Go 路径后已再次成功构建并替换为最终产物。最终 `target/release/ClaudeSwitch.exe` 1,063,424 字节，构建时间 2026-12-20 08:23:21，SHA-256 `86F805039EB002B7DF8ADE7AE7DA5EEEF613B4F7ABFEC13171745BD63E16B6D8`；`target/release/ClaudeSwitchCli.exe` 722,944 字节，构建时间 2026-12-20 08:23:14，SHA-256 `14DD8054ED42F696AD392EB9D567D22F985E732A466A215373299C738E6F6C37`。此前旧进程锁住 exe 时的一次构建尝试按规则未强杀进程；用户确认退出后全新构建成功。F.6 的 OpenCode 路径修正只改 `src/netcheck.rs` 及回归，不触及 F.1–F.4 已验证的绘制/控制器代码；最终 release 的真实 Go 检查结果见附录 G。
+- 用上述最终 release 在忽略的 `tmp/compact-visual/` 假数据沙箱实看（`prefs.json` 已预置 `autostart_default_applied:true`，假钥匙/假库；未使用真实供应商凭据或改写真实 Claude 配置）。设置页在 200% DPI 下英文「Check for updates」图标与文字完整落在描边内且左右留白充足；点开语言列表，依次把窗口消息指针移到简体中文、Español、Français、Deutsch 行，最终只有活动项 English 的焦点浅底和 Deutsch 的 hover 浅底，旧 hover 行无残留、无残影。界面语言仍是 English、偏好文件未被测试改写。
+- 同一 release 进入 Add provider，仅在隔离表单填入假名称/假 Key 与回环 `http://127.0.0.1:18741`，点击拉取由临时只监听回环的假上游返回 49 个模型：目录下方实际显示 **Fetch models｜Deselect all｜Edit as text**，状态只显示「已拉取 49 个模型（1 页，HTTP 200，13 ms）」，没有“保存供应商后才写入”提醒，页脚常驻范围说明仍在。点击 Deselect all 后实际变为 **0 of 49 selected**、所有可见复选框清空、按钮仍在原位并禁用、状态结果不变；点击 **Edit as text** 后原生多行框为空（只见占位示例与起始光标），返回按钮占据释放位置且不显示取消全选。该测试表单未保存，只访问回环 mock；验证后关闭了本代理启动的 release 进程与 mock。
+- 追加返工见下节 F.6：首次交付未命中真实 Go 路径，用户授权真实配置后定位并修正，最终 release 已用真实 id=2 返回 HTTP 200。没有提交、推送或重新生成便携 zip；`dist/` 中旧 zip 不含本轮改动。
+
+## 附录 G：OpenCode Go 真实长前缀路径修正（2026-12-20 追加）
+
+- 用户反馈首次交付仍报 HTTP 400，并明确授权直接使用本机真实配置测试，但只准测 `opencode go`（其他供应商没有余额）。只读列出真实库确认 id=2 名称为 `opencode go`、模型 `deepseek-v4.1-flash`；仅在内存中读取其非秘密端点和认证字段定位到 `base_url=https://opencode.ai/inference/go/anthropic`、`auth=api_key`。
+- 根因是 F.3 的路径判定过窄：官方内置模板的 Base 带 `/anthropic`，应请求 `/inference/go/anthropic/v1/messages`。`netcheck::is_opencode_go_messages` 改为同时接受两个官方 Go Messages 路径；发送的仍是每次新生成的 UUIDv4 `x-opencode-session`，不改认证、模型、`max_tokens`、超时或输出契约。纯构造回归新增真实长前缀（带/不带尾斜杠）、`openai`/`anthropic-other` 等负例。
+- 真实测试：修复前 CLI provider 2 退出码 5、HTTP 400；对真实端点手动带 UUID 会话头的最小请求返回 HTTP 200；最终重建后 `ClaudeSwitchCli.exe check --provider 2 --json` 退出码 0、`usable:true`、`http_status:200`、`elapsed_ms:2083`。GUI 与 CLI 共用 `netcheck::prepare_request`，没有为 GUI 另写网络逻辑。只测试授权供应商，真实 Key 未出现在任何命令输出或文件中；未修改真实库或 Claude 设置。
+
 
 
 

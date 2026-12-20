@@ -65,7 +65,7 @@ ClaudeSwitch（`claude-switch`）是管理 Claude Code 模型供应商配置的 
 
 - 语言/工具链：Rust 1.85+，edition 2024，Windows 目标使用 MSVC 工具链；当前机器为 rustc/cargo 1.100.1。
 - 平台：Windows 10/11 x64 提供原生 GUI + CLI；Linux x86_64 只提供控制台 CLI（Linux 上 `ClaudeSwitch` 只是打印提示的占位程序）。
-- 形态：便携、无安装器、无后台服务、无 WebView/Electron。GUI 直接用 `windows-sys` 调 Win32/GDI+/GDI/WinHTTP。
+- 形态：便携、无安装器、无后台服务、无 WebView/Electron。GUI 直接用 `windows-sys` 调 Win32/GDI ClearType/WinHTTP；圆角、圆、渐变和圆形裁剪由自有 CPU 解析覆盖率光栅化（不再依赖 GDI+）。
 - 依赖刻意保持很少：`serde`、`serde_json`、`zeroize`；Windows 上 `windows-sys`，非 Windows 上 `ureq`（rustls/ring）。新增 crate 前先确认确有必要，不要引入 GUI 框架或异步运行时。
 - 三个发布目标：`ClaudeSwitch`（`src/main.rs`）、`ClaudeSwitchCli`（`src/bin/ClaudeSwitchCli.rs`）、库 `claude_switch`（`src/lib.rs`）。
 
@@ -83,7 +83,7 @@ Linux 只构建 CLI：`cargo build --release --locked --bin ClaudeSwitchCli`，�
 - 只跑部分测试：`cargo test --locked <模块或测试名>`，例如 `cargo test --locked templates`。
 - `build.rs` 在 Windows 上查找 `rc.exe`（可用 `RC_EXE` 指定）把 `resources/app.manifest` 和图标嵌入二进制；找不到只告警跳过，不阻断构建。非 Windows 直接跳过。
 - `tests/cli_acceptance.rs` 会启动真实 CLI 进程，它与 GUI 共用当前登录会话的命名互斥体。跑测试前请先退出正在运行的 `ClaudeSwitch.exe`（包括 `target\debug` 的调试实例），否则这些用例会收到 `APP_BUSY` 而失败。不要为此杀掉用户的进程或放宽互斥体。
-- **已知环境相关测试失败**：在当前中文 Windows 上，`i18n::tests::prefs_round_trip_invalid_and_missing`（`src/i18n.rs`）会以 `left: ZhCn, right: En` 失败——测试假设损坏的 `prefs.json` 回退到默认 `En`，而 `load_language_for_vault` 实际回退到系统界面语言。它与构建无关，不要误报成你的改动引入，也不要为了让测试变绿而随意改产品行为。
+- **已知环境相关测试失败**：在当前中文 Windows 上，`i18n::tests::prefs_round_trip_invalid_and_missing`（`src/i18n.rs`）会以 `left: ZhCn, right: En` 失败——测试假设损坏的 `prefs.json` 回退到默认 `En`，而 `load_language_for_vault` 实际回退到系统界面语言。它与构建无关，不要误报成你的改动引入，也不要为了让测试变绿而随意改产品行为。GUI 二进制测试另有既有的 `ui::paint::tests::translucent_text_and_tracked_text_handle_negative_and_offscreen_coordinates` 基线失败（实际像素计数 `got 89`，半透明负坐标文字裁剪）；同样不要为变绿而放宽真实绘制断言。
 
 ## 3. 代码地图
 
@@ -97,17 +97,18 @@ Linux 只构建 CLI：`cargo build --release --locked --bin ClaudeSwitchCli`，�
 | `src/vault.rs` | 供应商库 `state.dat`：Windows 为 DPAPI（CurrentUser）密文；Linux 为 0600 明文 JSON；完整性校验与原子替换。 |
 | `src/service.rs` | `AppService` 集成层：供应商 CRUD、apply/undo、写前日志 `pending`、历史、崩溃恢复、Key 信任登记。GUI 与 CLI 共用。 |
 | `src/guard.rs` | 写入前检测运行中的 Claude Code 会话；只有全部明确 `idle` 才放行。 |
-| `src/netcheck.rs` | 用户触发的 Key 检测（最小 `POST /v1/messages`）与模型列表拉取；WinHTTP（Windows）/ ureq（其他平台）。 |
+| `src/netcheck.rs` | 用户触发的 Key 检测（最小 `POST /v1/messages`）与模型列表拉取；WinHTTP（Windows）/ ureq（其他平台）。`KeyCheckResult.raw_http` 保留上游真实状态/正文（含非 200，受 1 MiB 上限约束），只供 GUI 原始响应弹窗；CLI/日志/摘要契约不变。仅对官方 `opencode.ai` 的 `/inference/go/v1/messages` 和 `/inference/go/anthropic/v1/messages`（模板/已有库的 Base URL 为 `.../inference/go/anthropic`）追加 `x-opencode-session`（每次 OS 随机 UUIDv4，非凭据、不持久化/不记录）；其他主机/路径不加，模型列表 GET 不加。不要缩成只认短前缀，否则真实 Go 配置仍会 `MissingSessionID`。 |
+| `src/update.rs` | 依赖为零的手动 GitHub 最新 Release 检查（公开 API、HTTPS、15 秒、1 MiB、不跟随重定向、无凭据）；仅在设置里点击后调用，不下载安装。 |
 | `src/instance.rs` | 单写者运行锁：Windows `Local\` 命名互斥体，Linux `flock`；被占用时 CLI 返回 `APP_BUSY`（退出码 3）。 |
-| `src/autostart.rs` | Windows 每用户开机自启开关（`HKCU\...\Run`），注册表是唯一状态来源。 |
-| `src/i18n.rs` | 界面文案表、语言选择、`prefs.json`、按语言估算文本宽度/客户区工具行与菜单布局。 |
-| `src/clipboard.rs` | 仅 Windows：用户显式点击「复制已保存 Key」时写剪贴板。 |
+| `src/autostart.rs` | Windows 每用户开机自启开关（`HKCU\...\Run`），注册表是唯一实时状态来源。GUI 首次运行的默认开启决策在 `ui.rs::init_autostart/default_autostart_action`：尊重已启用或 Windows 明确停用的状态，只启用一次并记标记。 |
+| `src/i18n.rs` | 界面文案表、语言选择、`prefs.json`（语言、`mask_keys` 默认 true、`autostart_default_applied` 一次性标记；不存实时自启状态）、按语言估算文本宽度与旧工具行菜单布局（工具行现仅历史/测试）。 |
+| `src/clipboard.rs` | 仅 Windows：用户显式点击 Hero 的 Base URL / Auth Key 复制或编辑页复制已保存 Key 时写剪贴板；复制源始终是完整原值，不受屏幕打码影响。 |
 | `src/templates.rs` | 内嵌的 Anthropic Messages 兼容供应商模板（编译期静态数据、运行时零网络）；含拉取过滤与推荐模型兜底清单。 |
 | `src/log.rs` | 脱敏业务日志，写入应用数据目录，超 1 MiB 轮转。 |
-| `src/ui.rs` | GUI 控制器：状态机、命中测试、交互、后台线程回收、消息循环；顶层为标准 `WS_OVERLAPPEDWINDOW`，标题栏/边框/阴影/圆角及跨屏 DPI 建议由 Windows/DWM 管理，客户区由应用自绘。文件很大，改动前先定位对应 `impl UiState` 方法。 |
-| `src/ui/paint.rs`、`icons.rs`、`theme.rs` | 自绘引擎 `Canvas`（逻辑像素；GDI+ 矢量 + GDI ClearType）、矢量图标、设计 token。 |
-| `src/ui/view.rs` | 纯数据的视图模型 `MainVm`/`EditorVm`、`MainGeometry`/`EditorGeometry`、`Hit`/`Focus` 命中；不调用 Win32，适合单测。 |
-| `src/ui/view_main.rs`、`view_editor.rs`、`view_overlay.rs`、`view_caption.rs`、`view_common.rs` | 各区域绘制。只读视图模型与几何并绘制，不管理状态、不 `present`。 |
+| `src/ui.rs` | GUI 控制器：状态机、命中测试、交互、后台线程回收、消息循环；顶层为标准 `WS_OVERLAPPEDWINDOW`，标题栏/边框/阴影/圆角及跨屏 DPI 建议由 Windows/DWM 管理，客户区由应用自绘。文件很大，改动前先定位对应 `impl UiState` 方法。设置弹窗走保留式合成：`frame_surface`/`settings_backdrop`/`settings_baseline`；仅鼠标悬停变化用 `invalidate_hover_move` 恢复并裁剪重绘旧/新高亮矩形，状态变化才用 `invalidate()` 重建整帧；纯弹层动画可用 `invalidate_overlay_only()` 保留压暗页面缓存。 |
+| `src/ui/paint.rs`、`icons.rs`、`theme.rs` | 自绘引擎 `Canvas`（逻辑像素；GDI ClearType 文本、CPU 解析覆盖率光栅化几何/圆角裁剪、BitBlt 提交）、矢量图标、设计 token。圆角毛刺必须在光栅化层修，不要逐控件打补丁。`Canvas` 为持久帧复用提供同尺寸 `copy_all_from`/`copy_rect_from`（GDI flush 后原始像素拷贝），不得用于绕过裁剪/命中或另画一套控件。 |
+| `src/ui/view.rs` | 纯数据的视图模型 `MainVm`/`EditorVm`/`SettingsVm`/`TestResultVm`/`CatalogVm`、`MainGeometry`/`EditorGeometry`/`SettingsGeometry`/`TestResultGeometry`/`ContextMenuGeometry`/`CatalogGeometry`、`Hit`/`Focus` 命中；不调用 Win32，适合单测。 |
+| `src/ui/view_main.rs`、`view_editor.rs`、`view_settings.rs`、`view_overlay.rs`、`view_caption.rs`、`view_common.rs` | 各区域绘制（`view_settings.rs` 画设置弹窗、右键检测菜单、原始响应/检测弹窗；`view_caption.rs` 的语言菜单仍复用，旧工具行绘制已不由主界面调用）。只读视图模型与几何并绘制，不管理状态、不 `present`。 |
 | `tests/cli_acceptance.rs` | 启动真实 `ClaudeSwitchCli` 子进程，在临时沙箱里做黑盒验收（含回环 mock HTTP）。 |
 | `tests/lead_acceptance.rs` | 只用公开 API 与临时夹具的黑盒验收。 |
 | `docs/cli.md` | CLI 命令、JSON 形状、退出码/错误码的权威契约。 |
@@ -125,15 +126,16 @@ Linux 只构建 CLI：`cargo build --release --locked --bin ClaudeSwitchCli`，�
 
 ### 秘密与日志
 
-- 任何 stdout、stderr、错误消息、日志、窗口文本都不得出现明文 Key、配置原文或认证头。CLI 只有 `export` 由用户显式生成的明文文件是例外；导出/导入文件含明文 Key，不要写进仓库或日志。
-- 新的错误路径回显要谨慎：不要打印未知参数、请求头、响应正文或文件内容；日志写入前有 `redact` 兜底，但不要依赖它。
+- 任何 stdout、stderr、错误消息、日志都不得出现明文 Key、配置原文或认证头。CLI 只有 `export` 由用户显式生成的明文文件是例外；导出/导入文件含明文 Key，不要写进仓库或日志。GUI 默认打码（`mask_keys` 默认 true）；用户明确在设置里关闭打码后，Hero 的 Auth Key 值、连接档案及已保存 Key 回显按批准需求显示完整值，但日志/错误仍不得记录；复制源始终是完整原值，与屏幕是否打码无关。
+- 检测的上游原始响应可留在 GUI 内存的 `raw_http` 供结果弹窗逐字显示（成功与非 200 都保留，上限 1 MiB；界面最多展示前 64 KiB）；它不是日志，不写磁盘/不打印/不进 CLI 输出，也不能被当作可信 HTML/Markdown。没有 HTTP 响应时只显示传输诊断。新增错误路径仍不要打印请求头或文件内容；日志写入前有 `redact` 兜底，但不要依赖它。
 - `state.dat`：Windows 上必须保持 DPAPI 加密；测试生成的假 Key 也应明确是假值。
 
 ### 外部请求与文件
 
-- 在线请求只由用户主动操作触发；模型列表/检测的 URL 推导、认证头、超时（15 秒）、1 MiB 上限、不跟随重定向、私有地址直连等逻辑 GUI 与 CLI 共用，不要分叉。
+- 在线请求只由用户主动操作触发；模型列表/检测的 URL 推导、认证头、超时（15 秒）、1 MiB 上限、不跟随重定向、私有地址直连等逻辑 GUI 与 CLI 共用，不要分叉。检测仅单选模型，经右键上下文菜单一个动作触发，无自动后台检测。OpenCode Go 的路由头仅由 `netcheck::prepare_request` 按两个官方端点路径精确判定后附加（包括模板所用的 `/inference/go/anthropic/v1/messages`），不扩到通用网关/模型列表，不进入日志或 `raw_http`。
+- GitHub 更新检查（`src/update.rs`）同样只在用户点击设置里的按钮时发 HTTPS GET 到 `tiny-andr/claude-switch` 的公开 latest release API；不发送 Key/凭据，15 秒、1 MiB、不跟随重定向，只报告不下载安装；关闭设置或退出时取消并回收线程。
 - 供应商库写入使用原子替换和完整性校验；GUI 与 CLI 共用同一把单写者锁，测试里通过注入 guard/临时路径隔离，不要关闭生产锁。
-- 开机自启只写当前用户 `HKCU`，开关状态永远从注册表读回，不在 `prefs.json` 另存一份；关闭时同时清理 `Run` 值与同名 `StartupApproved` 记录，保留用户通过系统界面停用的决定。测试只能碰隔离的 `HKCU\Software\ClaudeSwitchAutostartTest-*` 临时键并清理。
+- 开机自启只写当前用户 `HKCU`，实时开关状态永远从注册表读回，不在 `prefs.json` 另存一份；关闭时同时清理 `Run` 值与同名 `StartupApproved` 记录，保留用户通过系统界面停用的决定。`prefs.json` 只保存一次性默认迁移标记 `autostart_default_applied`：首次运行默认开启，已启用或 Windows 明确停用则保留，注册表不可用则稍后重试，只有成功启用才落标记。测试只能碰隔离的临时注册表键（如 `HKCU\Software\ClaudeSwitchAutostartTest-*`）并清理。默认决策本身是纯函数单测；**启动沙箱 GUI 做截图/手工验证前，必须把沙箱 `prefs.json` 预置为 `"autostart_default_applied": true`（及所需 `language`/`mask_keys`），否则首次运行会真实写用户的 Run 启动项。** 不要对真实注册表验证默认开启。
 
 ### 测试隔离
 
@@ -148,8 +150,8 @@ Linux 只构建 CLI：`cargo build --release --locked --bin ClaudeSwitchCli`，�
 
 ### GUI 与文案
 
-- GUI 是纯 Win32 原生自绘，不是网页。新增绘制/交互时遵循 `view.rs`（状态与几何的唯一来源，绘制和命中测试共用同一组 rect）→ `view_*.rs`（只画）→ `ui.rs`（控制器/事件）的边界；几何尽量保持为纯函数并加单测。编辑页的 5 个输入框是覆盖在自绘底板上的原生 `EDIT` 子控件，颜色需与绘制底色一致。
-- 视觉 token 在 `src/ui/theme.rs`，设计依据 `docs/ui-design-spec.md`；不要擅自改品牌色、字体层级或标准原生外壳。顶层窗口只使用系统非客户区和 Per-Monitor V2；缩放因子仅 `dpi/96`，由 `WM_DPICHANGED` 采用系统建议矩形，`WM_SIZE` 只异步失效重绘。不要恢复自绘窗口按钮、`SetWindowRgn` 顶层异形区、第二层 halo 窗口、启动时桌面快照背景或额外舒适缩放系数。编辑页卡片应填满视口、页脚贴底，多出的空间给模型列表与拉取面板。窗口宽度低至约 1000 逻辑像素仍要可用。
+- GUI 是纯 Win32 原生自绘，不是网页。新增绘制/交互时遵循 `view.rs`（状态与几何的唯一来源，绘制和命中测试共用同一组 rect）→ `view_*.rs`（只画）→ `ui.rs`（控制器/事件）的边界；几何尽量保持为纯函数并加单测。编辑页的 5 个原生 `EDIT` 子控件仍存在并接受同一输入校验；模型成功拉取后视觉目录由自绘行覆盖模型框并隐藏该原生 EDIT，底层模型文本仍是规范数据源（勾选写回文本）；切到 Edit as text 时恢复原生多行编辑，返回列表无损解析并保留未知 ID。自绘圆角/圆/渐变/裁剪统一走 `paint.rs` 的 CPU 覆盖率路径，不要为某个控件恢复 GDI+ 或另塞位图；新增几何必须保持抗锯齿并更新光栅化对照测试。
+- 视觉 token 在 `src/ui/theme.rs`，设计依据 `docs/ui-design-spec.md`（附录 E 起为当前增量，冲突处优先于早期原型稿）；不要擅自改品牌色、字体层级或标准原生外壳。顶层窗口只使用系统非客户区和 Per-Monitor V2；缩放因子仅 `dpi/96`，由 `WM_DPICHANGED` 采用系统建议矩形，`WM_SIZE` 只异步失效重绘。不要恢复自绘窗口按钮、`SetWindowRgn` 顶层异形区、第二层 halo 窗口、启动时桌面快照背景或额外舒适缩放系数。已移除客户区旧顶部工具条；语言、自启、打码、更新检查只在「设置」弹窗。主界面是原生标题栏下直接 Hero + 工作台，Hero 仅显示 Auth Key 原始值（不带 env 名），两枚复制按钮固定在右；底部操作台只留 Undo/Apply 与状态行，不恢复底部测试按钮，也不做多选测试。编辑页卡片填满视口、页脚贴底，多出的高度全部给通栏模型目录/结构化列表，不再有右侧拉取卡片；Fetch/Deselect all/Edit as text/状态与说明位于目录下方；取消全选清空全部勾选但保留 fetched/extras 行，0 项时仍可见但禁用，文本模式不显示。拉取成功只报结果，不再附加保存提醒（常驻页脚范围说明保留）。窗口宽度低至约 1000 逻辑像素仍要可用。
 - 界面新增或修改文案时，在 `src/i18n.rs` 的 `TABLE_EN` 和 `TABLE_ZH_CN` 同时添加稳定 key（占位符用 `{name}` 形式）；其余语言表目前为空并回退英文。不要在绘制代码里硬编码只有单一语言的用户可见句子（`view_editor.rs` 中少量沿袭设计稿的固定标签是既有例外，新代码优先走 `t()`/`tf()`/`tnf()`）。
 - CLI 的摘要/错误文案目前以固定中文模板为主，不要把它误当成需要补全多语言的 GUI 表。
 

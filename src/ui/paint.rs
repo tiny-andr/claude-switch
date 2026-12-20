@@ -1,17 +1,18 @@
-//! 自绘 UI 的绘图引擎（GDI+ 负责抗锯齿矢量图形，GDI 负责 ClearType 文字）。
+//! 自绘 UI 的绘图引擎（CPU 解析覆盖率光栅化器负责矢量图形，GDI 负责 ClearType 文字）。
 //!
 //! ## 约定
 //! - **所有公开 API 的坐标、宽高、圆角、线宽、字号都是逻辑像素**（CSS px 的等价物）。
 //!   `Canvas::new(w_px, h_px, scale)` 收到的是设备像素尺寸与缩放比例，内部负责换算。
-//! - 颜色是 GDI+ 的 `0xAARRGGBB`（见 `theme.rs`）；带 alpha 的颜色必须真实混合到内存位图上。
+//! - 颜色是 `0xAARRGGBB`（见 `theme.rs`）；带 alpha 的颜色必须真实混合到内存位图上。
 //! - 绘制到一块自有的 32 位 DIB 内存位图上，最后 `present(target_hdc)` 一次 BitBlt 到窗口 DC。
 //! - 本模块只做绘制，不做消息处理 / 状态管理。
 //!
 //! ## 给实现者的要点
-//! - GDI+ 启动：首次需要时 `GdiplusStartup`（版本 1）；进程退出时可不显式 Shutdown（或在 `Drop` 里做全局引用计数）。
-//! - 矢量图形：创建一个 `GpGraphics`（`GdipCreateGraphicsFromHDC` 或 `GdipCreateFromHDC`），
-//!   开 `SmoothingModeAntiAlias`、`PixelOffsetModeHalf`。每次矢量绘制前 `GdipFlush(Sync)`，
-//!   保证之后同一 HDC 上的 GDI 文字不会被旧的 GDI+ 缓冲覆盖。
+//! - 矢量图形不再交给 GDI+：GDI+ 的 AntiAlias 只有约 32 级覆盖率，且在圆弧切线附近系统性
+//!   低估覆盖率并出现非单调的“毛刺”，圆角矩形/圆/胶囊在所有 DPI 下都显得毛糙。
+//!   现在所有矢量 API 走本文件内的 CPU 解析覆盖率光栅化器（像素方格与形状的精确相交面积，
+//!   8 位量化后按 `alpha × coverage` 混合），圆角矩形与椭圆的曲线用矢高 ≤ 0.01 设备像素的
+//!   自适应折线逼近；圆角裁剪在矢量侧也有同样的连续覆盖率。文字仍由 GDI ClearType 绘制。
 //! - 文字用 GDI（`CreateFontW` / `SelectObject` / `SetTextColor` / `SetBkMode(TRANSPARENT)` /
 //!   `DrawTextW` / `GetTextExtentPoint32W`），ClearType 抗锯齿。字体缓存建议 thread_local HashMap。
 //!   字体族：Display → "Georgia"，Body → "Microsoft YaHei UI"，Mono → "Consolas"。
@@ -22,23 +23,28 @@
 //!   DT_SINGLELINE、DT_NOPREFIX、DT_END_ELLIPSIS）。绘制前用 `SaveDC`/`RestoreDC` 或 SetTextAlign 复位；
 //!   DrawTextW 会修改 rect，注意传局部副本。
 //! - `fill_round_rect` / `stroke_round_rect` 半径 clamp 到 min(w,h)/2；w 或 h <= 0 直接返回。
-//! - 路径绘制（polyline / fill_polygon）线帽与连接均为圆角（`LineCapRound`/`LineJoinRound`），
-//!   图标依赖这一点。`polyline` 的 points 为逻辑坐标，少于 2 个点直接返回。
-//! - `push_clip`/`push_round_clip`/`pop_clip` 必须支持嵌套（保存 GraphicsState + GDI SaveDC）。
+//! - 路径绘制（polyline / line）线帽与连接均为圆角，图标依赖这一点。`polyline` 的 points 为逻辑坐标，
+//!   少于 2 个点直接返回。
+//! - `push_clip`/`push_round_clip`/`pop_clip` 必须支持嵌套（矢量侧 ClipState + GDI SaveDC）。
 //! - `paragraph` 需自行折行（拉丁按空格分词、CJK 可逐字断行、保留显式 `\n`），测量用同一字体，
 //!   行距为参数 `line_height`。返回实际占用的总高度；`max_lines` 限制行数（截断处可省略号）。
-//! - `present` 前确保 GDI+ 已 flush、GDI 对象已从 DC 取回（选回旧对象），然后 `BitBlt(SRCCOPY)`。
-//! - `Canvas` 需要在 Drop 时释放 HDC/HBITMAP/GDI+ 对象，不能泄漏 GDI 句柄。
+//! - `present` 前确保 GDI 批处理已 flush、GDI 对象已从 DC 取回（选回旧对象），然后 `BitBlt(SRCCOPY)`。
+//! - `Canvas` 需要在 Drop 时释放 HDC/HBITMAP 等 GDI 对象，不能泄漏 GDI 句柄。
 //!
 //! ## 实现补充
-//! - GDI+ Graphics 绑定到主内存 HDC：矢量图形由 GDI+ 直接合成进 DIB，半透明画笔/画刷真实混合。
+//! - 实心矢量填充：多边形轮廓（圆角矩形四角/圆/椭圆按自适应弧长细分）送入解析覆盖率光栅化器。
+//!   每条有向边在扫过的像素行内解析积分“边右侧的面积”，逐列前缀求和得到像素方格的精确覆盖面积；
+//!   非零环绕语义（内轮廓反向即可做外减内，用于内描边/圆环）。结果逐像素乘颜色 alpha 并混入 DIB。
+//! - 细线/折线描边：按“到折线的距离 ≤ 线宽一半”的圆帽圆连接定义，用解析距离场覆盖率抗锯齿。
+//! - 渐变：CPU 按像素中心在线性渐变轴上采样多色标，再与裁剪覆盖率相乘后逐通道混合。
 //! - 不透明文字直接由 GDI 画在主 HDC；半透明文字先用白色把 ClearType 字形画到黑色临时 DIB，
 //!   把每个像素读作 RGB 覆盖率掩码，再按 `alpha × coverage` 逐通道混入主 DIB。只有字形覆盖的像素
 //!   参与混合（目标底色、渐变和纯黑不受污染）；临时位图的黑色背景绝不会被当作前景。
-//! - 圆角裁剪同时下发 GDI+ 路径裁剪和 GDI HRGN 裁剪，因此矢量、不透明/半透明文字都被同一圆角裁剪。
-//!   逐像素合成绕过了 GDI 的目标 DC，因此半透明文字会读取当前 GDI 裁剪区并逐像素过滤。
+//! - 裁剪：矢量侧保留矩形/圆角矩形裁剪栈，圆角裁剪逐像素给出连续覆盖率；GDI 侧保留整数矩形与
+//!   HRGN 圆角裁剪，因此不透明/半透明文字都被同一裁剪约束。逐像素合成绕过了 GDI 的目标 DC，
+//!   因此半透明文字会读取当前 GDI 裁剪区并逐像素过滤。
 //! - 字体缓存放在 thread_local，线程退出时由 `FontCache::drop` 删除全部 HFONT；画布对象在
-//!   `Canvas::drop` 中按 GDI+ → GDI 的顺序释放。GDI+ 进程级仅 `GdiplusStartup` 一次，不显式 Shutdown。
+//!   `Canvas::drop` 中释放 DIB/DC。
 
 #![allow(dead_code)]
 
@@ -48,8 +54,6 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{null_mut, null};
-use std::sync::OnceLock;
-
 use windows_sys::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateRectRgn, CreateRoundRectRgn,
@@ -60,17 +64,6 @@ use windows_sys::Win32::Graphics::Gdi::{
     DT_BOTTOM, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP,
     DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT,
     HGDIOBJ, HRGN, OUT_DEFAULT_PRECIS, RGN_AND, SRCCOPY, TEXTMETRICW, TRANSPARENT,
-};
-use windows_sys::Win32::Graphics::GdiPlus::{
-    GdipAddPathArc, GdipAddPathEllipse, GdipAddPathLine, GdipClosePathFigure, GdipCreateFromHDC,
-    GdipCreateLineBrush, GdipCreatePath, GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics,
-    GdipDeletePath, GdipDeletePen, GdipDrawLine, GdipDrawLines, GdipDrawPath, GdipFillPath,
-    GdipFillPolygon, GdipFillRectangleI, GdipFlush, GdipRestoreGraphics, GdipSaveGraphics,
-    GdipSetClipPath, GdipSetClipRectI, GdipSetLinePresetBlend, GdipSetPenDashStyle, GdipSetPenEndCap,
-    GdipSetPenLineJoin, GdipSetPenStartCap, GdipSetPixelOffsetMode, GdipSetSmoothingMode,
-    GdiplusStartup, GdiplusStartupInput, GpBrush, GpGraphics, GpLineGradient, GpPath, GpPen, GpSolidFill,
-    CombineModeIntersect, DashStyleSolid, FillModeAlternate, FillModeWinding, FlushIntentionSync,
-    LineCapRound, LineJoinRound, PixelOffsetModeHalf, PointF, SmoothingModeAntiAlias, UnitPixel, WrapModeTile,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -130,24 +123,8 @@ pub enum VAlign {
     Bottom,
 }
 
-// ---------------------------------------------------------------------------
-// GDI+ 进程初始化 & 资源守卫
-// ---------------------------------------------------------------------------
-
-/// 进程级只启动一次 GDI+。按模块约定，进程退出时不显式 `GdiplusShutdown`。
-fn ensure_gdiplus() {
-    static STARTUP: OnceLock<()> = OnceLock::new();
-    STARTUP.get_or_init(|| unsafe {
-        let mut input: GdiplusStartupInput = std::mem::zeroed();
-        input.GdiplusVersion = 1;
-        let mut token: usize = 0;
-        let status = GdiplusStartup(&mut token, &input, null_mut());
-        assert_eq!(status, 0, "GdiplusStartup failed with status {status}");
-    });
-}
-
 /// 默认完成的 32 位 DIB（top-down，BGRA 字节序，32bpp BI_RGB）。
-/// 内存里的 u32 数值恰好与 GDI+ 的 `0xAARRGGBB` 一致。
+/// 内存里的 u32 数值恰好与 `0xAARRGGBB` 一致。
 struct RawDib {
     hdc: HDC,
     bmp: HBITMAP,
@@ -207,7 +184,7 @@ impl RawDib {
         }
     }
 
-    /// 以纯色填满整块位图（不经过 GDI/GDI+，直接写 DIB 内存）。
+    /// 以纯色填满整块位图（不经过 GDI，直接写 DIB 内存）。
     fn fill(&mut self, argb: u32) {
         let count = (self.width as usize).saturating_mul(self.height as usize);
         if count == 0 {
@@ -256,131 +233,426 @@ impl Drop for ClipRegion {
     }
 }
 
-/// GDI+ 路径守卫：离开作用域自动 `GdipDeletePath`。
-struct PathGuard(*mut GpPath);
-impl Drop for PathGuard {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.0.is_null() {
-                let _ = GdipDeletePath(self.0);
+// ---------------------------------------------------------------------------
+// CPU 解析覆盖率光栅化器：几何、曲线细分与像素合成
+// ---------------------------------------------------------------------------
+
+/// 设备坐标点（f64 中间精度，避免大画布上边界积分损失）。
+type Pt = (f64, f64);
+
+/// 圆弧内接折线允许的最大矢高（设备像素）。面积误差远小于 1/255 覆盖级。
+const CURVE_TOLERANCE_PX: f64 = 0.01;
+
+/// 8 位逐通道混合权重分母：alpha(0..=255) × coverage(0..=255)。
+const BLEND_DENOM: u32 = 255 * 255;
+const BLEND_HALF: u32 = BLEND_DENOM / 2;
+
+/// 低于约 2%（≤5/255）的形状边缘覆盖率按 8 位量化归零：几何上只在切线像素角落出现不到 0.02px² 的
+/// 亚像素碎片，保留它只会让紧邻圆弧的“白底”像素带上一两级色偏，而不会带来可见的平滑收益。
+const COVERAGE_CUTOFF_U8: u32 = 5;
+
+/// 按 `weight / 65025` 将颜色 `fg`（只看 RGB）线性混入不透明目标像素，保留目标 alpha 字节。
+#[inline]
+fn blend_pixel(dst: &mut u32, fg: u32, weight: u32) {
+    if weight == 0 {
+        return;
+    }
+    let d = *dst;
+    if weight >= BLEND_DENOM {
+        *dst = (d & 0xFF00_0000) | (fg & 0x00FF_FFFF);
+        return;
+    }
+    let inv = BLEND_DENOM - weight;
+    let blend = |dc: u32, fc: u32| -> u32 { (dc * inv + fc * weight + BLEND_HALF) / BLEND_DENOM };
+    let r = blend((d >> 16) & 0xFF, (fg >> 16) & 0xFF);
+    let g = blend((d >> 8) & 0xFF, (fg >> 8) & 0xFF);
+    let b = blend(d & 0xFF, fg & 0xFF);
+    *dst = (d & 0xFF00_0000) | (r << 16) | (g << 8) | b;
+}
+
+/// 以形状覆盖率合成一个像素：形状覆盖率 8 位量化后与活动圆角裁剪掩码取较小值
+/// （同一几何既是形状又是裁剪时不双重衰减），再按 `alpha × coverage` 混合。调用方负责 canvas 边界。
+#[inline]
+fn composite_coverage(bits: *mut u32, row_offset: usize, px: i32, color: u32, shape_cov: f32, round_mask: Option<&[u8]>) {
+    if !(shape_cov > 0.0) {
+        return;
+    }
+    let mut cov = (shape_cov.min(1.0) * 255.0 + 0.5) as u32;
+    if cov <= COVERAGE_CUTOFF_U8 {
+        return;
+    }
+    if let Some(mask) = round_mask {
+        let c = mask[row_offset + px as usize] as u32;
+        if c < cov {
+            cov = c;
+        }
+        if cov == 0 {
+            return;
+        }
+    }
+    let alpha = (color >> 24) & 0xFF;
+    if alpha == 0 {
+        return;
+    }
+    let dst = unsafe { &mut *bits.add(row_offset + px as usize) };
+    blend_pixel(dst, color, alpha * cov);
+}
+
+/// 矢量侧裁剪形状。`Rect` 是整像素硬裁剪（与原 GDI/GDI+ 矩形裁剪一致）；
+/// `RoundRect` 逐像素给出连续覆盖率，避免圆角裁剪边界出现锯齿或多边形折线。
+#[derive(Clone, Copy, Debug)]
+enum VectorClip {
+    Empty,
+    Rect { left: i32, top: i32, right: i32, bottom: i32 },
+    RoundRect { x: f64, y: f64, w: f64, h: f64, r: f64 },
+}
+
+impl VectorClip {
+    /// 保守的设备像素包围盒（含部分覆盖的最外圈像素）。
+    fn bounds(self) -> (i32, i32, i32, i32) {
+        match self {
+            VectorClip::Empty => (0, 0, 0, 0),
+            VectorClip::Rect { left, top, right, bottom } => (left, top, right, bottom),
+            VectorClip::RoundRect { x, y, w, h, .. } => {
+                let clamp = |v: f64| -> i32 {
+                    if v.is_nan() {
+                        0
+                    } else {
+                        v.round().clamp(-DEV_LIMIT as f64, DEV_LIMIT as f64) as i32
+                    }
+                };
+                (clamp(x.floor()), clamp(y.floor()), clamp((x + w).ceil()), clamp((y + h).ceil()))
             }
         }
     }
 }
 
-/// GDI+ 纯色画刷守卫。
-struct SolidBrush(*mut GpSolidFill);
-impl SolidBrush {
-    fn new(color: u32) -> Option<Self> {
-        if (color >> 24) == 0 {
-            return None;
+/// 给定半径与扫掠角，计算把圆弧矢高控制在 `CURVE_TOLERANCE_PX` 内所需的分段数。
+fn arc_step_count(radius: f64, sweep: f64) -> usize {
+    let r = radius.abs().max(1e-6);
+    let ratio = 1.0 - CURVE_TOLERANCE_PX / r;
+    let max_angle = if ratio >= 1.0 {
+        std::f64::consts::FRAC_PI_4
+    } else if ratio <= -1.0 {
+        std::f64::consts::PI
+    } else {
+        2.0 * ratio.acos()
+    };
+    let n = (sweep.abs() / max_angle.max(1e-3)).ceil() as usize;
+    n.clamp(2, 4096)
+}
+
+#[inline]
+fn push_unique(pts: &mut Vec<Pt>, x: f64, y: f64) {
+    if let Some(&(lx, ly)) = pts.last() {
+        if (lx - x).abs() < 1e-7 && (ly - y).abs() < 1e-7 {
+            return;
         }
-        let mut brush: *mut GpSolidFill = null_mut();
-        let status = unsafe { GdipCreateSolidFill(color, &mut brush) };
-        if status != 0 || brush.is_null() {
-            None
+    }
+    pts.push((x, y));
+}
+
+/// 追加一段椭圆弧（屏幕坐标，角度顺时针增加）；`include_start=false` 时假定起点已在轮廓中。
+fn append_arc(pts: &mut Vec<Pt>, cx: f64, cy: f64, rx: f64, ry: f64, start: f64, sweep: f64, include_start: bool) {
+    let n = arc_step_count(rx.abs().max(ry.abs()), sweep);
+    let first = if include_start { 0 } else { 1 };
+    for i in first..=n {
+        let a = start + sweep * (i as f64 / n as f64);
+        push_unique(pts, cx + rx * a.cos(), cy + ry * a.sin());
+    }
+}
+
+/// 设备坐标下的顺时针圆角矩形轮廓；半径 clamp 到 `min(w,h)/2`。
+fn rounded_rect_polygon(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Vec<Pt> {
+    let (x, y, w, h) = (x as f64, y as f64, w as f64, h as f64);
+    let mut pts = Vec::new();
+    if !(w > 0.0) || !(h > 0.0) || !w.is_finite() || !h.is_finite() || !x.is_finite() || !y.is_finite() {
+        return pts;
+    }
+    let rr = if radius.is_finite() { (radius as f64).max(0.0).min(w.min(h) * 0.5) } else { 0.0 };
+    if rr <= 0.0001 {
+        push_unique(&mut pts, x, y);
+        push_unique(&mut pts, x + w, y);
+        push_unique(&mut pts, x + w, y + h);
+        push_unique(&mut pts, x, y + h);
+        return pts;
+    }
+    use std::f64::consts::{FRAC_PI_2, PI};
+    // 从左上角之后的顶边起点出发，顺时针绕一圈：顶边 → 右上弧 → 右边 → 右下弧 → 底边 → 左下弧 → 左边 → 左上弧。
+    push_unique(&mut pts, x + rr, y);
+    push_unique(&mut pts, x + w - rr, y);
+    append_arc(&mut pts, x + w - rr, y + rr, rr, rr, -FRAC_PI_2, FRAC_PI_2, false);
+    push_unique(&mut pts, x + w, y + h - rr);
+    append_arc(&mut pts, x + w - rr, y + h - rr, rr, rr, 0.0, FRAC_PI_2, false);
+    push_unique(&mut pts, x + rr, y + h);
+    append_arc(&mut pts, x + rr, y + h - rr, rr, rr, FRAC_PI_2, FRAC_PI_2, false);
+    push_unique(&mut pts, x, y + rr);
+    append_arc(&mut pts, x + rr, y + rr, rr, rr, PI, FRAC_PI_2, false);
+    pts
+}
+
+/// 设备坐标下的顺时针椭圆轮廓（角度 0 在三点钟方向）。
+/// 每象限独立等分，保证上下左右四个切点都是精确顶点，避免内接多边形在切线像素处“冒”出预期外的覆盖。
+fn ellipse_polygon(cx: f64, cy: f64, rx: f64, ry: f64) -> Vec<Pt> {
+    let mut pts = Vec::new();
+    if !(rx > 0.0) || !(ry > 0.0) || !rx.is_finite() || !ry.is_finite() || !cx.is_finite() || !cy.is_finite() {
+        return pts;
+    }
+    use std::f64::consts::FRAC_PI_2;
+    let rmax = rx.max(ry);
+    let per_quadrant = arc_step_count(rmax, FRAC_PI_2).max(2);
+    for q in 0..4 {
+        let base = q as f64 * FRAC_PI_2;
+        for i in 0..per_quadrant {
+            let a = base + FRAC_PI_2 * (i as f64 / per_quadrant as f64);
+            // 四个基数角直接给出精确坐标，避免 sin/cos 的末位误差越出切线像素。
+            let (sx, sy) = match (q, i) {
+                (0, 0) => (1.0, 0.0),
+                (1, 0) => (0.0, 1.0),
+                (2, 0) => (-1.0, 0.0),
+                (3, 0) => (0.0, -1.0),
+                _ => (a.cos(), a.sin()),
+            };
+            push_unique(&mut pts, cx + rx * sx, cy + ry * sy);
+        }
+    }
+    pts
+}
+
+/// 一条有向边在栅格化时所需的预计算量。`sign` 取 `-sign(y1-y0)`，使顺时针轮廓的内部覆盖为正。
+struct RasterEdge {
+    x0: f64,
+    y0: f64,
+    dx_dy: f64,
+    ymin: f64,
+    ymax: f64,
+    sign: f64,
+}
+
+impl RasterEdge {
+    #[inline]
+    fn x_at(&self, y: f64) -> f64 {
+        self.x0 + (y - self.y0) * self.dx_dy
+    }
+}
+
+/// 边在列 `cx`（像素 x∈[cx,cx+1]）内、行高为 `h` 的子段上“对右侧面积”的解析积分。
+/// 边左侧：整列被覆盖；边右侧：0；穿过该列：沿线性边精确积分 `∫(cx+1-x(y))dy`。
+#[inline]
+fn edge_column_area(cx: f64, a: f64, b: f64, h: f64) -> f64 {
+    // g(x) 的原函数（减去常数 cx 以保持数值在 O(1)）。
+    #[inline]
+    fn antideriv(x: f64, cx: f64) -> f64 {
+        if x <= cx {
+            x - cx
+        } else if x >= cx + 1.0 {
+            0.5
         } else {
-            Some(Self(brush))
+            let t = cx + 1.0 - x;
+            0.5 - 0.5 * t * t
         }
     }
-    fn as_ptr(&self) -> *mut GpBrush {
-        self.0 as *mut GpBrush
-    }
-}
-impl Drop for SolidBrush {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.0.is_null() {
-                let _ = GdipDeleteBrush(self.0 as *mut GpBrush);
-            }
-        }
-    }
-}
-
-/// GDI+ 圆帽圆连接画笔守卫。
-struct Pen(*mut GpPen);
-impl Pen {
-    fn new(color: u32, width: f32) -> Option<Self> {
-        if !(width > 0.0) || !width.is_finite() || (color >> 24) == 0 {
-            return None;
-        }
-        let mut pen: *mut GpPen = null_mut();
-        let status = unsafe { GdipCreatePen1(color, width, UnitPixel, &mut pen) };
-        if status != 0 || pen.is_null() {
-            return None;
-        }
-        unsafe {
-            let _ = GdipSetPenDashStyle(pen, DashStyleSolid);
-            let _ = GdipSetPenStartCap(pen, LineCapRound);
-            let _ = GdipSetPenEndCap(pen, LineCapRound);
-            let _ = GdipSetPenLineJoin(pen, LineJoinRound);
-        }
-        Some(Self(pen))
-    }
-}
-impl Drop for Pen {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.0.is_null() {
-                let _ = GdipDeletePen(self.0);
-            }
-        }
-    }
-}
-
-impl PathGuard {
-    /// 设备坐标下的圆角矩形路径；半径会自动 clamp 到 `min(w,h)/2`。
-    fn round_rect(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<Self> {
-        if !(w > 0.0) || !(h > 0.0) || !w.is_finite() || !h.is_finite() || !x.is_finite() || !y.is_finite() {
-            return None;
-        }
-        let mut path: *mut GpPath = null_mut();
-        let status = unsafe { GdipCreatePath(FillModeAlternate, &mut path) };
-        if status != 0 || path.is_null() {
-            return None;
-        }
-        let guard = Self(path);
-        let r = if radius.is_finite() {
-            radius.max(0.0).min(w.min(h) * 0.5)
-        } else {
+    let dx = b - a;
+    if dx.abs() < 1e-12 {
+        let g = if a <= cx {
+            1.0
+        } else if a >= cx + 1.0 {
             0.0
+        } else {
+            cx + 1.0 - a
         };
-        unsafe {
-            if r <= 0.0001 {
-                // 直角矩形：AddPathLine 的第一条线自动开启新 figure。
-                let _ = GdipAddPathLine(path, x, y, x + w, y);
-                let _ = GdipAddPathLine(path, x + w, y, x + w, y + h);
-                let _ = GdipAddPathLine(path, x + w, y + h, x, y + h);
-                let _ = GdipClosePathFigure(path);
-            } else {
-                let d = 2.0 * r;
-                // GDI+ 角度：0° 在三点钟方向，顺时针为正。四段 90° 弧由直线段自动连接。
-                let _ = GdipAddPathArc(path, x, y, d, d, 180.0, 90.0); // 左上
-                let _ = GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0); // 右上
-                let _ = GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0); // 右下
-                let _ = GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0); // 左下
-                let _ = GdipClosePathFigure(path);
+        h * g
+    } else {
+        h * (antideriv(b, cx) - antideriv(a, cx)) / dx
+    }
+}
+
+/// 两个 ARGB 颜色按 `t ∈ [0,1]` 逐通道线性插值（四舍五入到 8 位）。
+fn lerp_argb(c0: u32, c1: u32, t: f32) -> u32 {
+    #[inline]
+    fn channel(c0: u32, c1: u32, t: f32, shift: u32) -> u32 {
+        let a = ((c0 >> shift) & 0xFF) as f32;
+        let b = ((c1 >> shift) & 0xFF) as f32;
+        (a + (b - a) * t).round().clamp(0.0, 255.0) as u32
+    }
+    (channel(c0, c1, t, 24) << 24)
+        | (channel(c0, c1, t, 16) << 16)
+        | (channel(c0, c1, t, 8) << 8)
+        | channel(c0, c1, t, 0)
+}
+
+/// 计算水平渐变在 `t`（已可超出 [0,1]，内部 clamp）处的 ARGB 颜色。
+/// 两色标按普通线性渐变（位置忽略）；多色标按 `positions` 分段线性插值。
+fn gradient_color(stops: &[(f32, u32)], positions: &[f32], two_color: bool, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    if two_color {
+        return lerp_argb(stops[0].1, stops[1].1, t);
+    }
+    let n = stops.len();
+    if t <= positions[0] {
+        return stops[0].1;
+    }
+    if t >= positions[n - 1] {
+        return stops[n - 1].1;
+    }
+    let mut i = 0usize;
+    while i + 2 < n && t > positions[i + 1] {
+        i += 1;
+    }
+    let p0 = positions[i];
+    let p1 = positions[i + 1];
+    if !(p1 > p0) {
+        return stops[i + 1].1;
+    }
+    lerp_argb(stops[i].1, stops[i + 1].1, (t - p0) / (p1 - p0))
+}
+
+/// 解析覆盖率光栅化核心：把一组有向轮廓栅格化为逐像素覆盖率（0..1），对每个覆盖率高于阈值的像素
+/// 调用 `emit(px, py, coverage)`。`bounds` 是允许发射的像素范围（画布与矢量裁剪的交集，右/下开区间）。
+///
+/// 算法（非零环绕、精确面积）：每条有向边在它穿过的每条像素行内做纵向切分，对该行子段解析积分
+/// “边右侧的像素面积”并按列累加；完全位于某列左侧的边以逐列后缀增量 `cover` 记录，穿过像素的边
+/// 把精确积分写入 `area`。逐列前缀和 + `area` 即该像素方格被轮廓覆盖的有符号面积；内孔反向绕行时
+/// 符号相反，于是外减内得到环带覆盖率。
+fn rasterize_coverage<F: FnMut(i32, i32, f32)>(
+    contours: &[Vec<Pt>],
+    canvas_w: i32,
+    canvas_h: i32,
+    bounds: (i32, i32, i32, i32),
+    mut emit: F,
+) {
+    let mut edges: Vec<RasterEdge> = Vec::new();
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for contour in contours {
+        let n = contour.len();
+        if n < 3 {
+            continue;
+        }
+        for &(x, y) in contour {
+            if !x.is_finite() || !y.is_finite() {
+                continue;
+            }
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        for i in 0..n {
+            let (x0, y0) = contour[i];
+            let (x1, y1) = contour[(i + 1) % n];
+            if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() || y0 == y1 {
+                continue;
+            }
+            // 屏幕坐标 y 向下：顺时针轮廓在内部给出 +1 环绕，因此边方向向下取负、向上取正。
+            let sign = if y1 > y0 { -1.0 } else { 1.0 };
+            edges.push(RasterEdge {
+                x0,
+                y0,
+                dx_dy: (x1 - x0) / (y1 - y0),
+                ymin: y0.min(y1),
+                ymax: y0.max(y1),
+                sign,
+            });
+        }
+    }
+    if edges.is_empty() || !min_x.is_finite() || !max_x.is_finite() || !min_y.is_finite() || !max_y.is_finite() {
+        return;
+    }
+    let (cl, ct, cr, cb) = bounds;
+    if cl >= cr || ct >= cb {
+        return;
+    }
+    let row_start = (min_y.floor() as i64).max(ct as i64).max(0);
+    let row_end = (max_y.ceil() as i64).min(cb as i64).min(canvas_h as i64);
+    let col_start = (min_x.floor() as i64).max(cl as i64).max(0);
+    let col_end = (max_x.ceil() as i64).min(cr as i64).min(canvas_w as i64);
+    if row_start >= row_end || col_start >= col_end {
+        return;
+    }
+    let ncols = (col_end - col_start) as usize;
+    let mut area = vec![0.0f64; ncols];
+    let mut cover = vec![0.0f64; ncols];
+    for py in row_start..row_end {
+        area.fill(0.0);
+        cover.fill(0.0);
+        let ytop = py as f64;
+        let ybot = ytop + 1.0;
+        let mut initial = 0.0f64;
+        for e in &edges {
+            if e.ymax <= ytop || e.ymin >= ybot {
+                continue;
+            }
+            let ya = e.ymin.max(ytop);
+            let yb = e.ymax.min(ybot);
+            let h = yb - ya;
+            if h <= 0.0 {
+                continue;
+            }
+            let a = e.x_at(ya);
+            let b = e.x_at(yb);
+            let xmin = a.min(b);
+            let xmax = a.max(b);
+            let c_suffix = xmax.ceil() as i64;
+            let p_start = (xmin.floor() as i64).max(col_start);
+            let p_end = c_suffix.min(col_end);
+            if p_start < p_end {
+                for cx in p_start..p_end {
+                    let integral = edge_column_area(cx as f64, a, b, h);
+                    area[(cx - col_start) as usize] += e.sign * integral;
+                }
+            }
+            if c_suffix <= col_start {
+                // 整条边都在当前列范围左侧：对范围内每一列都是全额“边右侧面积”。
+                initial += e.sign * h;
+            } else if c_suffix < col_end {
+                cover[(c_suffix - col_start) as usize] += e.sign * h;
             }
         }
-        Some(guard)
+        let mut running = initial;
+        for i in 0..ncols {
+            running += cover[i];
+            let c = (running + area[i]).abs();
+            if c <= 1.0 / 512.0 {
+                continue;
+            }
+            let px = (col_start + i as i64) as i32;
+            emit(px, py as i32, c.min(1.0) as f32);
+        }
     }
-
-    /// 设备坐标下的椭圆路径。
-    fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<Self> {
-        if !(rx > 0.0) || !(ry > 0.0) || !cx.is_finite() || !cy.is_finite() {
-            return None;
-        }
-        let mut path: *mut GpPath = null_mut();
-        let status = unsafe { GdipCreatePath(FillModeAlternate, &mut path) };
-        if status != 0 || path.is_null() {
-            return None;
-        }
-        let guard = Self(path);
-        unsafe {
-            let _ = GdipAddPathEllipse(path, cx - rx, cy - ry, 2.0 * rx, 2.0 * ry);
-        }
-        Some(guard)
+}/// 将圆角裁剪并入当前矢量圆角裁剪掩码：取父掩码与当前形状覆盖率的最小值。
+/// 相同边界重复裁剪时不会出现 `c²` 的双重衰减；掩码按画布尺寸整像素存储，绘制时 O(1) 查表。
+fn build_round_clip_mask(width: i32, height: i32, parent: Option<&[u8]>, clip: VectorClip) -> Vec<u8> {
+    let mut mask = vec![0u8; (width as usize).saturating_mul(height as usize)];
+    let VectorClip::RoundRect { x, y, w, h, r } = clip else {
+        return mask;
+    };
+    // 与直接填充共用同一解析面积光栅化器，圆角裁剪边界与填充边界具有一致的连续覆盖率。
+    let poly = rounded_rect_polygon(x as f32, y as f32, w as f32, h as f32, r as f32);
+    if poly.len() < 3 {
+        return mask;
     }
+    let stride = width as usize;
+    let contours = [poly];
+    rasterize_coverage(&contours, width, height, (0, 0, width, height), |px, py, cov| {
+        let mut cu = (cov.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        if cu <= COVERAGE_CUTOFF_U8 {
+            return;
+        }
+        let idx = py as usize * stride + px as usize;
+        if let Some(p) = parent {
+            let pv = p[idx] as u32;
+            if pv < cu {
+                cu = pv;
+            }
+        }
+        if cu > 0 {
+            mask[idx] = cu as u8;
+        }
+    });
+    mask
 }
 
 // ---------------------------------------------------------------------------
@@ -618,16 +890,20 @@ fn begin_gdi_text(hdc: HDC, font: &CachedFont, color: u32) -> Option<HGDIOBJ> {
 // ---------------------------------------------------------------------------
 
 struct ClipState {
-    gdip_state: u32,
     gdi_saved: i32,
+    vector: VectorClip,
+    /// `Some(old)` 表示这次裁剪改写了矢量圆角裁剪掩码，`pop_clip` 时需要恢复旧值。
+    round_mask_saved: Option<Option<Vec<u8>>>,
 }
 
 /// 双缓冲绘图画布。见模块头注释。
 pub struct Canvas {
     dib: RawDib,
-    graphics: *mut GpGraphics,
     scale: f32,
     clip_stack: Vec<ClipState>,
+    /// 当前激活的圆角裁剪合并掩码（画布尺寸，u8 覆盖率，0 表示被裁掉）。
+    /// 只有存在非退化圆角裁剪时才分配；矩形/空裁剪仍由整数包围盒处理。
+    round_clip_mask: Option<Vec<u8>>,
     /// 画布是否已经铺过底（`clear` 或 `blit_argb_rows`）。视图层据此决定是否还需要
     /// 用不透明纯色清屏——玻璃外壳已经贴入霜面底图时不能再把它整块盖掉。
     base_ready: bool,
@@ -636,24 +912,16 @@ pub struct Canvas {
 impl Canvas {
     /// 创建一块 `width_px × height_px` 设备像素的离屏画布，`scale` 为 DPI/布局缩放。
     pub fn new(width_px: i32, height_px: i32, scale: f32) -> Self {
-        ensure_gdiplus();
         let width = width_px.max(1);
         let height = height_px.max(1);
         let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         let mut dib = RawDib::new(width, height).expect("Canvas: CreateDIBSection failed");
         dib.fill(0xFF00_0000); // 初始全黑不透明，避免未初始化内存
-        let mut graphics: *mut GpGraphics = null_mut();
-        let status = unsafe { GdipCreateFromHDC(dib.hdc, &mut graphics) };
-        assert!(status == 0 && !graphics.is_null(), "GdipCreateFromHDC failed with status {status}");
-        unsafe {
-            let _ = GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
-            let _ = GdipSetPixelOffsetMode(graphics, PixelOffsetModeHalf);
-        }
         Self {
             dib,
-            graphics,
             scale,
             clip_stack: Vec::new(),
+            round_clip_mask: None,
             base_ready: false,
         }
     }
@@ -667,18 +935,43 @@ impl Canvas {
         (self.dib.width as f32 / self.scale, self.dib.height as f32 / self.scale)
     }
 
-    /// GDI+ 缓冲立即落到内存 DC；之后同一 HDC 上的 GDI 文字不会被旧矢量缓冲覆盖。
-    fn flush_gdip(&self) {
+    /// 让 GDI 批处理立即落到 DIB 内存；随后 CPU 矢量写入才能看到最新的文字像素。
+    fn flush_gdi(&self) {
         unsafe {
-            let _ = GdipFlush(self.graphics, FlushIntentionSync);
+            GdiFlush();
         }
     }
 
     /// 用不透明颜色填满整块画布（无抗锯齿需求）。
     pub fn clear(&mut self, color: u32) {
-        self.flush_gdip();
+        self.flush_gdi();
         self.dib.fill(color);
         self.base_ready = true;
+    }
+
+    /// 矢量裁剪与画布的交集包围盒 `(left, top, right, bottom)`；空时返回退化矩形。
+    fn vector_clip_bounds(&self) -> (i32, i32, i32, i32) {
+        let mut left = 0i64;
+        let mut top = 0i64;
+        let mut right = self.dib.width as i64;
+        let mut bottom = self.dib.height as i64;
+        for st in &self.clip_stack {
+            let (cl, ct, cr, cb) = st.vector.bounds();
+            left = left.max(cl as i64);
+            top = top.max(ct as i64);
+            right = right.min(cr as i64);
+            bottom = bottom.min(cb as i64);
+            if left >= right || top >= bottom {
+                return (0, 0, 0, 0);
+            }
+        }
+        (left as i32, top as i32, right as i32, bottom as i32)
+    }
+
+    /// 当前像素的矢量圆角裁剪覆盖率（0..1）；没有圆角裁剪时恒为 1。
+    #[inline]
+    fn round_clip_coverage_row(&self, row_offset: usize, px: i32) -> Option<u8> {
+        self.round_clip_mask.as_ref().map(|m| m[row_offset + px as usize])
     }
 
     /// 是否已由调用方铺过底图（纯色 `clear` 或贴入霜面）。仅影响视图是否清屏。
@@ -697,7 +990,14 @@ impl Canvas {
         self.dib.pixel(x, y)
     }
 
-    /// 把外部 ARGB 像素缓冲的矩形区域按行贴进画布（绕过 GDI+，逐字拷贝，含 alpha 字节）。
+    /// Test-only read access for whole-frame retained/cached compositing comparisons.
+    #[cfg(test)]
+    pub(crate) fn pixels(&self) -> &[u32] {
+        let count = (self.dib.width as usize).saturating_mul(self.dib.height as usize);
+        unsafe { std::slice::from_raw_parts(self.dib.bits as *const u32, count) }
+    }
+
+    /// 把外部 ARGB 像素缓冲的矩形区域按行贴进画布（绕过绘制引擎，逐字拷贝，含 alpha 字节）。
     ///
     /// `src` 为 `0xAARRGGBB` 行主序、尺寸 `src_w × src_h`；从 `(sx, sy)` 起取画布宽度列、
     /// `rows` 行，写到画布第 `dst_y` 行起。用于把霜面底图贴到窗口画布（源缓冲比画布宽：
@@ -712,7 +1012,7 @@ impl Canvas {
         dst_y: usize,
         rows: usize,
     ) {
-        self.flush_gdip();
+        self.flush_gdi();
         let width = self.dib.width as usize;
         let height = self.dib.height as usize;
         if width == 0 || height == 0 || self.dib.bits.is_null() {
@@ -737,80 +1037,267 @@ impl Canvas {
         self.base_ready = true;
     }
 
-    fn fill_path(&self, path: &PathGuard, color: u32) {
-        if let Some(brush) = SolidBrush::new(color) {
+fn copy_device_rows(&mut self, src: &Canvas, x0: i32, y0: i32, x1: i32, y1: i32) {
+        if std::ptr::eq(self, src) || self.dib.width != src.dib.width || self.dib.height != src.dib.height {
+            return;
+        }
+        if x0 < 0 || y0 < 0 || x1 > self.dib.width || y1 > self.dib.height || x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        // GDI text may still be batched; flush both surfaces before reading/copying raw pixels.
+        self.flush_gdi();
+        src.flush_gdi();
+        let stride = self.dib.width as usize;
+        let count = (x1 - x0) as usize;
+        for py in y0..y1 {
+            let offset = py as usize * stride + x0 as usize;
             unsafe {
-                let _ = GdipFillPath(self.graphics, brush.as_ptr(), path.0);
+                std::ptr::copy_nonoverlapping(
+                    (src.dib.bits as *const u32).add(offset),
+                    (self.dib.bits as *mut u32).add(offset),
+                    count,
+                );
             }
         }
     }
 
-    fn draw_path(&self, path: &PathGuard, color: u32, width_dev: f32) {
-        if let Some(pen) = Pen::new(color, width_dev) {
-            unsafe {
-                let _ = GdipDrawPath(self.graphics, pen.0, path.0);
+    /// Copy a complete same-sized frame into this retained surface (used to restore a static
+    /// layer before compositing interactive controls). Both canvases must have equal device size.
+    pub fn copy_all_from(&mut self, src: &Canvas) {
+        if self.dib.width == src.dib.width && self.dib.height == src.dib.height {
+            self.copy_device_rows(src, 0, 0, self.dib.width, self.dib.height);
+            self.base_ready = src.base_ready;
+        }
+    }
+
+    /// Restore a logical-pixel rectangle from another surface of the same device size. The
+    /// rectangle is snapped outward to whole device pixels, so antialiased neighbours are kept.
+    pub fn copy_rect_from(&mut self, src: &Canvas, r: Rect) {
+        if !r.x.is_finite() || !r.y.is_finite() || !r.w.is_finite() || !r.h.is_finite() || r.w <= 0.0 || r.h <= 0.0 {
+            return;
+        }
+        let x0 = ((r.x * self.scale).floor().clamp(-DEV_LIMIT, DEV_LIMIT)) as i32;
+        let y0 = ((r.y * self.scale).floor().clamp(-DEV_LIMIT, DEV_LIMIT)) as i32;
+        let x1 = (((r.x + r.w) * self.scale).ceil().clamp(-DEV_LIMIT, DEV_LIMIT)) as i32;
+        let y1 = (((r.y + r.h) * self.scale).ceil().clamp(-DEV_LIMIT, DEV_LIMIT)) as i32;
+        self.copy_device_rows(src, x0, y0, x1, y1);
+    }
+
+/// 用解析覆盖率把一个或多个有向闭合轮廓（顺时针为正向；内轮廓反向即做外减内）
+    /// 以实心颜色合成进画布 DIB。
+    fn rasterize_contours_solid(&mut self, contours: &[Vec<Pt>], color: u32) {
+        let alpha = (color >> 24) & 0xFF;
+        if alpha == 0 {
+            return;
+        }
+        let bounds = self.vector_clip_bounds();
+        if bounds.0 >= bounds.2 || bounds.1 >= bounds.3 {
+            return;
+        }
+        unsafe {
+            GdiFlush();
+        }
+        let canvas_w = self.dib.width;
+        let canvas_h = self.dib.height;
+        let stride = canvas_w as usize;
+        let bits = self.dib.bits as *mut u32;
+        let round_mask = self.round_clip_mask.as_deref();
+        rasterize_coverage(contours, canvas_w, canvas_h, bounds, |px, py, cov| {
+            composite_coverage(bits, py as usize * stride, px, color, cov, round_mask);
+        });
+    }
+
+    /// 圆帽圆连接细线/折线的解析距离场描边：覆盖率为 `距离 ≤ 线宽一半` 的区域在像素中心处的抗锯齿过渡。
+    fn stroke_polyline_sdf(&mut self, pts: &[(f64, f64)], half_width: f64, closed: bool, color: u32) {
+        let n = pts.len();
+        if n == 0 || !(half_width > 0.0) || (color >> 24) == 0 {
+            return;
+        }
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for &(x, y) in pts {
+            if !x.is_finite() || !y.is_finite() {
+                return;
+            }
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        let (cl, ct, cr, cb) = self.vector_clip_bounds();
+        if cl >= cr || ct >= cb {
+            return;
+        }
+        let row_start = ((min_y - half_width - 0.5).floor() as i64).max(ct as i64).max(0);
+        let row_end = ((max_y + half_width + 0.5).ceil() as i64).min(cb as i64).min(self.dib.height as i64);
+        let col_start = ((min_x - half_width - 0.5).floor() as i64).max(cl as i64).max(0);
+        let col_end = ((max_x + half_width + 0.5).ceil() as i64).min(cr as i64).min(self.dib.width as i64);
+        if row_start >= row_end || col_start >= col_end {
+            return;
+        }
+        let seg_count = if closed { n } else { n.saturating_sub(1) };
+        unsafe {
+            GdiFlush();
+        }
+        let stride = self.dib.width as usize;
+        let bits = self.dib.bits as *mut u32;
+        let round_mask = self.round_clip_mask.as_deref();
+        for py in row_start..row_end {
+            let cy = py as f64 + 0.5;
+            let row_offset = py as usize * stride;
+            for px in col_start..col_end {
+                let cx = px as f64 + 0.5;
+                let mut best2 = f64::INFINITY;
+                if seg_count == 0 {
+                    let dx = cx - pts[0].0;
+                    let dy = cy - pts[0].1;
+                    best2 = dx * dx + dy * dy;
+                } else {
+                    for i in 0..seg_count {
+                        let (ax, ay) = pts[i];
+                        let (bx, by) = pts[(i + 1) % n];
+                        let vx = bx - ax;
+                        let vy = by - ay;
+                        let wx = cx - ax;
+                        let wy = cy - ay;
+                        let len2 = vx * vx + vy * vy;
+                        let t = if len2 > 1e-18 { ((wx * vx + wy * vy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+                        let dx = wx - t * vx;
+                        let dy = wy - t * vy;
+                        let d2 = dx * dx + dy * dy;
+                        if d2 < best2 {
+                            best2 = d2;
+                        }
+                    }
+                }
+                let sd = best2.sqrt() - half_width;
+                if sd >= 0.5 {
+                    continue;
+                }
+                let cov = if sd <= -0.5 { 1.0 } else { (0.5 - sd) as f32 };
+                composite_coverage(bits, row_offset, px as i32, color, cov, round_mask);
             }
         }
     }
 
     pub fn fill_rect(&mut self, r: Rect, color: u32) {
-        if !(r.w > 0.0) || !(r.h > 0.0) || (color >> 24) == 0 {
+        let alpha = (color >> 24) & 0xFF;
+        if !(r.w > 0.0) || !(r.h > 0.0) || alpha == 0 {
             return;
         }
         let (left, top, right, bottom) = rect_edges(r, self.scale);
-        let w = right - left;
-        let h = bottom - top;
-        if w <= 0 || h <= 0 {
+        if right <= left || bottom <= top {
             return;
         }
-        if let Some(brush) = SolidBrush::new(color) {
-            unsafe {
-                let _ = GdipFillRectangleI(self.graphics, brush.as_ptr(), left, top, w, h);
+        let (cl, ct, cr, cb) = self.vector_clip_bounds();
+        let x0 = left.max(cl).max(0);
+        let y0 = top.max(ct).max(0);
+        let x1 = right.min(cr).min(self.dib.width);
+        let y1 = bottom.min(cb).min(self.dib.height);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        unsafe {
+            GdiFlush();
+        }
+        let stride = self.dib.width as usize;
+        let bits = self.dib.bits as *mut u32;
+        let rgb = color & 0x00FF_FFFF;
+        let count = (x1 - x0) as usize;
+        if self.round_clip_mask.is_none() && alpha == 255 {
+            let value = 0xFF00_0000 | rgb;
+            for py in y0..y1 {
+                let start = py as usize * stride + x0 as usize;
+                unsafe {
+                    std::slice::from_raw_parts_mut(bits.add(start), count).fill(value);
+                }
+            }
+            return;
+        }
+        let round_mask = self.round_clip_mask.as_deref();
+        for py in y0..y1 {
+            let row_offset = py as usize * stride;
+            for px in x0..x1 {
+                let mut cov = 255u32;
+                if let Some(mask) = round_mask {
+                    cov = mask[row_offset + px as usize] as u32;
+                    if cov == 0 {
+                        continue;
+                    }
+                }
+                let weight = alpha * cov;
+                let dst = unsafe { &mut *bits.add(row_offset + px as usize) };
+                if weight >= BLEND_DENOM {
+                    *dst = (*dst & 0xFF00_0000) | rgb;
+                } else {
+                    blend_pixel(dst, color, weight);
+                }
             }
         }
     }
 
     /// 在矩形内填充水平线性渐变。`stops` 为 `(位置 0..=1, ARGB 颜色)`，位置递增；
-    /// 两个色标是普通两色渐变，更多色标用 GDI+ preset blend 一次栅格化，避免用许多细条模拟
-    /// 半透明光带时在 DPI 取整边界出现摩尔纹。调用方的裁剪区（如按钮圆角）照常生效。
+    /// 两个色标按普通两色渐变处理（忽略位置），更多色标按位置分段插值。逐列按像素中心采样，
+    /// 再乘活动圆角裁剪覆盖率混合，因此圆角按钮/进度条的光带边界同样是连续抗锯齿的。
     pub fn fill_horizontal_gradient(&mut self, r: Rect, stops: &[(f32, u32)]) {
         if !(r.w > 0.0) || !(r.h > 0.0) || stops.is_empty() {
             return;
         }
         let (left, top, right, bottom) = rect_edges(r, self.scale);
-        let w = right - left;
-        let h = bottom - top;
-        if w <= 0 || h <= 0 {
+        if right <= left || bottom <= top {
             return;
         }
         if stops.len() == 1 {
             self.fill_rect(r, stops[0].1);
             return;
         }
-        let colors: Vec<u32> = stops.iter().map(|s| s.1).collect();
-        let positions: Vec<f32> = stops.iter().map(|s| s.0.clamp(0.0, 1.0)).collect();
-        let p1 = PointF { X: to_dev_f(r.x, self.scale), Y: to_dev_f(r.y, self.scale) };
-        let p2 = PointF { X: to_dev_f(r.x + r.w, self.scale), Y: p1.Y };
-        let mut brush: *mut GpLineGradient = null_mut();
-        let status = unsafe {
-            GdipCreateLineBrush(
-                &p1,
-                &p2,
-                colors[0],
-                colors[colors.len() - 1],
-                WrapModeTile,
-                &mut brush,
-            )
-        };
-        if status != 0 || brush.is_null() {
+        let p1x = to_dev_f(r.x, self.scale);
+        let p2x = to_dev_f(r.x + r.w, self.scale);
+        let span = p2x - p1x;
+        if !(span > 0.0) || !span.is_finite() {
             return;
         }
+        let (cl, ct, cr, cb) = self.vector_clip_bounds();
+        let x0 = left.max(cl).max(0);
+        let y0 = top.max(ct).max(0);
+        let x1 = right.min(cr).min(self.dib.width);
+        let y1 = bottom.min(cb).min(self.dib.height);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let positions: Vec<f32> = stops.iter().map(|s| s.0.clamp(0.0, 1.0)).collect();
+        let two = stops.len() == 2;
+        let mut colors: Vec<u32> = Vec::with_capacity((x1 - x0) as usize);
+        for px in x0..x1 {
+            let t = ((px as f32 + 0.5) - p1x) / span;
+            colors.push(gradient_color(stops, &positions, two, t));
+        }
         unsafe {
-            if colors.len() > 2 {
-                let _ = GdipSetLinePresetBlend(brush, colors.as_ptr(), positions.as_ptr(), colors.len() as i32);
+            GdiFlush();
+        }
+        let stride = self.dib.width as usize;
+        let bits = self.dib.bits as *mut u32;
+        let round_mask = self.round_clip_mask.as_deref();
+        for py in y0..y1 {
+            let row_offset = py as usize * stride;
+            for (i, &color) in colors.iter().enumerate() {
+                let alpha = (color >> 24) & 0xFF;
+                if alpha == 0 {
+                    continue;
+                }
+                let px = x0 + i as i32;
+                let mut cov = 255u32;
+                if let Some(mask) = round_mask {
+                    cov = mask[row_offset + px as usize] as u32;
+                    if cov == 0 {
+                        continue;
+                    }
+                }
+                let dst = unsafe { &mut *bits.add(row_offset + px as usize) };
+                blend_pixel(dst, color, alpha * cov);
             }
-            let _ = GdipFillRectangleI(self.graphics, brush as *mut GpBrush, left, top, w, h);
-            let _ = GdipDeleteBrush(brush as *mut GpBrush);
         }
     }
 
@@ -827,8 +1314,9 @@ impl Canvas {
         }
         let radius = if radius.is_finite() { radius.max(0.0).min(r.w.min(r.h) * 0.5) } else { 0.0 };
         let rad_dev = (radius * self.scale).min(w.min(h) * 0.5);
-        if let Some(path) = PathGuard::round_rect(x, y, w, h, rad_dev) {
-            self.fill_path(&path, color);
+        let poly = rounded_rect_polygon(x, y, w, h, rad_dev);
+        if poly.len() >= 3 {
+            self.rasterize_contours_solid(&[poly], color);
         }
     }
 
@@ -842,57 +1330,59 @@ impl Canvas {
             self.fill_rect(r, color);
             return;
         }
-        let half = width * 0.5;
-        let ix = r.x + half;
-        let iy = r.y + half;
-        let iw = r.w - width;
-        let ih = r.h - width;
-        if iw <= 0.0 || ih <= 0.0 {
+        let radius = if radius.is_finite() { radius.max(0.0).min(r.w.min(r.h) * 0.5) } else { 0.0 };
+        // 外轮廓 = 原始圆角矩形；内孔 = 四边各内收 width 后的圆角矩形（半径减 width）。
+        // 内孔反向绕行 → 覆盖率为外减内。线宽盖过一半短边时内孔消失，退化为整个外轮廓。
+        let ox = to_dev_f(r.x, self.scale);
+        let oy = to_dev_f(r.y, self.scale);
+        let ow = to_dev_f(r.x + r.w, self.scale) - ox;
+        let oh = to_dev_f(r.y + r.h, self.scale) - oy;
+        if ow <= 0.0 || oh <= 0.0 {
             return;
         }
-        let x = to_dev_f(ix, self.scale);
-        let y = to_dev_f(iy, self.scale);
-        let w = to_dev_f(ix + iw, self.scale) - x;
-        let h = to_dev_f(iy + ih, self.scale) - y;
-        if w <= 0.0 || h <= 0.0 {
+        let orad = (radius * self.scale).min(ow.min(oh) * 0.5);
+        let outer = rounded_rect_polygon(ox, oy, ow, oh, orad);
+        if outer.len() < 3 {
             return;
         }
-        let mut radius = if radius.is_finite() { radius.max(0.0) } else { 0.0 };
-        radius = radius.min(r.w.min(r.h) * 0.5);
-        let inner_radius = (radius - half).max(0.0);
-        let rad_dev = (inner_radius * self.scale).min(w.min(h) * 0.5);
-        if let Some(path) = PathGuard::round_rect(x, y, w, h, rad_dev) {
-            self.draw_path(&path, color, width * self.scale);
+        let hole_radius_logical = (radius - width).max(0.0);
+        let hx = to_dev_f(r.x + width, self.scale);
+        let hy = to_dev_f(r.y + width, self.scale);
+        let hw = to_dev_f(r.x + r.w - width, self.scale) - hx;
+        let hh = to_dev_f(r.y + r.h - width, self.scale) - hy;
+        if hw > 0.0 && hh > 0.0 {
+            let hrad = (hole_radius_logical * self.scale).min(hw.min(hh) * 0.5);
+            let mut inner = rounded_rect_polygon(hx, hy, hw, hh, hrad);
+            if inner.len() >= 3 {
+                inner.reverse();
+                self.rasterize_contours_solid(&[outer, inner], color);
+                return;
+            }
         }
+        self.rasterize_contours_solid(&[outer], color);
     }
 
     pub fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, color: u32, width: f32) {
         if !(width > 0.0) || !width.is_finite() || (color >> 24) == 0 {
             return;
         }
-        if let Some(pen) = Pen::new(color, width * self.scale) {
-            unsafe {
-                let _ = GdipDrawLine(
-                    self.graphics,
-                    pen.0,
-                    to_dev_f(x1, self.scale),
-                    to_dev_f(y1, self.scale),
-                    to_dev_f(x2, self.scale),
-                    to_dev_f(y2, self.scale),
-                );
-            }
-        }
+        let pts = [
+            (to_dev_f(x1, self.scale) as f64, to_dev_f(y1, self.scale) as f64),
+            (to_dev_f(x2, self.scale) as f64, to_dev_f(y2, self.scale) as f64),
+        ];
+        self.stroke_polyline_sdf(&pts, width as f64 * self.scale as f64 * 0.5, false, color);
     }
 
     pub fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, color: u32) {
         if !(r > 0.0) || !r.is_finite() || (color >> 24) == 0 {
             return;
         }
-        let dcx = to_dev_f(cx, self.scale);
-        let dcy = to_dev_f(cy, self.scale);
-        let dr = r * self.scale;
-        if let Some(path) = PathGuard::ellipse(dcx, dcy, dr, dr) {
-            self.fill_path(&path, color);
+        let dcx = to_dev_f(cx, self.scale) as f64;
+        let dcy = to_dev_f(cy, self.scale) as f64;
+        let dr = r as f64 * self.scale as f64;
+        let poly = ellipse_polygon(dcx, dcy, dr, dr);
+        if poly.len() >= 3 {
+            self.rasterize_contours_solid(&[poly], color);
         }
     }
 
@@ -901,12 +1391,24 @@ impl Canvas {
         if !(r > 0.0) || !r.is_finite() || !(width > 0.0) || !width.is_finite() || (color >> 24) == 0 {
             return;
         }
-        let dcx = to_dev_f(cx, self.scale);
-        let dcy = to_dev_f(cy, self.scale);
-        let dr = r * self.scale;
-        if let Some(path) = PathGuard::ellipse(dcx, dcy, dr, dr) {
-            self.draw_path(&path, color, width * self.scale);
+        let dcx = to_dev_f(cx, self.scale) as f64;
+        let dcy = to_dev_f(cy, self.scale) as f64;
+        let dr = r as f64 * self.scale as f64;
+        let half = width as f64 * self.scale as f64 * 0.5;
+        let outer = ellipse_polygon(dcx, dcy, dr + half, dr + half);
+        if outer.len() < 3 {
+            return;
         }
+        let inner_r = dr - half;
+        if inner_r > 0.0 {
+            let mut inner = ellipse_polygon(dcx, dcy, inner_r, inner_r);
+            if inner.len() >= 3 {
+                inner.reverse();
+                self.rasterize_contours_solid(&[outer, inner], color);
+                return;
+            }
+        }
+        self.rasterize_contours_solid(&[outer], color);
     }
 
     /// 折线（圆角连接/线帽）。`closed` 时首尾相连。
@@ -914,21 +1416,11 @@ impl Canvas {
         if pts.len() < 2 || !(width > 0.0) || !width.is_finite() || (color >> 24) == 0 {
             return;
         }
-        let mut dev: Vec<PointF> = pts
+        let dev: Vec<(f64, f64)> = pts
             .iter()
-            .map(|&(x, y)| PointF {
-                X: to_dev_f(x, self.scale),
-                Y: to_dev_f(y, self.scale),
-            })
+            .map(|&(x, y)| (to_dev_f(x, self.scale) as f64, to_dev_f(y, self.scale) as f64))
             .collect();
-        if closed {
-            dev.push(dev[0]);
-        }
-        if let Some(pen) = Pen::new(color, width * self.scale) {
-            unsafe {
-                let _ = GdipDrawLines(self.graphics, pen.0, dev.as_ptr(), dev.len() as i32);
-            }
-        }
+        self.stroke_polyline_sdf(&dev, width as f64 * self.scale as f64 * 0.5, closed, color);
     }
 
     /// 填充多边形（自动闭合），抗锯齿。
@@ -936,32 +1428,38 @@ impl Canvas {
         if pts.len() < 3 || (color >> 24) == 0 {
             return;
         }
-        let dev: Vec<PointF> = pts
+        let dev: Vec<Pt> = pts
             .iter()
-            .map(|&(x, y)| PointF {
-                X: to_dev_f(x, self.scale),
-                Y: to_dev_f(y, self.scale),
-            })
+            .map(|&(x, y)| (to_dev_f(x, self.scale) as f64, to_dev_f(y, self.scale) as f64))
             .collect();
-        if let Some(brush) = SolidBrush::new(color) {
-            unsafe {
-                let _ = GdipFillPolygon(self.graphics, brush.as_ptr(), dev.as_ptr(), dev.len() as i32, FillModeWinding);
-            }
-        }
+        self.rasterize_contours_solid(&[dev], color);
     }
 
-    /// 椭圆描边/填充（圆心 + 半径），用于非正圆或需要精确控制的情况。
+    /// 椭圆描边（圆心 + 半径），用于非正圆或需要精确控制的情况。
     pub fn stroke_ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, color: u32, width: f32) {
         if !(rx > 0.0) || !(ry > 0.0) || !rx.is_finite() || !ry.is_finite() || !(width > 0.0) || !width.is_finite() || (color >> 24) == 0 {
             return;
         }
-        let dcx = to_dev_f(cx, self.scale);
-        let dcy = to_dev_f(cy, self.scale);
-        let drx = rx * self.scale;
-        let dry = ry * self.scale;
-        if let Some(path) = PathGuard::ellipse(dcx, dcy, drx, dry) {
-            self.draw_path(&path, color, width * self.scale);
+        let dcx = to_dev_f(cx, self.scale) as f64;
+        let dcy = to_dev_f(cy, self.scale) as f64;
+        let drx = rx as f64 * self.scale as f64;
+        let dry = ry as f64 * self.scale as f64;
+        let half = width as f64 * self.scale as f64 * 0.5;
+        let outer = ellipse_polygon(dcx, dcy, drx + half, dry + half);
+        if outer.len() < 3 {
+            return;
         }
+        let inner_rx = drx - half;
+        let inner_ry = dry - half;
+        if inner_rx > 0.0 && inner_ry > 0.0 {
+            let mut inner = ellipse_polygon(dcx, dcy, inner_rx, inner_ry);
+            if inner.len() >= 3 {
+                inner.reverse();
+                self.rasterize_contours_solid(&[outer, inner], color);
+                return;
+            }
+        }
+        self.rasterize_contours_solid(&[outer], color);
     }
 
     /// 单行文字，在 `rect` 内按对齐方式排布。返回实际绘制宽度（逻辑 px，可能被 rect 截断）。
@@ -1004,7 +1502,7 @@ impl Canvas {
         if s.is_empty() || !(r.w > 0.0) || !(r.h > 0.0) {
             return 0.0;
         }
-        self.flush_gdip();
+        self.flush_gdi();
         let family = resolve_family(font.family, s);
         let Some(cf) = cached_font(self.dib.hdc, font, family, self.scale) else {
             return 0.0;
@@ -1198,7 +1696,7 @@ impl Canvas {
         if s.is_empty() {
             return 0.0;
         }
-        self.flush_gdip();
+        self.flush_gdi();
         let family = resolve_family(font.family, s);
         let Some(cf) = cached_font(self.dib.hdc, font, family, self.scale) else {
             return 0.0;
@@ -1307,7 +1805,7 @@ impl Canvas {
         if s.is_empty() {
             return 0.0;
         }
-        self.flush_gdip();
+        self.flush_gdi();
         let family = resolve_family(font.family, s);
         let Some(cf) = cached_font(self.dib.hdc, font, family, self.scale) else {
             return 0.0;
@@ -1330,7 +1828,7 @@ impl Canvas {
 
     /// 指定实际字族的行高（`Display` 遇 CJK 会解析为 `Body`，段落排布需按真实字族取 tmHeight）。
     fn line_height_for(&mut self, font: Font, family: Family) -> f32 {
-        self.flush_gdip();
+        self.flush_gdi();
         let Some(cf) = cached_font(self.dib.hdc, font, family, self.scale) else {
             return 0.0;
         };
@@ -1400,42 +1898,37 @@ impl Canvas {
         lines.len() as f32 * lh
     }
 
-    /// 矩形裁剪（嵌套安全）。
+    /// 矩形裁剪（嵌套安全）。矢量侧保存整像素矩形；GDI 侧 SaveDC + IntersectClipRect 约束文字。
     pub fn push_clip(&mut self, r: Rect) {
-        self.flush_gdip();
-        let mut gdip_state: u32 = 0;
-        let gdi_saved = unsafe {
-            let _ = GdipSaveGraphics(self.graphics, &mut gdip_state);
-            SaveDC(self.dib.hdc)
-        };
-        self.clip_stack.push(ClipState { gdip_state, gdi_saved });
+        self.flush_gdi();
+        let gdi_saved = unsafe { SaveDC(self.dib.hdc) };
         let (left, top, right, bottom) = rect_edges(r, self.scale);
+        let empty = !(r.w > 0.0) || !(r.h > 0.0) || right <= left || bottom <= top;
+        let vector = if empty {
+            VectorClip::Empty
+        } else {
+            VectorClip::Rect { left, top, right, bottom }
+        };
         unsafe {
-            if !(r.w > 0.0) || !(r.h > 0.0) || right <= left || bottom <= top {
-                let _ = GdipSetClipRectI(self.graphics, 0, 0, 0, 0, CombineModeIntersect);
+            if empty {
                 let _ = IntersectClipRect(self.dib.hdc, 0, 0, 0, 0);
             } else {
-                let _ = GdipSetClipRectI(self.graphics, left, top, right - left, bottom - top, CombineModeIntersect);
                 let _ = IntersectClipRect(self.dib.hdc, left, top, right, bottom);
             }
         }
+        self.clip_stack.push(ClipState { gdi_saved, vector, round_mask_saved: None });
     }
 
-    /// 圆角矩形裁剪（嵌套安全）。
+    /// 圆角矩形裁剪（嵌套安全）。矢量侧逐像素连续覆盖率；GDI 侧 HRGN 约束文字。
     pub fn push_round_clip(&mut self, r: Rect, radius: f32) {
-        self.flush_gdip();
-        let mut gdip_state: u32 = 0;
-        let gdi_saved = unsafe {
-            let _ = GdipSaveGraphics(self.graphics, &mut gdip_state);
-            SaveDC(self.dib.hdc)
-        };
-        self.clip_stack.push(ClipState { gdip_state, gdi_saved });
+        self.flush_gdi();
+        let gdi_saved = unsafe { SaveDC(self.dib.hdc) };
         let (left, top, right, bottom) = rect_edges(r, self.scale);
         if !(r.w > 0.0) || !(r.h > 0.0) || right <= left || bottom <= top {
             unsafe {
-                let _ = GdipSetClipRectI(self.graphics, 0, 0, 0, 0, CombineModeIntersect);
                 let _ = IntersectClipRect(self.dib.hdc, 0, 0, 0, 0);
             }
+            self.clip_stack.push(ClipState { gdi_saved, vector: VectorClip::Empty, round_mask_saved: None });
             return;
         }
         let dx = to_dev_f(r.x, self.scale);
@@ -1444,23 +1937,28 @@ impl Canvas {
         let dh = to_dev_f(r.y + r.h, self.scale) - dy;
         let rad = if radius.is_finite() { radius.max(0.0).min(r.w.min(r.h) * 0.5) } else { 0.0 };
         let rad_dev = (rad * self.scale).min(dw.min(dh) * 0.5);
-        if rad_dev <= 0.01 {
+        if rad_dev <= 0.01 || dw <= 0.0 || dh <= 0.0 {
             unsafe {
-                let _ = GdipSetClipRectI(self.graphics, left, top, right - left, bottom - top, CombineModeIntersect);
                 let _ = IntersectClipRect(self.dib.hdc, left, top, right, bottom);
             }
+            self.clip_stack.push(ClipState {
+                gdi_saved,
+                vector: VectorClip::Rect { left, top, right, bottom },
+                round_mask_saved: None,
+            });
             return;
         }
-        // 矢量侧：GDI+ 路径裁剪。
-        if let Some(path) = PathGuard::round_rect(dx, dy, dw, dh, rad_dev) {
-            unsafe {
-                let _ = GdipSetClipPath(self.graphics, path.0, CombineModeIntersect);
-            }
-        } else {
-            unsafe {
-                let _ = GdipSetClipRectI(self.graphics, left, top, right - left, bottom - top, CombineModeIntersect);
-            }
-        }
+        let vector = VectorClip::RoundRect {
+            x: dx as f64,
+            y: dy as f64,
+            w: dw as f64,
+            h: dh as f64,
+            r: rad_dev as f64,
+        };
+        // 矢量侧：把当前圆角形状并入覆盖掩码（与父圆角掩码取较小覆盖率）。
+        let new_mask =
+            build_round_clip_mask(self.dib.width, self.dib.height, self.round_clip_mask.as_deref(), vector);
+        let old_mask = std::mem::replace(&mut self.round_clip_mask, Some(new_mask));
         // 文字侧：同一圆角形状的 GDI 区域（HRGN）。
         let ellipse_w = (rad_dev * 2.0).round() as i32;
         let ellipse_h = ellipse_w;
@@ -1473,18 +1971,19 @@ impl Canvas {
                 let _ = IntersectClipRect(self.dib.hdc, left, top, right, bottom);
             }
         }
+        self.clip_stack.push(ClipState { gdi_saved, vector, round_mask_saved: Some(old_mask) });
     }
 
     pub fn pop_clip(&mut self) {
         if let Some(state) = self.clip_stack.pop() {
-            self.flush_gdip();
+            self.flush_gdi();
             unsafe {
-                if state.gdip_state != 0 {
-                    let _ = GdipRestoreGraphics(self.graphics, state.gdip_state);
-                }
                 if state.gdi_saved != 0 {
                     RestoreDC(self.dib.hdc, state.gdi_saved);
                 }
+            }
+            if let Some(old_mask) = state.round_mask_saved {
+                self.round_clip_mask = old_mask;
             }
         }
     }
@@ -1494,7 +1993,7 @@ impl Canvas {
         if target_hdc.is_null() {
             return;
         }
-        self.flush_gdip();
+        self.flush_gdi();
         unsafe {
             GdiFlush();
             let _ = BitBlt(target_hdc, 0, 0, self.dib.width, self.dib.height, self.dib.hdc, 0, 0, SRCCOPY);
@@ -1505,15 +2004,9 @@ impl Canvas {
 
 impl Drop for Canvas {
     fn drop(&mut self) {
-        unsafe {
-            if !self.graphics.is_null() {
-                let _ = GdipFlush(self.graphics, FlushIntentionSync);
-                let _ = GdipDeleteGraphics(self.graphics);
-                self.graphics = null_mut();
-            }
-        }
-        // dib（旧位图/新位图/DC）随后由 RawDib::drop 释放。
+        // 先释放裁剪栈里的圆角掩码，再由 RawDib::drop 释放位图与 DC。
         self.clip_stack.clear();
+        self.round_clip_mask = None;
     }
 }
 
@@ -1970,7 +2463,7 @@ mod tests {
         d.fill_horizontal_gradient(Rect::new(0.0, 0.0, 96.0, 12.0), &stops);
         let edge_l = d.dib.pixel(0, 6);
         let edge_r = d.dib.pixel(95, 6);
-        // 端点 alpha≈0：只允许 GDI+ 在像素中心采样的 1~2 级亚像素余量，底色必须仍是白。
+        // 端点 alpha≈0：只允许像素中心采样在 1~2 级亚像素上的舍入余量，底色必须仍是白。
         assert_near(edge_l, 255, 255, 255, 3);
         assert_near(edge_r, 255, 255, 255, 3);
         let center = d.dib.pixel(48, 6);
@@ -2716,9 +3209,8 @@ mod tests {
     #[test]
     fn canvas_renders_presents_and_releases_gdi_resources() {
         let _lk = lock();
-        // 先做一次预热：GDI+ 启动与其内部字体/抗锯齿子系统会惰性占用固定的进程级 GDI 对象
-        // （本机实测 GdiplusStartup 3 个，首次离屏文字/矢量绘制再 2 个），不属于画布泄漏。
-        // 预热线程退出、其 thread_local 字体缓存析构之后，再取基线。
+        // 先做一次预热：GDI 字体/DC 子系统首次离屏绘制会惰性占用固定的进程级 GDI 对象，
+        // 不属于画布泄漏。预热线程退出、其 thread_local 字体缓存析构之后，再取基线。
         let warmup = std::thread::spawn(|| {
             let mut c = Canvas::new(80, 48, 1.0);
             c.clear(0xFFFFFFFF);
@@ -2820,5 +3312,415 @@ mod tests {
         h2.join().unwrap();
         let again = settle(after);
         assert!(again <= after.max(baseline) + 1, "GDI objects kept growing across render threads: {after} -> {again}");
+    }
+
+// -----------------------------------------------------------------------
+    // 抗锯齿质量回归：独立超采样参考 + 对称性 + 相邻/多级覆盖率检查
+    // -----------------------------------------------------------------------
+
+    const AA_SCALES: [f32; 4] = [1.0, 1.25, 1.5, 2.0];
+    /// 测试用独立参考实现的每像素超采样网格（24×24 = 576 个中点样本）。
+    const SS_GRID: u32 = 24;
+
+    /// 独立的圆角矩形内部判定（符号距离 ≤ 0），只用于测试参考覆盖率，不调用产品光栅化代码。
+    #[inline]
+    fn inside_round_rect(x: f64, y: f64, rx: f64, ry: f64, rw: f64, rh: f64, rr: f64) -> bool {
+        let hw = rw * 0.5;
+        let hh = rh * 0.5;
+        let rr = rr.max(0.0).min(hw.min(hh));
+        let qx = (x - (rx + hw)).abs() - (hw - rr);
+        let qy = (y - (ry + hh)).abs() - (hh - rr);
+        let ox = qx.max(0.0);
+        let oy = qy.max(0.0);
+        (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) <= rr
+    }
+
+    /// 以 `SS_GRID × SS_GRID` 中点采样估算像素 `[px,px+1]×[py,py+1]` 内形状的面积覆盖率。
+    fn ss_coverage<F: Fn(f64, f64) -> bool>(px: i32, py: i32, inside: &F) -> f64 {
+        let n = SS_GRID;
+        let step = 1.0 / n as f64;
+        let mut hits = 0u32;
+        for sy in 0..n {
+            let y = py as f64 + (sy as f64 + 0.5) * step;
+            for sx in 0..n {
+                let x = px as f64 + (sx as f64 + 0.5) * step;
+                if inside(x, y) {
+                    hits += 1;
+                }
+            }
+        }
+        hits as f64 / (n * n) as f64
+    }
+
+    #[inline]
+    fn gray_of(c: &Canvas, x: i32, y: i32) -> i32 {
+        (c.pixel(x, y) & 0xFF) as i32
+    }
+
+    /// 黑（0x000000）不透明形状画在白底上时，像素灰度直接编码 8 位覆盖率：gray = 255 - coverage。
+    #[inline]
+    fn black_coverage(c: &Canvas, x: i32, y: i32) -> f64 {
+        1.0 - gray_of(c, x, y) as f64 / 255.0
+    }
+
+    fn assert_mirror_gray(c: &Canvas, x: i32, y: i32, tol: i32, label: &str) {
+        let w = c.dib.width;
+        let h = c.dib.height;
+        let g = gray_of(c, x, y);
+        for &(mx, my) in &[(w - 1 - x, y), (x, h - 1 - y), (w - 1 - x, h - 1 - y)] {
+            let gm = gray_of(c, mx, my);
+            assert!(
+                (g - gm).abs() <= tol,
+                "{label}: mirror symmetry broken at ({x},{y})={g} vs ({mx},{my})={gm} (tol {tol})"
+            );
+        }
+    }
+
+    fn count_intermediate_levels(c: &Canvas) -> usize {
+        let mut seen = [false; 256];
+        for y in 0..c.dib.height {
+            for x in 0..c.dib.width {
+                let g = gray_of(c, x, y) as usize;
+                if g > COVERAGE_CUTOFF_U8 as usize && g < 255 {
+                    seen[g] = true;
+                }
+            }
+        }
+        seen.iter().filter(|&&v| v).count()
+    }
+
+    struct ErrStats {
+        max: f64,
+        sum: f64,
+        count: usize,
+    }
+
+    impl ErrStats {
+        fn new() -> Self {
+            Self { max: 0.0, sum: 0.0, count: 0 }
+        }
+        fn add(&mut self, actual: f64, reference: f64) {
+            let e = (actual - reference).abs();
+            self.max = self.max.max(e);
+            self.sum += e;
+            self.count += 1;
+        }
+        fn mean(&self) -> f64 {
+            if self.count == 0 {
+                0.0
+            } else {
+                self.sum / self.count as f64
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_rect_fill_stroke_alpha_and_clip_match_area_reference_at_all_scales() {
+        let _lk = lock();
+        const X: f64 = 12.0;
+        const Y: f64 = 12.0;
+        const W: f64 = 64.0;
+        const H: f64 = 48.0;
+        const R: f64 = 16.0;
+        const SW: f64 = 1.5;
+        let rect = Rect::new(X as f32, Y as f32, W as f32, H as f32);
+        const ALPHA_COLOR: u32 = 0x8033_66CC;
+        const LIGHT_BG: u32 = 0xFFFF_FFFF;
+        const DARK_BG: u32 = 0xFF1A_1410;
+        let alpha = (ALPHA_COLOR >> 24) as f64 / 255.0;
+
+        for &scale in &AA_SCALES {
+            let s = scale as f64;
+            let dev_w = ((2.0 * X + W) * s).round() as i32;
+            let dev_h = ((2.0 * Y + H) * s).round() as i32;
+            // 该夹具在四种 DPI 下所有边都是整设备像素，且左右/上下留白相等（画布镜像对称）。
+            let left = (X * s).round() as i32;
+            let top = (Y * s).round() as i32;
+            let right = ((X + W) * s).round() as i32;
+            let bottom = ((Y + H) * s).round() as i32;
+            assert_eq!(right - left, (W * s).round() as i32);
+            assert_eq!(bottom - top, (H * s).round() as i32);
+            assert_eq!(left, dev_w - right, "fixture must be horizontally centered");
+            assert_eq!(top, dev_h - bottom, "fixture must be vertically centered");
+
+            let mut fill = Canvas::new(dev_w, dev_h, scale);
+            fill.clear(LIGHT_BG);
+            fill.fill_round_rect(rect, R as f32, 0xFF00_0000);
+
+            let mut clip_solid = Canvas::new(dev_w, dev_h, scale);
+            clip_solid.clear(LIGHT_BG);
+            clip_solid.push_round_clip(rect, R as f32);
+            clip_solid.fill_rect(rect, 0xFF00_0000);
+            clip_solid.pop_clip();
+
+            let mut alpha_light = Canvas::new(dev_w, dev_h, scale);
+            alpha_light.clear(LIGHT_BG);
+            alpha_light.fill_round_rect(rect, R as f32, ALPHA_COLOR);
+
+            let mut alpha_dark = Canvas::new(dev_w, dev_h, scale);
+            alpha_dark.clear(DARK_BG);
+            alpha_dark.fill_round_rect(rect, R as f32, ALPHA_COLOR);
+
+            let mut stroke = Canvas::new(dev_w, dev_h, scale);
+            stroke.clear(LIGHT_BG);
+            stroke.stroke_round_rect(rect, R as f32, 0xFF00_0000, SW as f32);
+
+            let sx = X * s;
+            let sy = Y * s;
+            let sw = W * s;
+            let sh = H * s;
+            let sr = R * s;
+            let fill_ref = |ux: f64, uy: f64| inside_round_rect(ux, uy, sx, sy, sw, sh, sr);
+            // 内描边 = 原始圆角矩形 − 四边内收 width、半径减 width 的内圆角矩形。
+            let hx = (X + SW) * s;
+            let hy = (Y + SW) * s;
+            let hw = (W - 2.0 * SW) * s;
+            let hh = (H - 2.0 * SW) * s;
+            let hr = (R - SW).max(0.0) * s;
+            let stroke_ref = |ux: f64, uy: f64| fill_ref(ux, uy) && !inside_round_rect(ux, uy, hx, hy, hw, hh, hr);
+
+            let reach = sr.ceil() as i32 + 2;
+            let mut e_fill = ErrStats::new();
+            let mut e_clip = ErrStats::new();
+            let mut e_stroke = ErrStats::new();
+            let mut e_alpha_count = 0usize;
+            for dy in -2..=reach {
+                for dx in -2..=reach {
+                    let tx = left + dx;
+                    let ty = top + dy;
+                    if tx < 0 || ty < 0 || tx >= dev_w || ty >= dev_h {
+                        continue;
+                    }
+                    let mirrors = [
+                        (tx, ty),
+                        (right - 1 - dx, ty),
+                        (tx, bottom - 1 - dy),
+                        (right - 1 - dx, bottom - 1 - dy),
+                    ];
+                    let ref_fill = ss_coverage(tx, ty, &fill_ref);
+                    let ref_stroke = ss_coverage(tx, ty, &stroke_ref);
+                    for &(mx, my) in &mirrors {
+                        assert!(mx >= 0 && my >= 0 && mx < dev_w && my < dev_h);
+                        e_fill.add(black_coverage(&fill, mx, my), ref_fill);
+                        e_clip.add(black_coverage(&clip_solid, mx, my), ref_fill);
+                        e_stroke.add(black_coverage(&stroke, mx, my), ref_stroke);
+
+                        // 半透明圆角填充：逐通道应为 目标底色 × (1 − α·coverage) + 前景色 × α·coverage。
+                        for &(canvas, bg) in &[(&alpha_light, LIGHT_BG), (&alpha_dark, DARK_BG)] {
+                            let px = canvas.pixel(mx, my);
+                            let (ar, ag, ab) = rgb_of(px);
+                            for (actual, shift) in [(ar, 16u32), (ag, 8), (ab, 0)] {
+                                let b = ((bg >> shift) & 0xFF) as f64;
+                                let f = ((ALPHA_COLOR >> shift) & 0xFF) as f64;
+                                let w = alpha * ref_fill;
+                                let expected = b + (f - b) * w;
+                                let err = (actual as f64 - expected).abs();
+                                assert!(
+                                    err <= 4.0,
+                                    "scale {scale}: translucent round rect channel mismatch at ({mx},{my}): actual {actual}, expected {expected:.2}"
+                                );
+                            }
+                            assert_eq!(px >> 24, 0xFF, "canvas alpha byte must stay opaque");
+                        }
+                        e_alpha_count += 1;
+                    }
+                    // 四个角/四条镜像位置的抗锯齿强度必须一致（允许多边形末位与 8 位舍入的 ±1 级）。
+                    assert_mirror_gray(&fill, tx, ty, 1, &format!("fill scale {scale}"));
+                    assert_mirror_gray(&clip_solid, tx, ty, 1, &format!("round clip fill scale {scale}"));
+                    assert_mirror_gray(&stroke, tx, ty, 1, &format!("stroke scale {scale}"));
+                }
+            }
+            assert!(e_fill.count > 800 && e_alpha_count == e_fill.count);
+            // 独立参考的采样误差约 0.002；容忍折线矢高 0.01px、8 位量化及切线角落 ≤5/255 的截断。
+            assert!(e_fill.max <= 0.04, "scale {scale}: round fill max coverage error {:.4} (mean {:.5})", e_fill.max, e_fill.mean());
+            assert!(e_fill.mean() <= 0.008, "scale {scale}: round fill mean coverage error {:.5}", e_fill.mean());
+            assert!(e_clip.max <= 0.04, "scale {scale}: round clip fill max coverage error {:.4} (mean {:.5})", e_clip.max, e_clip.mean());
+            assert!(e_clip.mean() <= 0.008, "scale {scale}: round clip fill mean coverage error {:.5}", e_clip.mean());
+            assert!(e_stroke.max <= 0.045, "scale {scale}: round stroke max coverage error {:.4} (mean {:.5})", e_stroke.max, e_stroke.mean());
+            assert!(e_stroke.mean() <= 0.012, "scale {scale}: round stroke mean coverage error {:.5}", e_stroke.mean());
+
+            let levels_fill = count_intermediate_levels(&fill);
+            let levels_stroke = count_intermediate_levels(&stroke);
+            // 8 位灰度足以编码远多于 “有没有中间像素” 的连续覆盖率：半径 16 的圆角在 1x 下已有 14 级，
+            // 2x 下 26 级；描边含内外两条弧，级数更多。GDI+ 基线只有约 32 级且切线附近严重失真。
+            assert!(levels_fill >= 12, "scale {scale}: round fill only produced {levels_fill} intermediate coverage levels");
+            assert!(levels_stroke >= 20, "scale {scale}: round stroke only produced {levels_stroke} intermediate coverage levels");
+        }
+    }
+
+    #[test]
+    fn circle_fill_and_ring_match_area_reference_and_symmetry_at_all_scales() {
+        let _lk = lock();
+        const CX: f64 = 24.0;
+        const CY: f64 = 24.0;
+        const RAD: f64 = 16.0;
+        const SW: f64 = 2.0;
+        for &scale in &AA_SCALES {
+            let s = scale as f64;
+            let dev = ((2.0 * CX) * s).round() as i32;
+            let mut fill = Canvas::new(dev, dev, scale);
+            fill.clear(0xFFFF_FFFF);
+            fill.fill_circle(CX as f32, CY as f32, RAD as f32, 0xFF00_0000);
+            let mut ring = Canvas::new(dev, dev, scale);
+            ring.clear(0xFFFF_FFFF);
+            ring.stroke_circle(CX as f32, CY as f32, RAD as f32, 0xFF00_0000, SW as f32);
+
+            let cx = CX * s;
+            let cy = CY * s;
+            let rad = RAD * s;
+            let outer = rad + SW * s * 0.5;
+            let inner = rad - SW * s * 0.5;
+            let fill_ref = |ux: f64, uy: f64| {
+                let dx = ux - cx;
+                let dy = uy - cy;
+                dx * dx + dy * dy <= rad * rad
+            };
+            let ring_ref = |ux: f64, uy: f64| {
+                let dx = ux - cx;
+                let dy = uy - cy;
+                let d2 = dx * dx + dy * dy;
+                d2 <= outer * outer && d2 > inner * inner
+            };
+            let reach = outer.ceil() as i32 + 2;
+            let mut e_fill = ErrStats::new();
+            let mut e_ring = ErrStats::new();
+            for py in (cy.round() as i32 - reach)..=(cy.round() as i32) {
+                for px in (cx.round() as i32 - reach)..=(cx.round() as i32) {
+                    if px < 0 || py < 0 || px >= dev || py >= dev {
+                        continue;
+                    }
+                    let ref_fill = ss_coverage(px, py, &fill_ref);
+                    let ref_ring = ss_coverage(px, py, &ring_ref);
+                    for &(mx, my) in &[(px, py), (dev - 1 - px, py), (px, dev - 1 - py), (dev - 1 - px, dev - 1 - py), (py, px)] {
+                        e_fill.add(black_coverage(&fill, mx, my), ref_fill);
+                        e_ring.add(black_coverage(&ring, mx, my), ref_ring);
+                    }
+                    assert_mirror_gray(&fill, px, py, 1, &format!("circle fill scale {scale}"));
+                    assert_mirror_gray(&ring, px, py, 1, &format!("circle ring scale {scale}"));
+                    // 正圆关于两条对角线也对称：覆盖率必须与交换 x/y 的镜像一致。
+                    let swapped = black_coverage(&fill, py, px);
+                    assert!(
+                        (black_coverage(&fill, px, py) - swapped).abs() <= 1.0 / 255.0 + 1e-9,
+                        "scale {scale}: circle fill diagonal asymmetry at ({px},{py})"
+                    );
+                }
+            }
+            assert!(e_fill.count > 1500 && e_ring.count > 1500);
+            assert!(e_fill.max <= 0.04, "scale {scale}: circle fill max coverage error {:.4} (mean {:.5})", e_fill.max, e_fill.mean());
+            assert!(e_fill.mean() <= 0.008, "scale {scale}: circle fill mean coverage error {:.5}", e_fill.mean());
+            assert!(e_ring.max <= 0.045, "scale {scale}: circle ring max coverage error {:.4} (mean {:.5})", e_ring.max, e_ring.mean());
+            assert!(e_ring.mean() <= 0.012, "scale {scale}: circle ring mean coverage error {:.5}", e_ring.mean());
+            let levels = count_intermediate_levels(&fill);
+            let ring_levels = count_intermediate_levels(&ring);
+            assert!(levels >= 12, "scale {scale}: circle fill only produced {levels} intermediate levels");
+            assert!(ring_levels >= 20, "scale {scale}: circle ring only produced {ring_levels} intermediate levels");
+        }
+    }
+
+    #[test]
+    fn rounded_clip_gradient_has_continuous_antialias_at_all_scales() {
+        let _lk = lock();
+        const X: f64 = 12.0;
+        const Y: f64 = 12.0;
+        const W: f64 = 64.0;
+        const H: f64 = 48.0;
+        const R: f64 = 16.0;
+        let rect = Rect::new(X as f32, Y as f32, W as f32, H as f32);
+        // 关于中点对称的三色标渐变：左右同为深蓝，中间暖褐。
+        let stops: [(f32, u32); 3] = [(0.0, 0xFF20_3040), (0.5, 0xFFD0_A080), (1.0, 0xFF20_3040)];
+        let channels = |c: u32| [((c >> 16) & 0xFF) as f64, ((c >> 8) & 0xFF) as f64, (c & 0xFF) as f64];
+        let c0 = channels(stops[0].1);
+        let c1 = channels(stops[1].1);
+        let grad_at = |t: f64| -> [f64; 3] {
+            let t = t.clamp(0.0, 1.0);
+            let (u, a, b) = if t <= 0.5 { (t / 0.5, c0, c1) } else { ((t - 0.5) / 0.5, c1, c0) };
+            [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u]
+        };
+        for &scale in &AA_SCALES {
+            let s = scale as f64;
+            let dev_w = ((2.0 * X + W) * s).round() as i32;
+            let dev_h = ((2.0 * Y + H) * s).round() as i32;
+            let left = (X * s).round() as i32;
+            let top = (Y * s).round() as i32;
+            let right = ((X + W) * s).round() as i32;
+            let bottom = ((Y + H) * s).round() as i32;
+            let mut g = Canvas::new(dev_w, dev_h, scale);
+            g.clear(0xFFFF_FFFF);
+            g.push_round_clip(rect, R as f32);
+            g.fill_horizontal_gradient(rect, &stops);
+            g.pop_clip();
+            // 裁剪栈弹出后必须完全恢复正常绘制。
+            assert!(g.round_clip_mask.is_none(), "pop_clip must restore the round clip mask");
+
+            let sx = X * s;
+            let sy = Y * s;
+            let sw = W * s;
+            let sh = H * s;
+            let sr = R * s;
+            let fill_ref = |ux: f64, uy: f64| inside_round_rect(ux, uy, sx, sy, sw, sh, sr);
+            let reach = sr.ceil() as i32 + 2;
+            let mut stats = ErrStats::new();
+            let p1x = sx;
+            let span = sw;
+            for dy in -2..=reach {
+                for dx in -2..=reach {
+                    let tx = left + dx;
+                    let ty = top + dy;
+                    if tx < 0 || ty < 0 || tx >= dev_w || ty >= dev_h {
+                        continue;
+                    }
+                    let cov = ss_coverage(tx, ty, &fill_ref);
+                    for &(mx, my) in &[
+                        (tx, ty),
+                        (right - 1 - dx, ty),
+                        (tx, bottom - 1 - dy),
+                        (right - 1 - dx, bottom - 1 - dy),
+                    ] {
+                        let t = (mx as f64 + 0.5 - p1x) / span;
+                        let fg = grad_at(t);
+                        let (ar, ag, ab) = rgb_of(g.pixel(mx, my));
+                        for (actual, f) in [(ar, fg[0]), (ag, fg[1]), (ab, fg[2])] {
+                            // 不透明渐变颜色按覆盖率叠在白底上：out = 255 + (fg - 255) × cov。
+                            let expected = 255.0 + (f - 255.0) * cov;
+                            let err = (actual as f64 - expected).abs();
+                            stats.add(err, 0.0);
+                            assert!(
+                                err <= 8.0,
+                                "scale {scale}: rounded gradient channel mismatch at ({mx},{my}) t={t:.3} cov={cov:.3}: actual {actual}, expected {expected:.2}"
+                            );
+                        }
+                        // 对称三色标 + 对称圆角：水平镜像像素的 RGB 应一致（允许 8 位舍入 ±2）。
+                        let (br, bg, bb) = rgb_of(g.pixel(dev_w - 1 - mx, my));
+                        assert!(
+                            (ar - br).abs() <= 2 && (ag - bg).abs() <= 2 && (ab - bb).abs() <= 2,
+                            "scale {scale}: rounded gradient horizontal mirror mismatch at ({mx},{my})"
+                        );
+                    }
+                }
+            }
+            assert!(stats.count > 300);
+            // 检查真正穿过圆角边界（非纯白底/非纯渐变内部）的像素数量，保证测试不是只采到纯色区域。
+            let mut boundary_pixels = 0usize;
+            for dy in -2..=reach {
+                for dx in -2..=reach {
+                    let tx = left + dx;
+                    let ty = top + dy;
+                    if tx < 0 || ty < 0 || tx >= dev_w || ty >= dev_h { continue; }
+                    let cov = ss_coverage(tx, ty, &fill_ref);
+                    if cov > 0.02 && cov < 0.98 {
+                        boundary_pixels += 1;
+                    }
+                }
+            }
+            assert!(boundary_pixels >= 20, "scale {scale}: expected many AA boundary pixels, got {boundary_pixels}");
+            // 渐变内部紧邻对称轴的像素应按像素中心采样到中间色标附近的颜色，不能出现空白/错位。
+            let mid = grad_at((dev_w as f64 * 0.5 - 0.5 - p1x) / span);
+            let (mr, mg, mb) = rgb_of(g.pixel(dev_w / 2 - 1, dev_h / 2));
+            assert!(
+                (mr as f64 - mid[0]).abs() <= 2.0 && (mg as f64 - mid[1]).abs() <= 2.0 && (mb as f64 - mid[2]).abs() <= 2.0,
+                "scale {scale}: gradient midpoint color ({mr},{mg},{mb}) should be near {:?}",
+                mid
+            );
+        }
     }
 }

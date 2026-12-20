@@ -339,6 +339,9 @@ pub const TABLE_EN: &[(&str, &str)] = &[
     ("btn.apply_success", "Applied"),
     ("btn.cancel_check", "Cancel check"),
     ("btn.test_key", "Test selected key"),
+    ("btn.settings", "Settings"),
+    ("btn.copy", "Copy"),
+    ("btn.close", "Close"),
     ("btn.undo", "Undo last switch"),
     ("btn.save_provider", "Save provider"),
     ("btn.cancel", "Cancel"),
@@ -347,7 +350,53 @@ pub const TABLE_EN: &[(&str, &str)] = &[
     ("btn.got_it", "Got it"),
     // Caption controls
     ("caption.autostart", "Autostart"),
+    // Settings dialog
+    ("settings.title", "Settings"),
+    ("settings.language", "Language"),
+    ("settings.language_desc", "Interface display language"),
+    ("settings.autostart", "Launch at sign-in"),
+    ("settings.autostart_desc", "Start automatically for this Windows user"),
+    ("settings.mask_keys", "Mask keys"),
+    ("settings.mask_keys_desc", "Hide keys on screen; Copy still copies the full value"),
+    ("settings.check_updates", "Check for updates"),
+    ("settings.checking_updates", "Checking…"),
+    ("settings.version", "Version {version}"),
+    ("settings.update.available", "v{version} is available"),
+    ("settings.update.current", "You're up to date ({version})"),
+    ("settings.update.failed", "Couldn't check for updates"),
+    ("settings.update.network", "Could not reach GitHub. Check your connection and try again."),
+    ("settings.update.timeout", "GitHub did not respond in time. Try again."),
+    ("settings.update.rate_limited", "GitHub's request limit was reached. Try again later."),
+    ("settings.update.http", "GitHub returned HTTP {status}."),
+    ("settings.update.invalid", "GitHub returned an unexpected response."),
+    ("settings.update.too_large", "GitHub's response was too large."),
+    ("settings.update.cancelled", "Update check cancelled."),
+    ("settings.done", "Done"),
+    // Connection test context menu and raw response dialog
+    ("menu.test_model", "Test selected model"),
+    ("test.title.running", "Testing connection…"),
+    ("test.title", "Connection test"),
+    ("test.subtitle", "Raw response from the provider"),
+    ("test.waiting", "Waiting for the provider to respond…"),
+    ("test.cancelling", "Cancelling…"),
+    ("test.http_status", "HTTP {status} · {elapsed} ms"),
+    ("test.no_http", "No HTTP response · {elapsed} ms"),
+    ("test.raw_label", "Response body (raw)"),
+    ("test.raw_empty", "(empty response body)"),
+    ("test.raw_truncated", "Response body shortened for display."),
+    ("test.scroll_hint", "Scroll for more"),
     // Common tags / values / fields
+    // Fetched model catalog
+    ("catalog.search_placeholder", "Search models…"),
+    ("catalog.edit_text", "Edit as text"),
+    ("catalog.show_list", "Back to list"),
+    ("catalog.deselect_all", "Deselect all"),
+    ("catalog.selection_count", "{selected} of {total} selected"),
+    ("catalog.group.other", "Other models"),
+    ("catalog.group.manual", "Added manually"),
+    ("catalog.no_matches", "No models match “{query}”"),
+    ("catalog.expand", "Expand group"),
+    ("catalog.collapse", "Collapse group"),
     ("tag.read_only", "Read-only"),
     ("value.unset", "Not set"),
     ("field.base_url", "Base URL"),
@@ -575,7 +624,7 @@ pub const TABLE_EN: &[(&str, &str)] = &[
     ),
     (
         "editor.fetch_success",
-        "{summary} Save provider to keep this list.",
+        "{summary}",
     ),
     (
         "editor.fetch_empty",
@@ -600,7 +649,7 @@ pub const TABLE_EN: &[(&str, &str)] = &[
     ),
     (
         "editor.fetch_success_filtered",
-        "{summary} Kept {kept}/{total} models confirmed for Anthropic Messages. Review, then Save provider.",
+        "{summary} Kept {kept}/{total} models confirmed for Anthropic Messages.",
     ),
     (
         "editor.fetch_no_confirmed",
@@ -747,6 +796,9 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
     ("btn.apply_success", "应用成功"),
     ("btn.cancel_check", "取消检测"),
     ("btn.test_key", "测试所选 Key"),
+    ("btn.settings", "设置"),
+    ("btn.copy", "复制"),
+    ("btn.close", "关闭"),
     ("btn.undo", "撤销上次切换"),
     ("btn.save_provider", "保存供应商"),
     ("btn.cancel", "取消"),
@@ -755,7 +807,53 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
     ("btn.got_it", "知道了"),
     // Caption controls
     ("caption.autostart", "开机自启"),
+    // Settings dialog
+    ("settings.title", "设置"),
+    ("settings.language", "语言"),
+    ("settings.language_desc", "界面显示语言"),
+    ("settings.autostart", "登录时自动启动"),
+    ("settings.autostart_desc", "登录 Windows 后自动启动本程序"),
+    ("settings.mask_keys", "隐藏密钥"),
+    ("settings.mask_keys_desc", "在界面上打码；复制仍取得完整内容"),
+    ("settings.check_updates", "检查更新"),
+    ("settings.checking_updates", "正在检查…"),
+    ("settings.version", "版本 {version}"),
+    ("settings.update.available", "发现新版本 v{version}"),
+    ("settings.update.current", "已是最新版本（{version}）"),
+    ("settings.update.failed", "检查更新失败"),
+    ("settings.update.network", "无法连接 GitHub，请检查网络后重试。"),
+    ("settings.update.timeout", "GitHub 响应超时，请稍后重试。"),
+    ("settings.update.rate_limited", "GitHub 请求次数受限，请稍后再试。"),
+    ("settings.update.http", "GitHub 返回 HTTP {status}。"),
+    ("settings.update.invalid", "GitHub 返回了无法识别的响应。"),
+    ("settings.update.too_large", "GitHub 返回的内容过大。"),
+    ("settings.update.cancelled", "已取消检查更新。"),
+    ("settings.done", "完成"),
+    // Connection test context menu and raw response dialog
+    ("menu.test_model", "测试所选模型"),
+    ("test.title.running", "正在测试连接…"),
+    ("test.title", "连接测试"),
+    ("test.subtitle", "来自供应商的原始响应"),
+    ("test.waiting", "正在等待供应商响应…"),
+    ("test.cancelling", "正在取消…"),
+    ("test.http_status", "HTTP {status} · {elapsed} ms"),
+    ("test.no_http", "无 HTTP 响应 · {elapsed} ms"),
+    ("test.raw_label", "响应正文（原始内容）"),
+    ("test.raw_empty", "（响应正文为空）"),
+    ("test.raw_truncated", "响应正文过长，显示内容已截短。"),
+    ("test.scroll_hint", "滚动查看更多"),
     // Common tags / values / fields
+    // Fetched model catalog
+    ("catalog.search_placeholder", "搜索模型…"),
+    ("catalog.edit_text", "以文本编辑"),
+    ("catalog.show_list", "返回列表"),
+    ("catalog.deselect_all", "取消全选"),
+    ("catalog.selection_count", "已选 {selected}/{total}"),
+    ("catalog.group.other", "其他模型"),
+    ("catalog.group.manual", "手动添加"),
+    ("catalog.no_matches", "没有匹配“{query}”的模型"),
+    ("catalog.expand", "展开分组"),
+    ("catalog.collapse", "折叠分组"),
     ("tag.read_only", "只读"),
     ("value.unset", "未设置"),
     ("field.base_url", "Base URL"),
@@ -983,7 +1081,7 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
     ),
     (
         "editor.fetch_success",
-        "{summary} 点击“保存供应商”后才会写入供应商库。",
+        "{summary}",
     ),
     (
         "editor.fetch_empty",
@@ -1008,7 +1106,7 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
     ),
     (
         "editor.fetch_success_filtered",
-        "{summary} 已筛选出 {kept}/{total} 个确认支持 Anthropic Messages 的模型；检查后点击“保存供应商”。",
+        "{summary} 已筛选出 {kept}/{total} 个确认支持 Anthropic Messages 的模型。",
     ),
     (
         "editor.fetch_no_confirmed",
@@ -1140,9 +1238,77 @@ pub const TABLE_PT_BR: &[(&str, &str)] = &[];
 // Preferences + system language
 // ---------------------------------------------------------------------------
 
+fn default_mask_keys() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize)]
 struct PrefsFile {
     language: String,
+    /// Older preference files had only a language. Masking is the safe default when absent.
+    #[serde(default = "default_mask_keys")]
+    mask_keys: bool,
+    /// One-time migration marker for the GUI's default-on autostart preference. This is not
+    /// a mirror of registry state: the registry remains the only source of the current toggle.
+    #[serde(default)]
+    autostart_default_applied: bool,
+}
+
+/// Non-secret GUI preferences persisted next to the vault.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiPrefs {
+    pub mask_keys: bool,
+    pub autostart_default_applied: bool,
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            mask_keys: true,
+            autostart_default_applied: false,
+        }
+    }
+}
+
+impl UiPrefs {
+    pub fn from_json(json: &str) -> Self {
+        serde_json::from_str::<PrefsFile>(json)
+            .map(|p| Self {
+                mask_keys: p.mask_keys,
+                autostart_default_applied: p.autostart_default_applied,
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn load(path: &Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .map(|s| Self::from_json(&s))
+            .unwrap_or_default()
+    }
+}
+
+/// Atomically persist language plus the two GUI preferences. Unknown future fields are
+/// intentionally not preserved (the file has always been owned by this application).
+pub fn save_prefs(path: &Path, lang: Lang, prefs: &UiPrefs) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("create prefs dir: {e}"))?;
+        }
+    }
+    let json = serde_json::to_string(&PrefsFile {
+        language: lang.code().to_string(),
+        mask_keys: prefs.mask_keys,
+        autostart_default_applied: prefs.autostart_default_applied,
+    })
+    .map_err(|e| format!("serialize prefs: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json.as_bytes()).map_err(|e| format!("write prefs: {e}"))?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("replace prefs: {e}"));
+    }
+    Ok(())
 }
 
 /// `prefs.json` lives next to the vault (`state.dat`).
@@ -1183,6 +1349,8 @@ pub fn save_prefs_file(path: &Path, lang: Lang) -> Result<(), String> {
     }
     let json = serde_json::to_string(&PrefsFile {
         language: lang.code().to_string(),
+        mask_keys: true,
+        autostart_default_applied: false,
     })
     .map_err(|e| format!("serialize prefs: {e}"))?;
     let tmp = path.with_extension("json.tmp");
@@ -1917,4 +2085,23 @@ mod tests {
             assert!(caption_refresh_width_for(lang) <= 120.0);
         }
     }
+    #[test]
+    fn ui_prefs_default_mask_on_for_legacy_files_and_round_trip_without_autostart_state() {
+        let legacy = r#"{"language":"en"}"#;
+        let p = UiPrefs::from_json(legacy);
+        assert!(p.mask_keys, "older prefs without the field must mask keys");
+        assert!(!p.autostart_default_applied);
+        assert!(UiPrefs::from_json("{broken").mask_keys);
+        let dir = std::env::temp_dir().join(format!("claude-switch-ui-prefs-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("prefs.json");
+        let chosen = UiPrefs { mask_keys: false, autostart_default_applied: true };
+        save_prefs(&path, Lang::ZhCn, &chosen).unwrap();
+        assert_eq!(UiPrefs::load(&path), chosen);
+        assert_eq!(load_prefs_file(&path), Some(Lang::ZhCn));
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(!disk.contains("registered") && !disk.contains("enabled"), "prefs must not mirror live registry state");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }

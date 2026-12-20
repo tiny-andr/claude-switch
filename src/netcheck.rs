@@ -62,6 +62,16 @@ pub enum KeyCheckStatus {
     InvalidInput,
 }
 
+/// Raw upstream HTTP response for the GUI's explicit connection-test result dialog.
+/// Never logged, persisted, or emitted by the CLI. Invalid UTF-8 is replaced lossily;
+/// `truncated` means the capture hit the bounded-read limit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawHttpResponse {
+    pub status: u16,
+    pub body: String,
+    pub truncated: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct KeyCheckResult {
     pub status: KeyCheckStatus,
@@ -71,6 +81,8 @@ pub struct KeyCheckResult {
     pub summary: String,
     /// 仅成功时存在：首个 text 块清理后的短摘录，≤80 个字符。
     pub reply_preview: Option<String>,
+    /// Unmodified (bounded) HTTP response bytes for the in-memory GUI result dialog.
+    pub raw_http: Option<RawHttpResponse>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -332,7 +344,7 @@ fn fetch_models_worker(
         };
 
         let (status, body) = match run_attempt(prepared, timeout - elapsed) {
-            AttemptResult::Response { status, body } => (status, body),
+            AttemptResult::Response { status, body, .. } => (status, body),
             AttemptResult::Timeout => return models_timeout_result(started),
             AttemptResult::Cancelled => {
                 return models_text_result(ModelListStatus::Cancelled, None, started, "拉取已取消");
@@ -594,6 +606,7 @@ fn text_result(
         elapsed_ms: ms,
         summary: format!("{text}（{ms} ms）"),
         reply_preview: None,
+        raw_http: None,
     }
 }
 
@@ -606,6 +619,7 @@ fn http_result(status: KeyCheckStatus, code: u16, started: Instant, text: &str) 
         elapsed_ms: ms,
         summary: format!("{text}（HTTP {code}，{ms} ms）"),
         reply_preview: None,
+        raw_http: None,
     }
 }
 
@@ -733,6 +747,7 @@ fn prepare_request(provider: &Provider, model: &str) -> Result<PreparedRequest, 
             headers.push_str("\r\n");
         }
     }
+    append_opencode_session_header(&mut headers, &parsed);
 
     Ok(PreparedRequest {
         method: "POST",
@@ -804,6 +819,93 @@ struct EndpointParts {
     path: String,
 }
 
+/// OpenCode Go routes inference by conversation and rejects a probe without
+/// `x-opencode-session` (`MissingSessionID`). Claude Code's own chat requests carry its
+/// native session header, so the same provider works there. Restrict this opt-in routing
+/// header to the official Go Messages endpoints; never forward it to arbitrary compatible
+/// gateways or to the separate Zen (`/inference/anthropic`, `/inference/zen`) surfaces.
+///
+/// The documented Go base can be used either directly (`.../inference/go`, producing
+/// `/inference/go/v1/messages`) or through its Claude-specific prefix
+/// (`.../inference/go/anthropic`, producing `/inference/go/anthropic/v1/messages`, the
+/// form stored by existing ClaudeSwitch providers). Both are the same official gateway.
+fn is_opencode_go_messages(endpoint: &EndpointParts) -> bool {
+    endpoint.https
+        && endpoint.host.eq_ignore_ascii_case("opencode.ai")
+        && matches!(
+            endpoint.path.as_str(),
+            "/inference/go/v1/messages" | "/inference/go/anthropic/v1/messages"
+        )
+}
+
+/// Append the Go session header for a single probe conversation. It is an opaque,
+/// non-secret routing ID (RFC 4122 version 4 from OS randomness), fresh per probe. It
+/// is never persisted or logged, and `PreparedRequest::drop` clears it with the headers.
+fn append_opencode_session_header(headers: &mut String, endpoint: &EndpointParts) {
+    if !is_opencode_go_messages(endpoint) {
+        return;
+    }
+    headers.push_str("x-opencode-session: ");
+    headers.push_str(&new_session_uuid_v4());
+    headers.push_str("\r\n");
+}
+
+fn new_session_uuid_v4() -> String {
+    let mut bytes = [0u8; 16];
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Security::Cryptography::{
+            BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        };
+        let status = unsafe {
+            BCryptGenRandom(ptr::null_mut(), bytes.as_mut_ptr(), bytes.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+        };
+        if status < 0 {
+            fill_non_secret_session_fallback(&mut bytes);
+        }
+    }
+    #[cfg(not(windows))]
+    fill_non_secret_session_fallback(&mut bytes);
+    // Version 4 and RFC 4122 variant bits.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let mut out = String::with_capacity(36);
+    for (i, b) in bytes.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Only used if the OS random source is unavailable or on non-Windows builds. The ID is
+/// routing metadata, not an authentication credential; uniqueness still comes from a
+/// process-local atomic counter mixed with the standard library's randomly keyed hasher.
+#[cfg_attr(windows, allow(dead_code))]
+fn fill_non_secret_session_fallback(bytes: &mut [u8; 16]) {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut first = std::collections::hash_map::RandomState::new().build_hasher();
+    first.write_u64(now);
+    first.write_u32(std::process::id());
+    first.write_u64(seq);
+    let lo = first.finish();
+    let mut second = std::collections::hash_map::RandomState::new().build_hasher();
+    second.write_u64(lo);
+    second.write_u64(seq);
+    let hi = second.finish();
+    bytes[..8].copy_from_slice(&lo.to_le_bytes());
+    bytes[8..].copy_from_slice(&hi.to_le_bytes());
+}
+
 fn parse_endpoint(url: &str) -> Option<EndpointParts> {
     let (https, rest) = if let Some(rest) = url.strip_prefix("https://") {
         (true, rest)
@@ -857,7 +959,7 @@ fn parse_endpoint(url: &str) -> Option<EndpointParts> {
 // ---------------------------------------------------------------------------
 
 enum AttemptResult {
-    Response { status: u16, body: Vec<u8> },
+    Response { status: u16, body: Vec<u8>, truncated: bool },
     Timeout,
     #[cfg_attr(not(windows), allow(dead_code))]
     Cancelled,
@@ -1038,15 +1140,12 @@ fn run_attempt(prepared: PreparedRequest, timeout: Duration) -> AttemptResult {
         }
         let status = status as u16;
 
-        // 非 200 的响应不需要正文：直接按状态码分类，不去读可能巨大的错误页。
-        if status != 200 {
-            return AttemptResult::Response {
-                status,
-                body: Vec::new(),
-            };
-        }
-
+        // Read the actual upstream body for both success and error statuses. Success keeps the
+        // existing 1 MiB hard limit (TooLarge); an oversized error page is bounded and flagged
+        // truncated while preserving its real HTTP status. This is needed so the GUI can show
+        // the provider's own error text instead of a synthesized diagnosis.
         let mut body: Vec<u8> = Vec::new();
+        let mut truncated = false;
         loop {
             let mut available: u32 = 0;
             if WinHttpQueryDataAvailable(request.0, &mut available) == 0 {
@@ -1064,12 +1163,19 @@ fn run_attempt(prepared: PreparedRequest, timeout: Duration) -> AttemptResult {
             if got == 0 {
                 break;
             }
-            if body.len().saturating_add(got as usize) > MAX_BODY_BYTES {
-                return AttemptResult::TooLarge;
+            let got = got as usize;
+            if body.len().saturating_add(got) > MAX_BODY_BYTES {
+                if status == 200 {
+                    return AttemptResult::TooLarge;
+                }
+                let room = MAX_BODY_BYTES.saturating_sub(body.len());
+                body.extend_from_slice(&chunk[..got.min(room)]);
+                truncated = true;
+                break;
             }
-            body.extend_from_slice(&chunk[..got as usize]);
+            body.extend_from_slice(&chunk[..got]);
         }
-        AttemptResult::Response { status, body }
+        AttemptResult::Response { status, body, truncated }
     }
 }
 
@@ -1118,6 +1224,33 @@ fn classify_transport_error(err: &ureq::Transport) -> AttemptResult {
 }
 
 #[cfg(not(windows))]
+fn read_ureq_response(response: ureq::Response, status: u16) -> AttemptResult {
+    let mut body: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    let mut reader = response.into_reader().take((MAX_BODY_BYTES + 1) as u64);
+    let mut chunk = [0u8; READ_CHUNK];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(got) => {
+                if body.len().saturating_add(got) > MAX_BODY_BYTES {
+                    if status == 200 {
+                        return AttemptResult::TooLarge;
+                    }
+                    let room = MAX_BODY_BYTES.saturating_sub(body.len());
+                    body.extend_from_slice(&chunk[..got.min(room)]);
+                    truncated = true;
+                    break;
+                }
+                body.extend_from_slice(&chunk[..got]);
+            }
+            Err(err) => return classify_io_error(&err),
+        }
+    }
+    AttemptResult::Response { status, body, truncated }
+}
+
+#[cfg(not(windows))]
 fn run_attempt(prepared: PreparedRequest, timeout: Duration) -> AttemptResult {
     // 回环与局域网私有地址禁用环境代理，避免 Key 经过代理；其余地址沿用环境代理设置。
     // 不跟随重定向（redirects(0)），避免把认证头带到别的站点。
@@ -1160,42 +1293,13 @@ fn run_attempt(prepared: PreparedRequest, timeout: Duration) -> AttemptResult {
 
     let response = match response {
         Ok(response) => response,
-        Err(ureq::Error::Status(status, _response)) => {
-            // 非 200 不读取正文，与 Windows 路径一致。
-            return AttemptResult::Response {
-                status,
-                body: Vec::new(),
-            };
-        }
+        Err(ureq::Error::Status(status, response)) => return read_ureq_response(response, status),
         Err(ureq::Error::Transport(transport)) => {
             return classify_transport_error(&transport);
         }
     };
-
     let status = response.status();
-    if status != 200 {
-        return AttemptResult::Response {
-            status,
-            body: Vec::new(),
-        };
-    }
-
-    let mut body: Vec<u8> = Vec::new();
-    let mut reader = response.into_reader().take((MAX_BODY_BYTES + 1) as u64);
-    let mut chunk = [0u8; READ_CHUNK];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(got) => {
-                if body.len().saturating_add(got) > MAX_BODY_BYTES {
-                    return AttemptResult::TooLarge;
-                }
-                body.extend_from_slice(&chunk[..got]);
-            }
-            Err(err) => return classify_io_error(&err),
-        }
-    }
-    AttemptResult::Response { status, body }
+    read_ureq_response(response, status)
 }
 
 // ---------------------------------------------------------------------------
@@ -1204,7 +1308,7 @@ fn run_attempt(prepared: PreparedRequest, timeout: Duration) -> AttemptResult {
 
 fn finish_attempt(attempt: AttemptResult, started: Instant) -> KeyCheckResult {
     match attempt {
-        AttemptResult::Response { status, body } => finish_response(status, &body, started),
+        AttemptResult::Response { status, body, truncated } => finish_response(status, &body, truncated, started),
         AttemptResult::Timeout => timeout_result(started),
         AttemptResult::Cancelled => {
             text_result(KeyCheckStatus::Cancelled, None, started, "检测已取消")
@@ -1224,8 +1328,9 @@ fn finish_attempt(attempt: AttemptResult, started: Instant) -> KeyCheckResult {
     }
 }
 
-fn finish_response(status: u16, body: &[u8], started: Instant) -> KeyCheckResult {
-    match status {
+fn finish_response(status: u16, body: &[u8], truncated: bool, started: Instant) -> KeyCheckResult {
+    let raw = RawHttpResponse { status, body: String::from_utf8_lossy(body).into_owned(), truncated };
+    let mut result = match status {
         200 => match parse_message_reply(body) {
             Ok(preview) => {
                 let ms = elapsed_ms(started);
@@ -1235,6 +1340,7 @@ fn finish_response(status: u16, body: &[u8], started: Instant) -> KeyCheckResult
                     elapsed_ms: ms,
                     summary: format!("Key 可用：模型已正常回应（HTTP 200，{ms} ms）"),
                     reply_preview: preview,
+                    raw_http: None,
                 }
             }
             Err(reason) => http_result(
@@ -1304,7 +1410,9 @@ fn finish_response(status: u16, body: &[u8], started: Instant) -> KeyCheckResult
             started,
             "协议错误：服务返回了非预期的 HTTP 状态",
         ),
-    }
+    };
+    result.raw_http = Some(raw);
+    result
 }
 
 /// 成功判定的全部条件：JSON 对象、type=="message"、content 数组存在且非空。
@@ -1578,6 +1686,10 @@ mod tests {
         assert!(result.summary.contains("HTTP 200"));
         assert!(result.summary.contains("ms"));
         assert_no_secret(&result);
+        let raw = result.raw_http.as_ref().expect("raw HTTP response for the GUI dialog");
+        assert_eq!(raw.status, 200);
+        assert_eq!(raw.body.as_bytes(), VALID_MESSAGE.as_bytes());
+        assert!(!raw.truncated);
 
         assert_eq!(captured.method, "POST");
         assert_eq!(captured.path, "/v1/messages");
@@ -1589,6 +1701,7 @@ mod tests {
         );
         assert_eq!(captured.header_count("x-api-key"), 0);
         assert_eq!(captured.header_count("authorization"), 1);
+        assert_eq!(captured.header_count("x-opencode-session"), 0, "routing header is scoped to OpenCode Go");
 
         let json: serde_json::Value = serde_json::from_slice(&captured.body).unwrap();
         assert_eq!(json["model"], "claude-test");
@@ -1730,7 +1843,25 @@ mod tests {
             }
             assert_no_secret(&result);
             assert!(result.reply_preview.is_none());
+            let raw = result.raw_http.as_ref().expect("error body is available to the GUI raw dialog");
+            assert_eq!((raw.status, raw.body.as_str(), raw.truncated), (code, "{\"error\":\"server text that must not appear\"}", false));
+            // The machine summary remains redacted; only the explicitly displayed raw body carries upstream text.
+            assert!(!result.summary.contains("server text"));
         }
+    }
+
+    #[test]
+    fn max_tokens_stop_reason_is_still_a_usable_message() {
+        // max_tokens limits output tokens, not characters. Hitting the cap is a normal complete
+        // HTTP 200 Messages response with stop_reason=max_tokens; it must not be treated as an error.
+        let body = br#"{"id":"msg_cap","type":"message","role":"assistant","content":[{"type":"text","text":"This reply is longer than thirty-two characters."}],"stop_reason":"max_tokens"}"#;
+        let (result, captured) = call_once(200, body);
+        assert_eq!(result.status, KeyCheckStatus::Usable);
+        assert_eq!(result.http_status, Some(200));
+        assert_eq!(result.raw_http.as_ref().unwrap().body.as_bytes(), body.as_slice());
+        let json: serde_json::Value = serde_json::from_slice(&captured.body).unwrap();
+        assert_eq!(json["max_tokens"], 32);
+        assert_eq!(json["messages"][0]["content"], "hi");
     }
 
     #[test]
@@ -2343,6 +2474,72 @@ mod tests {
         assert_eq!(result.http_status, None);
         assert!(result.models.is_empty());
         assert_models_no_secret(&result);
+    }
+
+    fn routing_header<'a>(request: &'a PreparedRequest, name: &str) -> Option<&'a str> {
+        request.headers.split("\r\n").find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then_some(value.trim())
+        })
+    }
+
+    #[test]
+    fn opencode_go_probe_identifies_its_session_without_changing_other_providers() {
+        // Pure request construction against the documented public endpoint; no network or real key.
+        let mut p = provider("https://opencode.ai/inference/go", AuthMode::Bearer);
+        p.models = vec!["deepseek-v4.1-flash".into()];
+        for (base, expected_path) in [
+            ("https://opencode.ai/inference/go", "/inference/go/v1/messages"),
+            ("https://OPENCODE.AI/inference/go/", "/inference/go/v1/messages"),
+            // Existing real providers store this longer Claude-specific Go base. It must
+            // receive the same routing header as the short form (MissingSessionID regression).
+            ("https://opencode.ai/inference/go/anthropic", "/inference/go/anthropic/v1/messages"),
+            ("https://opencode.ai/inference/go/anthropic/", "/inference/go/anthropic/v1/messages"),
+        ] {
+            p.base_url = base.into();
+            let first = prepare_request(&p, "deepseek-v4.1-flash").expect("valid OpenCode Go request");
+            let second = prepare_request(&p, "deepseek-v4.1-flash").expect("valid OpenCode Go request");
+            assert_eq!(first.method, "POST");
+            assert_eq!(first.host.to_ascii_lowercase(), "opencode.ai");
+            assert_eq!(first.path, expected_path);
+            let sid = routing_header(&first, "x-opencode-session").expect("session header");
+            let again = routing_header(&second, "x-opencode-session").expect("session header");
+            // Canonical UUID v4. Compare length/bytes only; the value is non-secret anyway.
+            assert_eq!(sid.len(), 36, "{base}");
+            assert!(sid.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() && !b.is_ascii_uppercase() }), "{base}");
+            assert_eq!(sid.as_bytes()[14], b'4', "RFC 4122 version 4");
+            assert!(matches!(sid.as_bytes()[19], b'8' | b'9' | b'a' | b'b'), "RFC 4122 variant");
+            assert_ne!(sid, again, "each standalone probe is its own conversation");
+            assert!(first.headers.contains("Authorization: Bearer "));
+            assert!(!first.headers.to_ascii_lowercase().contains("user-agent"), "WinHTTP/ureq already identify ClaudeSwitch");
+            let body: serde_json::Value = serde_json::from_slice(&first.body).unwrap();
+            assert_eq!(body["model"], "deepseek-v4.1-flash");
+            assert_eq!(body["max_tokens"], 32);
+        }
+
+        for base in [
+            "https://opencode.ai/inference/anthropic",
+            "https://opencode.ai/inference/zen",
+            "https://api.example.test/inference/go",
+        ] {
+            p.base_url = base.into();
+            let request = prepare_request(&p, "deepseek-v4.1-flash").unwrap();
+            assert!(routing_header(&request, "x-opencode-session").is_none(), "must not leak routing header to {base}");
+        }
+        let not_go = [
+            "https://opencode.ai/inference/go-other/v1/messages",
+            "https://opencode.ai/inference/go/v1/messages/extra",
+            "https://opencode.ai/inference/go/openai/v1/messages",
+            "https://opencode.ai/inference/go/anthropic-other/v1/messages",
+            "https://opencode.ai/inference/go/anthropic/v1/messages/extra",
+            "https://opencode.ai.evil.test/inference/go/v1/messages",
+            "http://opencode.ai/inference/go/v1/messages",
+        ];
+        for url in not_go {
+            let endpoint = parse_endpoint(url).unwrap();
+            assert!(!is_opencode_go_messages(&endpoint), "{url}");
+        }
+        assert!(is_opencode_go_messages(&parse_endpoint("https://opencode.ai/inference/go/v1/messages").unwrap()));
     }
 
     #[test]

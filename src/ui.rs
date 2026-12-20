@@ -22,7 +22,9 @@ pub mod view_common;
 pub mod view_editor;
 pub mod view_main;
 pub mod view_overlay;
+pub mod view_settings;
 
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
@@ -81,7 +83,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWDEFAULT, WM_CHAR,
     WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONUP, WM_RBUTTONDOWN,
     WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETICON, WM_SETCURSOR, WM_SIZE,
     WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
     WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
@@ -110,6 +112,7 @@ const TIMER_COPY_ID: usize = 3;
 const TIMER_TOAST_ID: usize = 4;
 const TIMER_ANIM_ID: usize = 5;
 const TIMER_APPLY_ID: usize = 6;
+const TIMER_UPDATE_ID: usize = 7;
 
 /// 应用按钮内进度条/流光的刷新间隔（约 60fps）。
 const APPLY_TICK_MS: u32 = 16;
@@ -183,6 +186,8 @@ fn fetch_caption(editing: bool, models_url: &str, base_url: &str) -> String {
 
 const TOAST_MS: u64 = 4200;
 const COPY_MS: u32 = 1500;
+/// The raw test dialog renders at most this many UTF-8 bytes; the transport cap is still 1 MiB.
+const MAX_RAW_DISPLAY_BYTES: usize = 64 * 1024;
 
 /// 原生输入框底板上的内边距（逻辑像素）：与 `view_editor.rs` 画的输入框对齐。
 /// 输入框底色 = `view_editor::INPUT_BG`，EDIT 的 WM_CTLCOLOREDIT 返回同一个颜色。
@@ -247,6 +252,25 @@ struct FetchInFlight {
     join: Option<JoinHandle<()>>,
 }
 
+struct UpdateInFlight {
+    cancel: Arc<AtomicBool>,
+    slot: Arc<Mutex<Option<claude_switch::update::UpdateCheckResult>>>,
+    join: Option<JoinHandle<()>>,
+}
+
+/// In-memory browse state for the last successful fetch. `selected` is written through to
+/// the native models EDIT on every toggle, so Save still reads the same canonical text.
+#[derive(Default)]
+struct CatalogState {
+    fetched: Vec<String>,
+    selected: HashSet<String>,
+    extras: Vec<String>,
+    query: String,
+    collapsed: HashSet<String>,
+    scroll: f32,
+    text_mode: bool,
+}
+
 /// 后台应用线程的完整返回值：把操作后的 `AppService` 一起交还 UI 线程，
 /// 避免重新加载导致刚写入的历史记录或 pending 状态丢失。
 struct ApplyWorkerDone {
@@ -303,6 +327,27 @@ const fn colorref(argb: u32) -> u32 {
     ((argb & 0xFF) << 16) | (argb & 0xFF00) | ((argb >> 16) & 0xFF)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DefaultAutostart {
+    AlreadyHandled,
+    Preserve,
+    Enable,
+    RetryLater,
+}
+
+/// Pure one-time default decision. Registry state wins over the new default: an explicit
+/// Task Manager/settings disable is never overridden, and unavailable registry is retried.
+fn default_autostart_action(applied: bool, status: Option<&autostart::StartupStatus>) -> DefaultAutostart {
+    if applied {
+        return DefaultAutostart::AlreadyHandled;
+    }
+    match status {
+        None => DefaultAutostart::RetryLater,
+        Some(s) if s.enabled || s.disabled_by_user || s.approval_present => DefaultAutostart::Preserve,
+        Some(_) => DefaultAutostart::Enable,
+    }
+}
+
 static STATE: AtomicPtr<UiState> = AtomicPtr::new(null_mut());
 
 
@@ -327,6 +372,7 @@ struct UiState {
     check: Option<CheckInFlight>,
     last_check: Option<CheckShown>,
     fetch: Option<FetchInFlight>,
+    catalog: Option<CatalogState>,
 
     insp: SettingsInspection,
     guard_rep: guard::GuardReport,
@@ -335,6 +381,7 @@ struct UiState {
     auth_index: usize,
     key_hint: String,
     copied: bool,
+    hero_copied: Option<HeroCopyKind>,
     fetch_status: String,
     fetch_tone: Tone,
     /// 是否尚未发起过拉取。空闲时界面不显示状态文案；此标记只保留内部状态并用于重置展示。
@@ -372,6 +419,19 @@ struct UiState {
     /// 标题条开机自启开关的当前状态。只缓存注册表读回的结果：启动校准/每次切换后刷新，
     /// 不在 prefs.json 另存，系统设置里改过也会被读回。
     autostart_on: bool,
+    /// Non-secret GUI preferences (prefs.json).
+    mask_keys: bool,
+    autostart_default_applied: bool,
+    settings_open: bool,
+    settings_focus: usize,
+    /// Background GitHub release check, if any.
+    update_in_flight: Option<UpdateInFlight>,
+    update_result: Option<claude_switch::update::UpdateCheckResult>,
+    /// Raw connection-test dialog; remains open after completion until dismissed.
+    test_result: Option<TestResultVm>,
+    test_raw_scroll: f32,
+    /// Right-click menu anchor in client logical pixels.
+    ctx_menu: Option<(f32, f32)>,
 
     /// 新增页 Hero 的模板下拉是否展开。展开时隐藏原生输入框子窗口，由父窗口自绘并接管键鼠。
     tpl_menu_open: bool,
@@ -394,6 +454,22 @@ struct UiState {
 
     main_geo: Option<MainGeometry>,
     edit_geo: Option<EditorGeometry>,
+
+    // ---- Retained composition for pointer-move repainting ----
+    /// Persistent front buffer. Normal frames are fully repainted; a Settings hover only
+    /// restores damaged control rectangles from `settings_baseline` and repaints those clips.
+    frame_surface: Option<Canvas>,
+    /// Set by every state change that may affect arbitrary pixels (including timers with
+    /// visible animation outside Settings). A full rebuild of the neutral baseline follows.
+    repaint_full: bool,
+    /// Logical rectangles changed by the latest hover-only transition in Settings.
+    pending_damage: Vec<Rect>,
+    /// Dimmed underlying page while Settings is open. Rebuilt only when the page state changes.
+    settings_backdrop: Option<Canvas>,
+    page_backdrop_dirty: bool,
+    /// Settings dialog + language list with neutral pointer hover (pressed/focus preserved).
+    settings_baseline: Option<Canvas>,
+    settings_retained: bool,
 
     // 原生 EDIT 上次落位缓存
     child_shown: [bool; 5],
@@ -535,12 +611,14 @@ impl UiState {
             check: None,
             last_check: None,
             fetch: None,
+            catalog: None,
             insp,
             guard_rep,
             edit_title: String::new(),
             auth_index: 0,
             key_hint: String::new(),
             copied: false,
+            hero_copied: None,
             fetch_status: String::new(),
             fetch_tone: Tone::Neutral,
             fetch_status_idle: false,
@@ -569,6 +647,15 @@ impl UiState {
             lang_menu_open: false,
             lang_menu_focus: 0,
             autostart_on: false,
+            mask_keys: true,
+            autostart_default_applied: false,
+            settings_open: false,
+            settings_focus: 0,
+            update_in_flight: None,
+            update_result: None,
+            test_result: None,
+            test_raw_scroll: 0.0,
+            ctx_menu: None,
             tpl_menu_open: false,
             tpl_menu_focus: 0,
             tpl_menu_scroll: 0,
@@ -582,7 +669,14 @@ impl UiState {
             anim_timer_on: false,
             main_geo: None,
             edit_geo: None,
-                        child_shown: [false; 5],
+            frame_surface: None,
+            repaint_full: true,
+            pending_damage: Vec::new(),
+            settings_backdrop: None,
+            page_backdrop_dirty: true,
+            settings_baseline: None,
+            settings_retained: false,
+            child_shown: [false; 5],
             child_rect: [(0, 0, 0, 0); 5],
             child_clipped: [false; 5],
             child_enabled: [false; 5],
@@ -599,7 +693,60 @@ impl UiState {
         (x, y)
     }
 
-    fn invalidate(&self) {
+    /// Any visible state change: repaint the whole frame and rebuild cached layers.
+    fn invalidate(&mut self) {
+        self.repaint_full = true;
+        self.page_backdrop_dirty = true;
+        self.pending_damage.clear();
+        unsafe {
+            InvalidateRect(self.hwnd, null(), 0);
+        }
+    }
+
+    /// Animation ticks that only change an overlay control (for example the update spinner)
+    /// keep the already dimmed page cache and refresh the overlay baseline above it.
+    fn invalidate_overlay_only(&mut self) {
+        self.repaint_full = true;
+        self.pending_damage.clear();
+        unsafe {
+            InvalidateRect(self.hwnd, null(), 0);
+        }
+    }
+
+    fn settings_retained_active(&self) -> bool {
+        self.settings_open && self.page == PAGE_MAIN && self.modal.is_none() && self.test_result.is_none()
+    }
+
+    /// Logical bounds of everything a hover highlight can touch for `hit`. Only Settings
+    /// controls participate in the retained path; caller has already updated `self.hover`.
+    fn settings_hover_damage(&self, hit: Option<Hit>) -> Option<Rect> {
+        let pad = |r: Rect| r.inset(-4.0, -4.0);
+        match hit? {
+            Hit::SettingsClose => Some(pad(settings_layout(self.client_w, self.client_h).close_btn)),
+            Hit::SettingsLanguage => Some(pad(settings_layout(self.client_w, self.client_h).language_select)),
+            Hit::SettingsAutostart => Some(pad(settings_layout(self.client_w, self.client_h).autostart_toggle)),
+            Hit::SettingsMask => Some(pad(settings_layout(self.client_w, self.client_h).mask_toggle)),
+            Hit::SettingsUpdate => Some(pad(settings_layout(self.client_w, self.client_h).update_btn)),
+            Hit::SettingsDone => Some(pad(settings_layout(self.client_w, self.client_h).done_btn)),
+            Hit::LanguageItem(i) if self.lang_menu_open => {
+                let menu = self.lang_menu_layout()?;
+                let item = menu.items.get(i)?;
+                Some(pad(Rect::new(item.x, item.y, item.w, item.h)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Pointer-only transition: keep the retained pixels and repaint just the old and new
+    /// hover regions. Full state changes continue to use `invalidate`.
+    fn invalidate_hover_move(&mut self, old: Option<Hit>) {
+        if !self.repaint_full && self.settings_retained_active() {
+            for hit in [self.hover, old] {
+                if let Some(r) = self.settings_hover_damage(hit) {
+                    self.pending_damage.push(r);
+                }
+            }
+        }
         unsafe {
             InvalidateRect(self.hwnd, null(), 0);
         }
@@ -638,7 +785,7 @@ impl UiState {
     }
 
     fn update_anim_timer(&mut self) {
-        let busy = self.check.is_some() || self.fetch.is_some();
+        let busy = self.check.is_some() || self.fetch.is_some() || self.update_in_flight.is_some();
         unsafe {
             if busy && !self.anim_timer_on {
                 SetTimer(self.hwnd, TIMER_ANIM_ID, 33, None);
@@ -727,6 +874,287 @@ impl UiState {
             }
         } else {
             t("editor.fetch_models").to_string()
+        }
+    }
+
+    fn make_catalog_vm(&self) -> Option<CatalogVm> {
+        let st = self.catalog.as_ref()?;
+        let q = st.query.trim().to_lowercase();
+        let mut groups: Vec<CatalogGroupVm> = Vec::new();
+        let mut total = 0usize;
+        let mut selected_count = 0usize;
+        let mut add = |id: &String, checked: bool, groups: &mut Vec<CatalogGroupVm>| {
+            if !q.is_empty() && !id.to_lowercase().contains(&q) { return; }
+            total += 1;
+            if checked { selected_count += 1; }
+            let name = catalog_group_for(id);
+            let gi = match groups.iter().position(|g| g.name.eq_ignore_ascii_case(&name)) {
+                Some(i) => i,
+                None => { groups.push(CatalogGroupVm { name, models: Vec::new(), collapsed: false }); groups.len() - 1 }
+            };
+            groups[gi].models.push(CatalogModelVm { id: id.clone(), checked });
+        };
+        for id in &st.fetched { add(id, st.selected.contains(id), &mut groups); }
+        for id in &st.extras { add(id, st.selected.contains(id), &mut groups); }
+        for g in groups.iter_mut() {
+            g.collapsed = q.is_empty() && st.collapsed.contains(&g.name);
+        }
+        Some(CatalogVm {
+            groups,
+            selected: selected_count,
+            total,
+            query: st.query.clone(),
+            text_mode: st.text_mode,
+            search_focused: self.focus == Some(Focus::CatalogSearch),
+            scroll: st.scroll,
+            enabled: self.fetch.is_none() && self.check.is_none(),
+        })
+    }
+
+    fn init_catalog(&mut self, models: &[String]) {
+        let fetched: Vec<String> = models.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        let selected: HashSet<String> = fetched.iter().cloned().collect();
+        self.catalog = Some(CatalogState { fetched, selected, ..Default::default() });
+        if self.focus == Some(Focus::CatalogSearch) || self.focus == Some(Focus::EditModels) { self.focus = None; }
+    }
+
+    fn catalog_lines(&self) -> Vec<String> {
+        let Some(st) = self.catalog.as_ref() else { return Vec::new(); };
+        let mut out: Vec<String> = Vec::new();
+        for id in st.fetched.iter().chain(st.extras.iter()) {
+            if st.selected.contains(id) && !out.contains(id) { out.push(id.clone()); }
+        }
+        out
+    }
+
+    fn write_catalog_to_models_edit(&mut self) {
+        let lines = self.catalog_lines();
+        let joined = lines.join("\r\n");
+        unsafe { SetWindowTextW(self.h_models, to_wide(&joined).as_ptr()); }
+        self.edit_error = None;
+    }
+
+    fn toggle_catalog_model(&mut self, id: String) {
+        if self.fetch.is_some() || self.check.is_some() { return; }
+        let Some(st) = self.catalog.as_mut() else { return; };
+        if !st.selected.remove(&id) { st.selected.insert(id); }
+        self.write_catalog_to_models_edit();
+        self.invalidate();
+    }
+
+    /// Clear every checked model (including hidden/manual catalog entries) while retaining the
+    /// fetched rows so the user can re-check individual models. The native multiline EDIT is
+    /// still the canonical model list, so it is updated to empty through the same sync path.
+    fn deselect_all_catalog_models(&mut self) {
+        if self.fetch.is_some() || self.check.is_some() { return; }
+        let Some(st) = self.catalog.as_mut() else { return; };
+        if st.selected.is_empty() { return; }
+        st.selected.clear();
+        self.write_catalog_to_models_edit();
+        if self.focus == Some(Focus::CatalogDeselectAll) {
+            self.focus = Some(Focus::CatalogSearch);
+        }
+        self.compute_geometries();
+        self.invalidate();
+    }
+
+    fn catalog_click_item(&mut self, idx: usize) {
+        if self.fetch.is_some() || self.check.is_some() { return; }
+        let Some(vm) = self.make_catalog_vm() else { return; };
+        let Some(g) = self.edit_geo.as_ref().and_then(|g| g.catalog.as_ref()) else { return; };
+        let Some(row) = g.rows.get(idx).copied() else { return; };
+        match row.kind {
+            CatalogRowKind::Group { group, .. } => {
+                if !vm.query.trim().is_empty() { return; }
+                let Some(grp) = vm.groups.get(group) else { return; };
+                if let Some(st) = self.catalog.as_mut() {
+                    if !st.collapsed.remove(&grp.name) { st.collapsed.insert(grp.name.clone()); }
+                    // Re-clamp to the new shorter/longer content on the next geometry pass.
+                }
+            }
+            CatalogRowKind::Model { group, model } => {
+                let Some(id) = vm.groups.get(group).and_then(|g| g.models.get(model)).map(|m| m.id.clone()) else { return; };
+                self.toggle_catalog_model(id);
+            }
+        }
+        self.compute_geometries();
+        self.invalidate();
+    }
+
+    fn on_catalog_search_changed(&mut self) {
+        self.compute_geometries();
+        self.invalidate();
+    }
+
+    fn on_catalog_char(&mut self, ch: u32) -> bool {
+        if self.page != PAGE_EDIT || self.focus != Some(Focus::CatalogSearch) || self.fetch.is_some() || self.check.is_some() { return false; }
+        if ch == 0x08 {
+            if let Some(st) = self.catalog.as_mut() { st.query.pop(); st.scroll = 0.0; }
+            self.on_catalog_search_changed();
+            return true;
+        }
+        let Some(c) = char::from_u32(ch) else { return true; };
+        if c.is_control() { return true; }
+        if let Some(st) = self.catalog.as_mut() {
+            if st.query.chars().count() < 120 { st.query.push(c); st.scroll = 0.0; }
+        }
+        self.on_catalog_search_changed();
+        true
+    }
+
+    fn toggle_catalog_text_mode(&mut self) {
+        if self.fetch.is_some() || self.check.is_some() { return; }
+        let Some(st) = self.catalog.as_ref() else { return; };
+        let to_text = !st.text_mode;
+        if to_text {
+            if let Some(st) = self.catalog.as_mut() { st.text_mode = true; st.scroll = 0.0; }
+            self.focus = None;
+            self.edit_error = None;
+            self.compute_geometries();
+            self.sync_children();
+            unsafe { SetFocus(self.h_models); }
+        } else {
+            // Parse the user's manual edits back into checked rows. Unknown IDs are kept as
+            // explicit "Added manually" entries; nothing is silently dropped or rewritten.
+            let parsed = parse_models_text(&read_edit(self.h_models));
+            let mut unique: Vec<String> = Vec::new();
+            for id in parsed { if !unique.contains(&id) { unique.push(id); } }
+            if let Some(st) = self.catalog.as_mut() {
+                let fetched_set: HashSet<String> = st.fetched.iter().cloned().collect();
+                st.extras = unique.iter().filter(|id| !fetched_set.contains(*id)).cloned().collect();
+                st.selected = unique.into_iter().collect();
+                st.text_mode = false;
+                st.scroll = 0.0;
+            }
+            self.focus = Some(Focus::CatalogSearch);
+            self.hover = None;
+            self.pressed = None;
+            self.compute_geometries();
+            self.sync_children();
+            unsafe { SetFocus(self.hwnd); }
+        }
+        self.invalidate();
+    }
+
+    fn make_settings_vm(&self) -> SettingsVm {
+        use claude_switch::update::{UpdateCheckResult, UpdateStatus};
+        let (busy, text, tone) = if self.update_in_flight.is_some() {
+            (true, t("settings.checking_updates").to_string(), Tone::Info)
+        } else if let Some(r) = self.update_result.as_ref() {
+            let (tone, text) = match &r.status {
+                UpdateStatus::UpdateAvailable { latest, .. } => (Tone::Info, tf("settings.update.available", &[("version", latest)])),
+                UpdateStatus::UpToDate | UpdateStatus::NoReleases => (Tone::Success, tf("settings.update.current", &[("version", r.current_version)])),
+                UpdateStatus::Cancelled => (Tone::Neutral, t("settings.update.cancelled").to_string()),
+                UpdateStatus::Timeout => (Tone::Warning, t("settings.update.timeout").to_string()),
+                UpdateStatus::Network => (Tone::Error, t("settings.update.network").to_string()),
+                UpdateStatus::RateLimited => (Tone::Warning, t("settings.update.rate_limited").to_string()),
+                UpdateStatus::Http(code) => { let code = code.to_string(); (Tone::Error, tf("settings.update.http", &[("status", &code)])) }
+                UpdateStatus::TooLarge => (Tone::Error, t("settings.update.too_large").to_string()),
+                UpdateStatus::InvalidResponse | UpdateStatus::InvalidInput => (Tone::Error, t("settings.update.invalid").to_string()),
+            };
+            (false, text, tone)
+        } else { (false, String::new(), Tone::Neutral) };
+        let _ = std::mem::size_of::<UpdateCheckResult>();
+        SettingsVm {
+            autostart_on: self.autostart_on,
+            mask_keys: self.mask_keys,
+            update_busy: busy,
+            update_text: text,
+            update_tone: tone,
+            focus: self.settings_open.then_some(self.settings_focus),
+            hover: self.hover,
+            pressed: self.pressed,
+            spin_angle: self.spin_angle,
+        }
+    }
+
+    fn open_settings(&mut self) {
+        if self.page != PAGE_MAIN || self.modal.is_some() || self.applying() || self.ctx_menu.is_some() || self.test_result.is_some() {
+            return;
+        }
+        self.settings_open = true;
+        self.settings_focus = 0;
+        self.hover = Some(Hit::Settings);
+        self.pressed = None;
+        self.lang_menu_open = false;
+        self.refresh_autostart_state();
+        self.invalidate();
+    }
+
+    fn applying(&self) -> bool { self.apply_in_flight.is_some() }
+
+    fn close_settings(&mut self) {
+        if !self.settings_open { return; }
+        self.lang_menu_open = false;
+        self.settings_open = false;
+        self.hover = None;
+        self.pressed = None;
+        if let Some(inf) = self.update_in_flight.take() {
+            inf.cancel.store(true, Ordering::SeqCst);
+            unsafe { KillTimer(self.hwnd, TIMER_UPDATE_ID); }
+            if let Some(j) = inf.join { let _ = j.join(); }
+        }
+        self.update_anim_timer();
+        self.invalidate();
+    }
+
+    fn toggle_mask_keys(&mut self) {
+        self.mask_keys = !self.mask_keys;
+        self.persist_prefs();
+        self.invalidate();
+    }
+
+    fn on_update_clicked(&mut self) {
+        if !self.settings_open || self.update_in_flight.is_some() { return; }
+        self.update_result = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let slot: Arc<Mutex<Option<claude_switch::update::UpdateCheckResult>>> = Arc::new(Mutex::new(None));
+        let c2 = cancel.clone();
+        let s2 = slot.clone();
+        let spawned = std::thread::Builder::new().name("claude-update-check".to_string()).spawn(move || {
+            let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                claude_switch::update::check_latest(&c2, claude_switch::update::DEFAULT_TIMEOUT)
+            })) {
+                Ok(r) => r,
+                Err(_) => claude_switch::update::UpdateCheckResult {
+                    status: claude_switch::update::UpdateStatus::InvalidResponse,
+                    current_version: env!("CARGO_PKG_VERSION"),
+                    latest_version: None, release_url: None, is_prerelease: false, http_status: None, elapsed_ms: 0,
+                },
+            };
+            if let Ok(mut g) = s2.lock() { *g = Some(res); }
+        });
+        match spawned {
+            Ok(handle) => {
+                self.update_in_flight = Some(UpdateInFlight { cancel, slot, join: Some(handle) });
+                unsafe { SetTimer(self.hwnd, TIMER_UPDATE_ID, 100, None); }
+                self.update_anim_timer();
+                self.invalidate();
+            }
+            Err(_) => {
+                self.update_result = Some(claude_switch::update::UpdateCheckResult {
+                    status: claude_switch::update::UpdateStatus::Network,
+                    current_version: env!("CARGO_PKG_VERSION"),
+                    latest_version: None, release_url: None, is_prerelease: false, http_status: None, elapsed_ms: 0,
+                });
+                self.invalidate();
+            }
+        }
+    }
+
+    fn poll_update(&mut self) {
+        let taken = match self.update_in_flight.as_ref() {
+            None => { unsafe { KillTimer(self.hwnd, TIMER_UPDATE_ID); } return; }
+            Some(inf) => match inf.slot.lock() { Ok(mut g) => g.take(), Err(_) => None },
+        };
+        if let Some(res) = taken {
+            if let Some(inf) = self.update_in_flight.take() {
+                unsafe { KillTimer(self.hwnd, TIMER_UPDATE_ID); }
+                if let Some(j) = inf.join { let _ = j.join(); }
+            }
+            self.update_result = Some(res);
+            self.update_anim_timer();
+            self.invalidate();
         }
     }
 
@@ -833,7 +1261,7 @@ impl UiState {
                 base_url: p.base_url.clone(),
                 messages_endpoint: p.messages_endpoint(),
                 auth_label: auth_label_text(p.auth).to_string(),
-                masked_key: p.masked_key(),
+                masked_key: if self.mask_keys { p.masked_key() } else { p.api_key.clone() },
                 models_url: p
                     .models_url
                     .as_deref()
@@ -844,19 +1272,26 @@ impl UiState {
         });
 
         let detected = self.insp.detected.as_ref();
+        let raw_base = detected.and_then(|d| d.base_url.as_deref()).filter(|x| !x.is_empty());
+        let raw_auth = detected_auth_value(
+            detected.and_then(|d| d.auth_token.as_deref()),
+            detected.and_then(|d| d.api_key.as_deref()),
+        );
+        let auth_text = display_auth_value(
+            detected.and_then(|d| d.auth_token.as_deref()),
+            detected.and_then(|d| d.api_key.as_deref()),
+            self.mask_keys,
+        );
         let hero = HeroVm {
             model: detected
                 .and_then(|d| d.primary_model.clone())
                 .filter(|x| !x.is_empty())
                 .unwrap_or_else(|| t("value.unset").to_string()),
-            base_url: detected
-                .and_then(|d| d.base_url.clone())
-                .filter(|x| !x.is_empty())
-                .unwrap_or_else(|| t("value.unset").to_string()),
-            auth_text: describe_auth(
-                detected.and_then(|d| d.auth_token.as_deref()),
-                detected.and_then(|d| d.api_key.as_deref()),
-            ),
+            base_url: raw_base.unwrap_or(t("value.unset")).to_string(),
+            auth_text,
+            can_copy_base: raw_base.is_some(),
+            can_copy_key: raw_auth.is_some(),
+            copied: self.hero_copied,
             slots: detected
                 .map(|d| {
                     d.slot_models
@@ -891,6 +1326,7 @@ impl UiState {
         let applying = self.apply_in_flight.is_some();
         let success = self.apply_success_until.is_some();
         let en = EnabledVm {
+            settings: !applying,
             refresh: !applying,
             add: !checking && !applying,
             edit: has_provider && !checking && !applying,
@@ -954,6 +1390,7 @@ impl UiState {
         let busy = checking || fetching;
         let editing = self.editing_id.is_some();
         let en = EnabledVm {
+            settings: false,
             refresh: true,
             add: false,
             edit: false,
@@ -989,6 +1426,7 @@ impl UiState {
             auth_index: self.auth_index,
             key_hint: self.key_hint.clone(),
             copied: self.copied,
+            catalog: self.make_catalog_vm(),
             fetch_label: self.fetch_label(),
             fetching,
             fetch_cancelling: self.fetch_cancelling(),
@@ -1049,6 +1487,9 @@ impl UiState {
             if g.scroll != self.edit_scroll {
                 self.edit_scroll = g.scroll;
             }
+            if let (Some(cg), Some(st)) = (g.catalog.as_ref(), self.catalog.as_mut()) {
+                st.scroll = cg.scroll;
+            }
             self.edit_geo = Some(g);
             // 编辑页在常规窗口 edit_scroll 始终为 0；仅受工作区限制的矮视口保留整页滚动偏移。
             let mvm = self.make_main_vm();
@@ -1068,6 +1509,10 @@ impl UiState {
         let checking = self.check.is_some();
         let fetching = self.fetch.is_some();
         let editable = self.page == PAGE_EDIT && !checking && !fetching;
+        // A fetched catalog is self-painted in the model field; the native multiline EDIT is
+        // shown only in Edit-as-text mode (or when no fetched catalog exists).
+        let catalog_visual = self.edit_geo.as_ref().is_some_and(|g| g.catalog.is_some())
+            && self.catalog.as_ref().is_some_and(|c| !c.text_mode);
         let show_page = self.page == PAGE_EDIT
             && self.modal.is_none()
             && !self.lang_menu_open
@@ -1077,10 +1522,15 @@ impl UiState {
         let mut desired: Vec<(bool, i32, i32, i32, i32, bool)> = Vec::with_capacity(5);
         if show_page {
             let g = self.edit_geo.as_ref().unwrap();
-            // 原生输入框不允许盖到固定标题条上（固定版式下各输入框始终在标题条下方）。
-            let clip = Rect::new(0.0, CAPTION_STRIP_H, w, (h - CAPTION_STRIP_H).max(0.0));
+            // No in-client toolbar: native edits may use the full client height and are only
+            // clipped by the real viewport when the editor itself scrolls in a short window.
+            let clip = Rect::new(0.0, 0.0, w, h.max(0.0));
             let rects = [g.name, g.url, g.models_url, g.key, g.models];
             for (i, r) in rects.iter().enumerate() {
+                if i == 4 && catalog_visual {
+                    desired.push((false, 0, 0, 0, 0, false));
+                    continue;
+                }
                 let field = native_edit_rect(i, *r);
                 let x0 = field.x.max(clip.x);
                 let y0 = field.y.max(clip.y);
@@ -1275,44 +1725,47 @@ impl UiState {
             }
         }
 
+        // Context menu above page content, below modal surfaces and notifications.
+        if let Some((ax, ay)) = self.ctx_menu {
+            if self.page == PAGE_MAIN && self.modal.is_none() && !self.settings_open && self.test_result.is_none() {
+                let mvm = self.make_main_vm();
+                let cg = context_menu_layout(ax, ay, w, h, t("menu.test_model"));
+                view_settings::paint_context_menu(c, &cg, mvm.hover == Some(Hit::ContextTest), mvm.pressed == Some(Hit::ContextTest));
+            }
+        }
+
         // toast（页面上方）：与命中测试共用同一实时布局，不在 WM_PAINT 里缓存坐标。
         if let Some(t) = self.toast.as_ref() {
             let (tr, close) = self.toast_rects_for(&t.vm);
             view_overlay::paint_toast(c, &t.vm, tr, close, self.toast_hover_close);
         }
 
-        // modal（最顶层）：命中时按当前客户区即时重算，窗口缩放/跨屏后不依赖尚未到达的 WM_PAINT。
+        // Generic confirmation/error modal (existing workflow).
         if let Some(m) = self.modal.as_ref() {
             let g = modal_layout(w, h, &m.vm);
             view_overlay::paint_modal_dim(c, w, h);
             view_overlay::paint_modal(c, &m.vm, &g, m.hover, m.pressed);
         }
 
-        // ---- 客户区内顶部工具行（固定不滚动；原生标题栏在客户区之外由 DWM 绘制） ----
-        // 工具行与页面共用同一块暖白底；只画开机自启和语言胶囊，不再伪装窗口边框/按钮。
-        view_caption::paint_toolbar(
-            c,
-            w,
-            self.hover.filter(|h| h.is_caption()),
-            self.autostart_on,
-        );
-        // 语言弹出菜单位于客户区工具行之上（模态弹层与工具行均可能被它覆盖）。
-        if self.lang_menu_open {
-            if let Some(selector) = i18n::language_selector_rect(w, i18n::current_lang()) {
-                let menu = i18n::language_menu_layout(w, h, selector);
-                let hover = match self.hover {
-                    Some(Hit::LanguageItem(i)) => Some(i),
-                    _ => None,
-                };
-                view_caption::paint_language_menu(
-                    c,
-                    &menu,
-                    i18n::current_lang(),
-                    hover,
-                    Some(self.lang_menu_focus),
-                );
-            } else {
-                self.lang_menu_open = false;
+        // Settings is a centred modal over the main page; it replaces the retired toolbar.
+        if self.settings_open {
+            let vm = self.make_settings_vm();
+            let g = settings_layout(w, h);
+            view_settings::paint_settings(c, &vm, &g, w, h);
+        }
+
+        // Connection-test result (raw upstream HTTP response). Topmost modal.
+        if let Some(vm) = self.test_result.as_ref() {
+            let g = test_result_layout(w, h, vm, self.test_raw_scroll);
+            self.test_raw_scroll = g.scroll;
+            view_settings::paint_test_result(c, vm, &g, w, h);
+        }
+
+        // Language list is painted above the settings dialog, anchored to its selector.
+        if self.lang_menu_open && self.settings_open {
+            if let Some(menu) = self.lang_menu_layout() {
+                let hover = match self.hover { Some(Hit::LanguageItem(i)) => Some(i), _ => None };
+                view_caption::paint_language_menu(c, &menu, i18n::current_lang(), hover, Some(self.lang_menu_focus));
             }
         }
         // 刷新按钮归主界面 Hero eyebrow 行；编辑页没有该 Hero，因此也不出现刷新入口。
@@ -1323,41 +1776,30 @@ impl UiState {
     // 命中测试
     // -----------------------------------------------------------------------
 
-    /// 客户区顶部工具行的几何（贴右的语言选择器和开机自启开关）。
-    fn caption_buttons(&self) -> CaptionButtons {
-        CaptionButtons::new(self.client_w)
-    }
-
-    /// 客户区顶部工具行的命中（仅语言/开机自启胶囊）。原生标题栏按钮与拖动区不经过客户区消息，
-    /// 由 DWM/DefWindowProc 处理。
-    fn caption_hit(&self, x: f32, y: f32) -> Option<Hit> {
-        self.caption_buttons().hit(x, y)
+    fn caption_hit(&self, _x: f32, _y: f32) -> Option<Hit> {
+        // The in-client toolbar is retired; its controls live in the settings dialog.
+        None
     }
 
     fn lang_menu_layout(&self) -> Option<i18n::LanguageMenuLayout> {
-        let selector = i18n::language_selector_rect(self.client_w, i18n::current_lang())?;
-        Some(i18n::language_menu_layout(self.client_w, self.client_h, selector))
+        if !self.settings_open { return None; }
+        let g = settings_layout(self.client_w, self.client_h);
+        let r = g.language_select;
+        Some(i18n::language_menu_layout(self.client_w, self.client_h, i18n::RectF::new(r.x, r.y, r.w, r.h)))
     }
 
     fn lang_menu_item_at(&self, x: f32, y: f32) -> Option<usize> {
-        if !self.lang_menu_open {
-            return None;
-        }
+        if !self.lang_menu_open { return None; }
         self.lang_menu_layout()?.item_at(x, y)
     }
 
     fn open_lang_menu(&mut self) {
-        // 两个自绘弹层互斥：打开标题条语言菜单前先收起模板下拉。
-        self.close_template_menu();
-        if i18n::language_selector_rect(self.client_w, i18n::current_lang()).is_none() {
-            self.lang_menu_open = false;
-            return;
-        }
+        if !self.settings_open { return; }
         self.lang_menu_open = true;
         self.lang_menu_focus = i18n::current_lang().index();
-        self.hover = Some(Hit::Language);
-        self.sync_children();
-        self.invalidate();
+        self.hover = Some(Hit::SettingsLanguage);
+        // The page and scrim underneath are unchanged; refresh only the overlay baseline.
+        self.invalidate_overlay_only();
     }
 
     fn close_lang_menu(&mut self) {
@@ -1369,7 +1811,7 @@ impl UiState {
             self.hover = None;
         }
         self.sync_children();
-        self.invalidate();
+        self.invalidate_overlay_only();
     }
 
     fn toggle_lang_menu(&mut self) {
@@ -1380,11 +1822,33 @@ impl UiState {
         }
     }
 
-    /// 图形界面每次启动时调用：先校准注册表里的启动项路径（程序移动/更新后指向当前 exe），
-    /// 再读回实际状态给标题条开关。注册表不可用时不阻塞界面启动，开关按关闭显示，
-    /// 用户点击时会得到失败提示。
+    fn persist_prefs(&self) {
+        let path = i18n::prefs_path_for_vault(self.service.vault_path());
+        let prefs = i18n::UiPrefs { mask_keys: self.mask_keys, autostart_default_applied: self.autostart_default_applied };
+        let _ = i18n::save_prefs(&path, i18n::current_lang(), &prefs);
+    }
+
+    /// Startup: keep a registered path pointed at this exe. On the first launch after this
+    /// preference exists, enable autostart by default unless Windows already records an
+    /// explicit user disable. The marker only records that the one-time default was handled;
+    /// the live on/off state is always read back from the registry.
     fn init_autostart(&mut self) {
         let _ = autostart::sync_current_exe();
+        let status = autostart::status();
+        match default_autostart_action(self.autostart_default_applied, status.as_ref().ok()) {
+            DefaultAutostart::AlreadyHandled => {}
+            DefaultAutostart::Preserve => {
+                self.autostart_default_applied = true;
+                self.persist_prefs();
+            }
+            DefaultAutostart::Enable => {
+                if autostart::enable_current().is_ok() {
+                    self.autostart_default_applied = true;
+                    self.persist_prefs();
+                }
+            }
+            DefaultAutostart::RetryLater => {}
+        }
         self.autostart_on = autostart::status().map(|s| s.enabled).unwrap_or(false);
     }
 
@@ -1427,6 +1891,8 @@ impl UiState {
                 self.toast_now(Tone::Error, &text);
             }
         }
+        self.autostart_default_applied = true;
+        self.persist_prefs();
         self.invalidate();
     }
 
@@ -1436,8 +1902,7 @@ impl UiState {
         self.hover = None;
         self.pressed = None;
         i18n::set_lang(lang);
-        let prefs_path = i18n::prefs_path_for_vault(self.service.vault_path());
-        let _ = i18n::save_prefs_file(&prefs_path, lang);
+        self.persist_prefs();
         self.apply_ui_fonts();
         self.apply_ui_texts();
         self.resync_localized_editor_texts();
@@ -1471,49 +1936,45 @@ impl UiState {
         }
     }
 
+    fn test_result_button_at(&self, x: f32, y: f32) -> bool {
+        let Some(vm) = self.test_result.as_ref() else { return false; };
+        let g = test_result_layout(self.client_w, self.client_h, vm, self.test_raw_scroll);
+        g.button.contains(x, y)
+    }
+
     fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
-        // 语言弹出菜单项优先（它可能覆盖页面内容与模态弹层）。
         if self.lang_menu_open {
-            if let Some(i) = self.lang_menu_item_at(x, y) {
-                return Some(Hit::LanguageItem(i));
-            }
-        }
-        // 客户区工具行优先于模态弹层：语言/自启不遮挡工具行之外的任何内容（几何只在顶部 38px 内）。
-        if let Some(h) = self.caption_hit(x, y) {
-            return Some(h);
-        }
-        if self.modal.is_some() {
+            if let Some(i) = self.lang_menu_item_at(x, y) { return Some(Hit::LanguageItem(i)); }
+            if self.settings_open && settings_layout(self.client_w, self.client_h).language_select.contains(x, y) { return Some(Hit::SettingsLanguage); }
             return None;
         }
+        if self.test_result.is_some() {
+            return self.test_result_button_at(x, y).then_some(Hit::TestResultButton);
+        }
+        if self.settings_open {
+            let g = settings_layout(self.client_w, self.client_h);
+            return g.hit(x, y, self.update_in_flight.is_some());
+        }
+        if self.modal.is_some() { return None; }
+        if let Some((ax, ay)) = self.ctx_menu {
+            let g = context_menu_layout(ax, ay, self.client_w, self.client_h, t("menu.test_model"));
+            return g.item.contains(x, y).then_some(Hit::ContextTest);
+        }
         if let Some((tr, tc)) = self.current_toast_rects() {
-            if tr.contains(x, y) {
-                return if tc.contains(x, y) { Some(Hit::ToastClose) } else { None };
-            }
+            if tr.contains(x, y) { return if tc.contains(x, y) { Some(Hit::ToastClose) } else { None }; }
         }
         if self.tpl_menu_open {
             let Some(g) = self.edit_geo.as_ref() else { return None };
-            let layout = view_editor::template_menu_layout(
-                g.tpl_select,
-                self.client_w,
-                self.client_h,
-                self.tpl_menu_scroll,
-            );
-            if let Some(i) = layout.item_at(x, y) {
-                return Some(Hit::TemplateItem(i));
-            }
-            if g.tpl_select.contains(x, y) {
-                return Some(Hit::TemplateSelect);
-            }
-            // 弹层打开时模态语义：其余底层表单控件不可命中。
+            let layout = view_editor::template_menu_layout(g.tpl_select, self.client_w, self.client_h, self.tpl_menu_scroll);
+            if let Some(i) = layout.item_at(x, y) { return Some(Hit::TemplateItem(i)); }
+            if g.tpl_select.contains(x, y) { return Some(Hit::TemplateSelect); }
             return None;
         }
         if self.page == PAGE_MAIN {
             let g = self.main_geo.as_ref()?;
             let vm = self.make_main_vm();
             let h = g.hit(x, y, &vm)?;
-            if (vm.checking || vm.applying) && matches!(h, Hit::ProviderRow(_) | Hit::ModelRow(_)) {
-                return None;
-            }
+            if (vm.checking || vm.applying) && matches!(h, Hit::ProviderRow(_) | Hit::ModelRow(_)) { return None; }
             Some(h)
         } else {
             let g = self.edit_geo.as_ref()?;
@@ -1528,10 +1989,13 @@ impl UiState {
     fn native_edit_at(&self, x: f32, y: f32) -> Option<HWND> {
         if self.page != PAGE_EDIT
             || self.modal.is_some()
+            || self.settings_open
+            || self.test_result.is_some()
+            || self.ctx_menu.is_some()
             || self.tpl_menu_open
             || self.check.is_some()
             || self.fetch.is_some()
-            || y < CAPTION_STRIP_H
+            || y < 0.0
             || y >= self.client_h
         {
             return None;
@@ -1598,60 +2062,55 @@ impl UiState {
         if self.lang_menu_open {
             let next = if let Some(i) = self.lang_menu_item_at(x, y) {
                 Some(Hit::LanguageItem(i))
-            } else if self.caption_hit(x, y) == Some(Hit::Language) {
-                Some(Hit::Language)
-            } else {
-                None
-            };
+            } else if self.settings_open && settings_layout(self.client_w, self.client_h).language_select.contains(x, y) {
+                Some(Hit::SettingsLanguage)
+            } else { None };
             if self.hover != next || self.toast_hover_close {
+                let old = self.hover;
                 self.hover = next;
                 self.toast_hover_close = false;
-                self.invalidate();
+                self.invalidate_hover_move(old);
             }
             return;
         }
-        // 标题条按钮：悬停高亮不与当前页面/弹层状态纠缠。
-        if let Some(h) = self.caption_hit(x, y) {
-            let mut dirty = self.hover != Some(h) || self.toast_hover_close;
-            // 指针移到开机自启开关上时顺便重读注册表：用户在系统设置/任务管理器里
-            // 改过状态后回到本窗口，悬停看到的拨钮位置与系统保持一致。
-            if h == Hit::Autostart && self.refresh_autostart_state() {
-                dirty = true;
-            }
-            self.hover = Some(h);
+        if self.test_result.is_some() {
+            let next = self.test_result_button_at(x, y).then_some(Hit::TestResultButton);
+            if self.hover != next { self.hover = next; self.invalidate(); }
+            return;
+        }
+        if self.settings_open {
+            let g = settings_layout(self.client_w, self.client_h);
+            let next = g.hit(x, y, self.update_in_flight.is_some());
+            let old = self.hover;
+            let pointer_changed = old != next || self.toast_hover_close;
+            // The registry can change behind our back; only a real value change invalidates
+            // cached pixels. Ordinary hover/language-list movement is a localized repaint.
+            let state_changed = next == Some(Hit::SettingsAutostart) && self.refresh_autostart_state();
+            self.hover = next;
             self.toast_hover_close = false;
-            if let Some(m) = self.modal.as_mut() {
-                if m.hover.is_some() {
-                    m.hover = None;
-                    dirty = true;
-                }
-            }
-            if dirty {
+            if state_changed {
                 self.invalidate();
+            } else if pointer_changed {
+                self.invalidate_hover_move(old);
             }
             return;
-        }
-        if self.hover.map_or(false, |h| h.is_caption()) {
-            self.hover = None;
-            self.invalidate();
         }
         if self.modal.is_some() {
             let hov = self.modal_button_at(x, y);
             let changed = self.modal.as_ref().map_or(false, |m| m.hover != hov);
-            if let Some(m) = self.modal.as_mut() {
-                m.hover = hov;
-            }
-            if changed {
-                self.invalidate();
-            }
+            if let Some(m) = self.modal.as_mut() { m.hover = hov; }
+            if changed { self.invalidate(); }
+            return;
+        }
+        if let Some((ax, ay)) = self.ctx_menu {
+            let g = context_menu_layout(ax, ay, self.client_w, self.client_h, t("menu.test_model"));
+            let next = g.item.contains(x, y).then_some(Hit::ContextTest);
+            if self.hover != next || self.toast_hover_close { self.hover = next; self.toast_hover_close = false; self.invalidate(); }
             return;
         }
         let h = self.hit_at(x, y);
         if self.tpl_menu_open {
-            if let Some(Hit::TemplateItem(i)) = h {
-                // 指针移到哪一行，键盘高亮就同步到哪一行，接着按方向键不会跳回旧位置。
-                self.tpl_menu_focus = i;
-            }
+            if let Some(Hit::TemplateItem(i)) = h { self.tpl_menu_focus = i; }
         }
         let close_hover = matches!(h, Some(Hit::ToastClose));
         if self.hover != h || self.toast_hover_close != close_hover {
@@ -1659,13 +2118,81 @@ impl UiState {
             self.toast_hover_close = close_hover;
             self.invalidate();
         }
-        // 鼠标离开按钮且未按住时，不保留过时的 pressed。
-        if self.pressed.is_some() && unsafe { GetCapture() } != self.hwnd {
-            self.pressed = None;
+        if self.pressed.is_some() && unsafe { GetCapture() } != self.hwnd { self.pressed = None; }
+    }
+
+    /// Right-clicking a model row selects it (single selection only) and anchors the one-action
+    /// connection-test menu at the pointer. No multi-select mode exists.
+    fn on_rbutton_up(&mut self, x: f32, y: f32) {
+        if self.page != PAGE_MAIN || self.modal.is_some() || self.settings_open || self.test_result.is_some() || self.tpl_menu_open || self.lang_menu_open {
+            return;
+        }
+        if let Some((tr, _)) = self.current_toast_rects() { if tr.contains(x, y) { return; } }
+        let model_row = self.main_geo.as_ref().and_then(|g| {
+            let vm = self.make_main_vm();
+            if self.check.is_some() || vm.applying || !g.model_list.contains(x, y) { return None; }
+            (0..vm.models.len()).find(|&i| g.visible_model_row(i).is_some_and(|r| r.contains(x, y)))
+        });
+        match model_row {
+            Some(i) => {
+                self.select_model_index(i);
+                self.ctx_menu = Some((x, y));
+                let g = context_menu_layout(x, y, self.client_w, self.client_h, t("menu.test_model"));
+                self.hover = g.item.contains(x, y).then_some(Hit::ContextTest);
+                self.pressed = None;
+                self.invalidate();
+            }
+            None => {
+                if self.ctx_menu.take().is_some() { self.hover = None; self.pressed = None; self.invalidate(); }
+            }
         }
     }
 
     fn on_lbutton_down(&mut self, x: f32, y: f32) {
+        if self.lang_menu_open {
+            if let Some(i) = self.lang_menu_item_at(x, y) {
+                self.pressed = Some(Hit::LanguageItem(i));
+                self.hover = Some(Hit::LanguageItem(i));
+                unsafe { SetCapture(self.hwnd); }
+                self.invalidate();
+                return;
+            }
+            self.close_lang_menu();
+            self.hover = None;
+            self.invalidate();
+            return;
+        }
+        if self.test_result.is_some() {
+            let hit = self.test_result_button_at(x, y);
+            self.pressed = hit.then_some(Hit::TestResultButton);
+            self.hover = hit.then_some(Hit::TestResultButton);
+            if hit { unsafe { SetCapture(self.hwnd); } }
+            self.invalidate();
+            return;
+        }
+        if self.settings_open {
+            let g = settings_layout(self.client_w, self.client_h);
+            let h = g.hit(x, y, self.update_in_flight.is_some());
+            self.pressed = h;
+            self.hover = h;
+            if h.is_some() { unsafe { SetCapture(self.hwnd); } }
+            self.invalidate();
+            return;
+        }
+        if let Some((ax, ay)) = self.ctx_menu {
+            let g = context_menu_layout(ax, ay, self.client_w, self.client_h, t("menu.test_model"));
+            if g.item.contains(x, y) {
+                self.pressed = Some(Hit::ContextTest);
+                self.hover = Some(Hit::ContextTest);
+                unsafe { SetCapture(self.hwnd); }
+            } else {
+                self.ctx_menu = None;
+                self.hover = None;
+                self.pressed = None;
+            }
+            self.invalidate();
+            return;
+        }
         if self.lang_menu_open {
             if let Some(i) = self.lang_menu_item_at(x, y) {
                 self.pressed = Some(Hit::LanguageItem(i));
@@ -1860,11 +2387,16 @@ impl UiState {
     }
 
     fn on_wheel(&mut self, x: f32, y: f32, delta: i16) {
-        if self.modal.is_some() {
-            return;
-        }
+        if self.modal.is_some() || self.lang_menu_open || self.settings_open { return; }
         let steps = delta as f32 / 120.0;
-        if steps == 0.0 {
+        if steps == 0.0 { return; }
+        if self.ctx_menu.is_some() { self.ctx_menu = None; self.hover = None; self.invalidate(); return; }
+        if let Some(vm) = self.test_result.as_mut() {
+            let g = test_result_layout(self.client_w, self.client_h, vm, self.test_raw_scroll);
+            if g.panel.contains(x, y) {
+                let next = (g.scroll - steps * g.raw_line_h * 3.0).clamp(0.0, g.raw_max_scroll);
+                if (next - self.test_raw_scroll).abs() > 0.01 { self.test_raw_scroll = next; self.invalidate(); }
+            }
             return;
         }
         if self.tpl_menu_open {
@@ -1940,6 +2472,18 @@ impl UiState {
             // 常规高度下编辑卡整张可见，max_scroll=0，滚轮不会移动表单；只有工作区受限到
             // 原生标题栏之外放不下自然排版时，才允许整页滚动以到达模型区/保存与取消按钮。
             let Some(g) = self.edit_geo.as_ref() else { return };
+            if g.catalog.is_some() && g.models.contains(x, y) {
+                let Some(cg) = g.catalog.as_ref() else { return };
+                if cg.max_scroll > 0.0 {
+                    let next = (cg.scroll - steps * CATALOG_MODEL_H * 3.0).clamp(0.0, cg.max_scroll);
+                    if (next - cg.scroll).abs() > 0.01 {
+                        if let Some(st) = self.catalog.as_mut() { st.scroll = next; }
+                        self.resync_hover_after_scroll(x, y);
+                        return;
+                    }
+                }
+                if g.models.contains(x, y) { return; }
+            }
             let max_scroll = g.max_scroll;
             if max_scroll > 0.0 {
                 let next = (self.edit_scroll - steps * 64.0).clamp(0.0, max_scroll);
@@ -2016,13 +2560,38 @@ impl UiState {
             Hit::Save => self.on_editor_save(),
             Hit::ToastClose => self.hide_toast(),
             Hit::ModalButton(i) => self.activate_modal(i),
-            Hit::Language => self.toggle_lang_menu(),
-            Hit::Autostart => self.on_autostart_clicked(),
+            Hit::Language | Hit::SettingsLanguage => self.toggle_lang_menu(),
+            Hit::Autostart | Hit::SettingsAutostart => self.on_autostart_clicked(),
             Hit::LanguageItem(i) => {
                 if let Some(lang) = Lang::ALL.get(i).copied() {
                     self.select_language(lang);
                 }
             }
+            Hit::Settings => self.open_settings(),
+            Hit::CopyBaseUrl => self.on_copy_hero_base(),
+            Hit::CopyAuthKey => self.on_copy_hero_auth(),
+            Hit::ContextTest => { self.ctx_menu = None; self.hover = None; self.pressed = None; self.on_test_clicked(); }
+            Hit::SettingsClose | Hit::SettingsDone => self.close_settings(),
+            Hit::SettingsMask => self.toggle_mask_keys(),
+            Hit::SettingsUpdate => self.on_update_clicked(),
+            Hit::TestResultButton => {
+                if self.check.is_some() { self.on_cancel_check_clicked(); } else { self.close_test_result(); }
+            }
+            Hit::CatalogSearch => {
+                if self.page == PAGE_EDIT && self.catalog.as_ref().is_some_and(|c| !c.text_mode) {
+                    self.focus = Some(Focus::CatalogSearch);
+                    unsafe { SetFocus(self.hwnd); }
+                    self.invalidate();
+                }
+            }
+            Hit::CatalogClear => {
+                if let Some(st) = self.catalog.as_mut() { st.query.clear(); st.scroll = 0.0; }
+                self.focus = Some(Focus::CatalogSearch);
+                self.on_catalog_search_changed();
+            }
+            Hit::CatalogToggleText => self.toggle_catalog_text_mode(),
+            Hit::CatalogDeselectAll => self.deselect_all_catalog_models(),
+            Hit::CatalogItem(i) => self.catalog_click_item(i),
         }
     }
 
@@ -2274,6 +2843,7 @@ impl UiState {
         }
         self.reset_key_input();
         self.copied = false;
+        self.catalog = None;
         self.fetch_status.clear();
         self.fetch_status_idle = true;
         self.fetch_tone = Tone::Neutral;
@@ -2359,6 +2929,8 @@ impl UiState {
         }
         self.reset_key_input();
         self.copied = false;
+        self.hero_copied = None;
+        self.catalog = None;
         self.auth_index = 0;
         self.fetch_status.clear();
         self.fetch_status_idle = true;
@@ -2487,6 +3059,7 @@ impl UiState {
     /// 否则按钮的成功态会与旧错误/旧信息同时出现、互相矛盾。
     fn show_copy_success(&mut self) {
         self.copied = true;
+        self.hero_copied = None;
         if self.toast.is_some() {
             self.hide_toast();
         }
@@ -2494,6 +3067,37 @@ impl UiState {
             SetTimer(self.hwnd, TIMER_COPY_ID, COPY_MS as u32, None);
         }
         self.invalidate();
+    }
+
+    fn show_hero_copy_success(&mut self, kind: HeroCopyKind) {
+        self.copied = false;
+        self.hero_copied = Some(kind);
+        if self.toast.is_some() { self.hide_toast(); }
+        unsafe { SetTimer(self.hwnd, TIMER_COPY_ID, COPY_MS as u32, None); }
+        self.invalidate();
+    }
+
+    fn copy_failed_toast(&mut self, reason: &str) {
+        let msg = if reason.trim().is_empty() { t("toast.copy_failed_clipboard").to_string() } else { tf("toast.copy_failed", &[("reason", reason.trim())]) };
+        self.toast_now(Tone::Error, &msg);
+    }
+
+    fn on_copy_hero_base(&mut self) {
+        if self.page != PAGE_MAIN || self.ctx_menu.is_some() || self.settings_open { return; }
+        let Some(url) = self.insp.detected.as_ref().and_then(|d| d.base_url.as_deref()).filter(|s| !s.is_empty()).map(str::to_string) else { return; };
+        match clipboard::copy_secret_text(self.hwnd, &url) {
+            Ok(()) => self.show_hero_copy_success(HeroCopyKind::BaseUrl),
+            Err(reason) => self.copy_failed_toast(reason),
+        }
+    }
+
+    fn on_copy_hero_auth(&mut self) {
+        if self.page != PAGE_MAIN || self.ctx_menu.is_some() || self.settings_open { return; }
+        let Some(secret) = self.insp.detected.as_ref().and_then(|d| detected_auth_value(d.auth_token.as_deref(), d.api_key.as_deref())).map(str::to_string) else { return; };
+        match clipboard::copy_secret_text(self.hwnd, &secret) {
+            Ok(()) => self.show_hero_copy_success(HeroCopyKind::AuthKey),
+            Err(reason) => self.copy_failed_toast(reason),
+        }
     }
 
     fn on_copy_key_clicked(&mut self) {
@@ -2544,6 +3148,10 @@ impl UiState {
         }
         // 每次新的拉取尝试都先收起上一次的兜底按钮；只有本次失败/空/过滤为空时才重新提供。
         self.tpl_fallback_available = false;
+        self.catalog = None;
+        self.edit_error = None;
+        self.compute_geometries();
+        self.sync_children();
         let base_url = read_edit(self.h_url);
         let models_url = read_edit(self.h_models_url);
         let auth = if self.auth_index == 1 { AuthMode::ApiKey } else { AuthMode::Bearer };
@@ -2657,6 +3265,7 @@ impl UiState {
                             let text = to_wide(&res.models.join("\r\n"));
                             SetWindowTextW(self.h_models, text.as_ptr());
                         }
+                        self.init_catalog(&res.models);
                         self.tpl_fallback_available = false;
                         let kept_s = kept.to_string();
                         let total_s = total.to_string();
@@ -2675,6 +3284,7 @@ impl UiState {
                         let text = to_wide(&res.models.join("\r\n"));
                         SetWindowTextW(self.h_models, text.as_ptr());
                     }
+                    self.init_catalog(&res.models);
                     self.tpl_fallback_available = false;
                     self.set_fetch_status(
                         Tone::Success,
@@ -2824,6 +3434,7 @@ impl UiState {
                         elapsed_ms: 0,
                         summary: t("editor.check_thread_panicked").to_string(),
                         reply_preview: None,
+                        raw_http: None,
                     },
                 };
                 if let Ok(mut g) = s2.lock() {
@@ -2833,6 +3444,21 @@ impl UiState {
 
         match spawned {
             Ok(handle) => {
+                self.test_result = Some(TestResultVm {
+                    provider: provider_name.clone(),
+                    model: model.clone(),
+                    running: true,
+                    cancelling: false,
+                    tone: Tone::Info,
+                    status_line: t("test.waiting").to_string(),
+                    diagnostic: String::new(),
+                    raw: None,
+                    raw_truncated: false,
+                    hover: None,
+                    pressed: None,
+                    spin_angle: 0.0,
+                });
+                self.test_raw_scroll = 0.0;
                 self.check = Some(CheckInFlight {
                     provider_id: pid,
                     provider_name,
@@ -2855,33 +3481,49 @@ impl UiState {
 
     fn finish_check(&mut self, res: KeyCheckResult) {
         let Some(inf) = self.check.take() else { return };
-        unsafe {
-            KillTimer(self.hwnd, TIMER_CHECK_ID);
-        }
-        if let Some(j) = inf.join {
-            let _ = j.join();
-        }
+        unsafe { KillTimer(self.hwnd, TIMER_CHECK_ID); }
+        if let Some(j) = inf.join { let _ = j.join(); }
         let status = res.status;
         let summary = res.summary.clone();
+        let tone = Self::tone_for(status);
+        let http_status = res.http_status;
+        let elapsed = res.elapsed_ms;
+        let status_line = match http_status {
+            Some(code) => { let code = code.to_string(); let ms = elapsed.to_string(); tf("test.http_status", &[("status", &code), ("elapsed", &ms)]) }
+            None => { let ms = elapsed.to_string(); tf("test.no_http", &[("elapsed", &ms)]) }
+        };
+        let mut raw_truncated = false;
+        let raw = res.raw_http.map(|r| {
+            raw_truncated = r.truncated;
+            r.body
+        });
+        let raw = raw.map(|mut body| {
+            if body.len() > MAX_RAW_DISPLAY_BYTES {
+                let mut cut = MAX_RAW_DISPLAY_BYTES;
+                while !body.is_char_boundary(cut) { cut -= 1; }
+                body.truncate(cut);
+                raw_truncated = true;
+            }
+            body
+        });
         let provider_name = inf.provider_name.clone();
         let model = inf.model.clone();
-        self.last_check = Some(CheckShown {
-            provider_id: inf.provider_id,
-            provider_name: provider_name.clone(),
-            model: model.clone(),
-            status,
-            summary: summary.clone(),
-        });
+        self.last_check = Some(CheckShown { provider_id: inf.provider_id, provider_name: provider_name.clone(), model: model.clone(), status, summary: summary.clone() });
+        // Keep the dialog that initiated this check open with the factual upstream response.
+        if let Some(dialog) = self.test_result.as_mut() {
+            dialog.running = false;
+            dialog.cancelling = false;
+            dialog.tone = tone;
+            dialog.status_line = status_line;
+            dialog.diagnostic = summary;
+            dialog.raw = raw;
+            dialog.raw_truncated = raw_truncated;
+            dialog.hover = Some(Hit::TestResultButton);
+            dialog.pressed = None;
+        }
+        self.test_raw_scroll = 0.0;
         self.update_anim_timer();
         self.invalidate();
-        match status {
-            KeyCheckStatus::Cancelled => self.toast_now(Tone::Neutral, t("toast.check_cancelled")),
-            KeyCheckStatus::Usable => self.toast_now(
-                Tone::Success,
-                &tf("toast.key_usable", &[("provider", &provider_name), ("model", &model)]),
-            ),
-            _ => self.toast_now(Tone::Error, &summary),
-        }
     }
 
     fn poll_check(&mut self) {
@@ -2905,8 +3547,19 @@ impl UiState {
     fn on_cancel_check_clicked(&mut self) {
         if let Some(inf) = self.check.as_ref() {
             inf.cancel.store(true, Ordering::SeqCst);
+            if let Some(d) = self.test_result.as_mut() { d.cancelling = true; }
             self.invalidate();
         }
+    }
+
+    fn close_test_result(&mut self) {
+        if self.check.is_some() { return; }
+        self.test_result = None;
+        self.test_raw_scroll = 0.0;
+        self.hover = None;
+        self.pressed = None;
+        self.update_anim_timer();
+        self.invalidate();
     }
 
     fn on_apply_clicked(&mut self) {
@@ -3363,6 +4016,14 @@ impl UiState {
             self.close_lang_menu();
             return true;
         }
+        if self.ctx_menu.is_some() {
+            self.ctx_menu = None; self.hover = None; self.pressed = None; self.invalidate(); return true;
+        }
+        if self.test_result.is_some() {
+            if self.check.is_some() { self.on_cancel_check_clicked(); } else { self.close_test_result(); }
+            return true;
+        }
+        if self.settings_open { self.close_settings(); return true; }
         if self.tpl_menu_open {
             self.close_template_menu();
             return true;
@@ -3404,9 +4065,14 @@ impl UiState {
         if vm.enabled.refresh {
             list.push(Focus::Refresh);
         }
+        if vm.enabled.settings {
+            list.push(Focus::Settings);
+        }
         if vm.enabled.add {
             list.push(Focus::AddProvider);
         }
+        if vm.hero.can_copy_base { list.push(Focus::CopyBaseUrl); }
+        if vm.hero.can_copy_key { list.push(Focus::CopyAuthKey); }
         list.push(Focus::ProviderList);
         if vm.enabled.edit {
             list.push(Focus::EditProvider);
@@ -3417,9 +4083,6 @@ impl UiState {
         list.push(Focus::ModelList);
         if vm.enabled.undo {
             list.push(Focus::Undo);
-        }
-        if vm.enabled.test {
-            list.push(Focus::Test);
         }
         if vm.enabled.apply {
             list.push(Focus::Apply);
@@ -3462,7 +4125,18 @@ impl UiState {
         if evm.editing && evm.enabled.copy {
             list.push(TabItem::SelfDrawn(Focus::CopyKey));
         }
-        list.push(TabItem::Native(self.h_models));
+        let catalog_visual = evm.catalog.as_ref().is_some_and(|c| !c.text_mode);
+        if catalog_visual {
+            if evm.enabled.auth { list.push(TabItem::SelfDrawn(Focus::CatalogSearch)); }
+        } else {
+            list.push(TabItem::Native(self.h_models));
+        }
+        if evm.catalog.as_ref().is_some_and(|c| !c.text_mode && c.enabled && c.selected > 0) && evm.enabled.fetch {
+            list.push(TabItem::SelfDrawn(Focus::CatalogDeselectAll));
+        }
+        if evm.catalog.is_some() && evm.enabled.fetch {
+            list.push(TabItem::SelfDrawn(Focus::CatalogToggleText));
+        }
         if evm.enabled.fetch {
             list.push(TabItem::SelfDrawn(Focus::FetchModels));
         }
@@ -3589,17 +4263,17 @@ impl UiState {
             Focus::DeleteProvider => self.on_delete_clicked(),
             Focus::ModelList => {}
             Focus::Undo => self.on_undo_clicked(),
-            Focus::Test => {
-                if self.check.is_some() {
-                    self.on_cancel_check_clicked();
-                } else {
-                    self.on_test_clicked();
-                }
-            }
             Focus::Apply => self.on_apply_clicked(),
+            Focus::Settings => self.open_settings(),
+            Focus::Test => {},
+            Focus::CopyBaseUrl => self.on_copy_hero_base(),
+            Focus::CopyAuthKey => self.on_copy_hero_auth(),
             Focus::EditAuth => self.toggle_auth(),
             Focus::CopyKey => self.on_copy_key_clicked(),
             Focus::FetchModels => self.on_fetch_models_clicked(),
+            Focus::CatalogToggleText => self.toggle_catalog_text_mode(),
+            Focus::CatalogDeselectAll => self.deselect_all_catalog_models(),
+            Focus::CatalogSearch => {}
             Focus::EditTemplate => self.open_template_menu(),
             Focus::UseSuggestedModels => self.on_use_suggested_models(),
             Focus::CancelEdit => self.on_cancel_edit(),
@@ -3625,6 +4299,16 @@ impl UiState {
     }
 
     /// 消息循环里的预分发键盘处理；返回 true 表示已消费该按键。
+    fn settings_activate_focus(&mut self) {
+        match self.settings_focus.min(4) {
+            0 => { self.lang_menu_open = true; self.lang_menu_focus = i18n::current_lang().index(); self.hover = Some(Hit::SettingsLanguage); self.invalidate(); }
+            1 => self.on_autostart_clicked(),
+            2 => self.toggle_mask_keys(),
+            3 => self.on_update_clicked(),
+            _ => self.close_settings(),
+        }
+    }
+
     fn handle_pre_key(&mut self, vk: u16, shift: bool) -> bool {
         if self.lang_menu_open {
             let n = Lang::ALL.len();
@@ -3642,6 +4326,41 @@ impl UiState {
                     let idx = self.lang_menu_focus.min(n - 1);
                     self.select_language(Lang::ALL[idx]);
                 }
+                _ => {}
+            }
+            return true;
+        }
+        if self.ctx_menu.is_some() {
+            match vk {
+                VK_ESCAPE => { self.ctx_menu = None; self.hover = None; self.pressed = None; self.invalidate(); }
+                VK_RETURN | VK_SPACE => { self.ctx_menu = None; self.hover = None; self.pressed = None; self.on_test_clicked(); }
+                VK_UP | VK_DOWN => {}
+                _ => {}
+            }
+            return true;
+        }
+        if self.test_result.is_some() {
+            match vk {
+                VK_ESCAPE => { if self.check.is_some() { self.on_cancel_check_clicked(); } else { self.close_test_result(); } }
+                VK_RETURN | VK_SPACE => { if self.check.is_some() { self.on_cancel_check_clicked(); } else { self.close_test_result(); } }
+                VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_HOME | VK_END => {
+                    if let Some(vm) = self.test_result.as_ref() {
+                        let g = test_result_layout(self.client_w, self.client_h, vm, self.test_raw_scroll);
+                        let delta = match vk { VK_UP => -g.raw_line_h, VK_DOWN => g.raw_line_h, VK_PRIOR => -g.raw_view.h, VK_NEXT => g.raw_view.h, VK_HOME => -g.raw_max_scroll, _ => g.raw_max_scroll };
+                        let next = (g.scroll + delta).clamp(0.0, g.raw_max_scroll);
+                        if (next - self.test_raw_scroll).abs() > 0.01 { self.test_raw_scroll = next; self.invalidate(); }
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if self.settings_open {
+            match vk {
+                VK_ESCAPE => self.close_settings(),
+                VK_TAB | VK_DOWN | VK_RIGHT => { self.settings_focus = (self.settings_focus.min(4) + 1) % 5; self.invalidate(); }
+                VK_UP | VK_LEFT => { self.settings_focus = (self.settings_focus.min(4) + 4) % 5; self.invalidate(); }
+                VK_RETURN | VK_SPACE => self.settings_activate_focus(),
                 _ => {}
             }
             return true;
@@ -3666,6 +4385,16 @@ impl UiState {
             return true;
         }
         if vk == VK_ESCAPE {
+            if self.page == PAGE_EDIT && self.focus == Some(Focus::CatalogSearch) {
+                if self.catalog.as_ref().is_some_and(|c| !c.query.is_empty()) {
+                    if let Some(st) = self.catalog.as_mut() { st.query.clear(); st.scroll = 0.0; }
+                    self.on_catalog_search_changed();
+                } else {
+                    self.focus = None;
+                    self.invalidate();
+                }
+                return true;
+            }
             return self.handle_escape();
         }
         if vk == VK_TAB {
@@ -3681,6 +4410,24 @@ impl UiState {
         }
         if self.native_focus_index().is_some() {
             return false;
+        }
+        if self.page == PAGE_EDIT && self.focus == Some(Focus::CatalogSearch) {
+            // Printable characters and Backspace are delivered as WM_CHAR after translation.
+            match vk {
+                VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_HOME | VK_END => {
+                    if let (Some(g), Some(cat)) = (self.edit_geo.as_ref(), self.make_editor_vm().catalog) {
+                        if let Some(cg) = g.catalog.as_ref() {
+                            let delta = match vk { VK_UP => -CATALOG_MODEL_H, VK_DOWN => CATALOG_MODEL_H, VK_PRIOR => -cg.viewport.h, VK_NEXT => cg.viewport.h, VK_HOME => -cg.max_scroll, _ => cg.max_scroll };
+                            let _ = cat;
+                            if let Some(st) = self.catalog.as_mut() { st.scroll = (cg.scroll + delta).clamp(0.0, cg.max_scroll); }
+                            self.invalidate();
+                        }
+                    }
+                    return true;
+                }
+                VK_RETURN => return true,
+                _ => return false,
+            }
         }
         match vk {
             VK_PRIOR | VK_NEXT | VK_HOME | VK_END => self.page_key(vk),
@@ -3737,11 +4484,13 @@ impl UiState {
         match id {
             TIMER_CHECK_ID => self.poll_check(),
             TIMER_FETCH_ID => self.poll_fetch(),
+            TIMER_UPDATE_ID => self.poll_update(),
             TIMER_COPY_ID => {
                 unsafe {
                     KillTimer(self.hwnd, TIMER_COPY_ID);
                 }
                 self.copied = false;
+                self.hero_copied = None;
                 self.invalidate();
             }
             TIMER_TOAST_ID => {
@@ -3757,9 +4506,20 @@ impl UiState {
                 }
             }
             TIMER_ANIM_ID => {
-                if self.check.is_some() || self.fetch.is_some() {
+                if self.check.is_some() || self.fetch.is_some() || self.update_in_flight.is_some() {
                     self.spin_angle = (self.spin_angle + 21.0) % 360.0;
-                    self.invalidate();
+                    // An update check spins on the Settings dialog only. Reuse the dimmed page;
+                    // main-page/editor spinners can change arbitrary content, so rebuild those.
+                    if self.settings_retained_active()
+                        && self.check.is_none()
+                        && self.fetch.is_none()
+                        && self.apply_in_flight.is_none()
+                        && self.update_in_flight.is_some()
+                    {
+                        self.invalidate_overlay_only();
+                    } else {
+                        self.invalidate();
+                    }
                 } else {
                     self.update_anim_timer();
                 }
@@ -3767,6 +4527,123 @@ impl UiState {
             TIMER_APPLY_ID => self.poll_apply(),
             _ => {}
         }
+    }
+
+    fn canvas_matches(c: &Canvas, cw: i32, ch: i32, scale: f32) -> bool {
+        c.device_size() == (cw.max(1), ch.max(1)) && (c.scale() - scale).abs() < 1e-6
+    }
+
+    /// Static lower layer for Settings: the main page with neutral pointer state, optional
+    /// toast, then the modal scrim. It is independent of hover/busy spinner ticks in Settings.
+    fn render_dimmed_page(&mut self, c: &mut Canvas) {
+        let (w, h) = c.logical_size();
+        self.client_w = w;
+        self.client_h = h;
+        self.compute_geometries();
+        c.clear(BG);
+        if w < 50.0 || h < 50.0 {
+            return;
+        }
+        let saved_hover = self.hover.take();
+        let saved_pressed = self.pressed.take();
+        let saved_toast_hover = std::mem::replace(&mut self.toast_hover_close, false);
+        if self.page == PAGE_MAIN {
+            let vm = self.make_main_vm();
+            if let Some(g) = self.main_geo.clone() {
+                view_main::paint_main(c, &vm, &g);
+            }
+        }
+        if let Some(t) = self.toast.as_ref() {
+            let (tr, close) = self.toast_rects_for(&t.vm);
+            view_overlay::paint_toast(c, &t.vm, tr, close, false);
+        }
+        view_overlay::paint_modal_dim(c, w, h);
+        self.hover = saved_hover;
+        self.pressed = saved_pressed;
+        self.toast_hover_close = saved_toast_hover;
+    }
+
+    /// Settings dialog and its language popup above an already dimmed base. No scrim/page.
+    fn paint_settings_overlay(&mut self, c: &mut Canvas) {
+        let (w, h) = c.logical_size();
+        let vm = self.make_settings_vm();
+        let g = settings_layout(w, h);
+        view_settings::paint_settings_surface(c, &vm, &g);
+        if self.lang_menu_open {
+            if let Some(menu) = self.lang_menu_layout() {
+                let hover = match self.hover { Some(Hit::LanguageItem(i)) => Some(i), _ => None };
+                view_caption::paint_language_menu(c, &menu, i18n::current_lang(), hover, Some(self.lang_menu_focus));
+            }
+        }
+    }
+
+    /// Settings frame fast path. Full invalidations rebuild a neutral baseline and keep it;
+    /// pointer-only moves restore just the old/new hover rectangles from that baseline and
+    /// repaint those clips with the live hover/pressed state. Rounded corners, ClearType and
+    /// all other pixels still come from the same painters — no alternate UI renderer exists.
+    fn paint_settings_retained(&mut self, hdc: HDC, cw: i32, ch: i32) {
+        let scale = self.scale;
+        let mut frame = match self.frame_surface.take() {
+            Some(c) if Self::canvas_matches(&c, cw, ch, scale) => c,
+            _ => Canvas::new(cw, ch, scale),
+        };
+        if self.settings_backdrop.as_ref().is_some_and(|c| !Self::canvas_matches(c, cw, ch, scale)) {
+            self.settings_backdrop = None;
+            self.page_backdrop_dirty = true;
+        }
+        if self.settings_baseline.as_ref().is_some_and(|c| !Self::canvas_matches(c, cw, ch, scale)) {
+            self.settings_baseline = None;
+            self.settings_retained = false;
+        }
+        let rebuild = self.repaint_full || !self.settings_retained || self.settings_baseline.is_none();
+        if rebuild {
+            if self.page_backdrop_dirty || self.settings_backdrop.is_none() {
+                let mut backdrop = self.settings_backdrop.take().unwrap_or_else(|| Canvas::new(cw, ch, scale));
+                self.render_dimmed_page(&mut backdrop);
+                self.settings_backdrop = Some(backdrop);
+                self.page_backdrop_dirty = false;
+            }
+            if let Some(backdrop) = self.settings_backdrop.as_ref() {
+                frame.copy_all_from(backdrop);
+            }
+            // Render neutral hover into the same compositor. The baseline deliberately omits
+            // hover so restoring an old region never resurrects its highlight.
+            let actual_hover = self.hover.take();
+            self.paint_settings_overlay(&mut frame);
+            self.hover = actual_hover;
+            match self.settings_baseline.as_mut() {
+                Some(base) => base.copy_all_from(&frame),
+                None => {
+                    let mut base = Canvas::new(cw, ch, scale);
+                    base.copy_all_from(&frame);
+                    self.settings_baseline = Some(base);
+                }
+            }
+            self.settings_retained = true;
+            self.repaint_full = false;
+            self.pending_damage.clear();
+            // A full rebuild can be triggered while the pointer is already over a control
+            // (click, focus change, animation tick). Paint that live hover over the neutral base.
+            if let Some(r) = self.settings_hover_damage(self.hover) {
+                self.pending_damage.push(r);
+            }
+        }
+        if !self.pending_damage.is_empty() {
+            let damage = std::mem::take(&mut self.pending_damage);
+            if let Some(base) = self.settings_baseline.as_ref() {
+                for &r in &damage {
+                    frame.copy_rect_from(base, r);
+                }
+            }
+            for &r in &damage {
+                frame.push_clip(r);
+                self.paint_settings_overlay(&mut frame);
+                frame.pop_clip();
+            }
+        }
+        self.sync_children();
+        frame.present(hdc);
+        self.frame_surface = Some(frame);
     }
 
     fn paint(&mut self, hdc: HDC) {
@@ -3779,9 +4656,24 @@ impl UiState {
         if cw < 1 || ch < 1 {
             return;
         }
-        let mut c = Canvas::new(cw, ch, self.scale);
+        if self.settings_retained_active() {
+            self.paint_settings_retained(hdc, cw, ch);
+            return;
+        }
+        let mut c = match self.frame_surface.take() {
+            Some(c) if Self::canvas_matches(&c, cw, ch, self.scale) => c,
+            _ => Canvas::new(cw, ch, self.scale),
+        };
         self.render_frame(&mut c);
         c.present(hdc);
+        self.frame_surface = Some(c);
+        self.repaint_full = false;
+        self.pending_damage.clear();
+        self.settings_retained = false;
+        if !self.settings_open {
+            self.settings_backdrop = None;
+            self.settings_baseline = None;
+        }
     }
 }
 
@@ -3798,6 +4690,10 @@ impl Drop for UiState {
             if let Some(j) = inf.join {
                 let _ = j.join();
             }
+        }
+        if let Some(inf) = self.update_in_flight.take() {
+            inf.cancel.store(true, Ordering::SeqCst);
+            if let Some(j) = inf.join { let _ = j.join(); }
         }
         // 应用一旦开始就不可安全取消（可能正在原子写入配置）：退出时等后台线程完成，
         // 确保设置文件/写前日志的收尾结束再结束进程；已经 join 过的成功态这里为空操作。
@@ -3873,6 +4769,19 @@ fn describe_auth(auth_token: Option<&str>, api_key: Option<&str>) -> String {
             &[("token", mask_key(tok).as_str()), ("key", mask_key(key).as_str())],
         ),
         (None, None) => i18n::t("value.unset").to_string(),
+    }
+}
+
+/// The raw credential Claude would use: token takes precedence when both are present.
+fn detected_auth_value<'a>(auth_token: Option<&'a str>, api_key: Option<&'a str>) -> Option<&'a str> {
+    auth_token.filter(|s| !s.is_empty()).or_else(|| api_key.filter(|s| !s.is_empty()))
+}
+
+fn display_auth_value(token: Option<&str>, api_key: Option<&str>, mask_keys: bool) -> String {
+    match detected_auth_value(token, api_key) {
+        Some(v) if mask_keys => mask_key(v),
+        Some(v) => v.to_string(),
+        None => t("value.unset").to_string(),
     }
 }
 
@@ -4510,6 +5419,16 @@ unsafe extern "system" fn wnd_proc(
             state.on_mouse_move(x, y);
             0
         }
+        WM_RBUTTONDOWN => {
+            // Menu opens on button release; swallow the default non-client context beep.
+            if state.page == PAGE_MAIN && state.test_result.is_none() && !state.settings_open { state.ctx_menu = None; state.hover = None; state.invalidate(); }
+            0
+        }
+        WM_RBUTTONUP => {
+            let (x, y) = state.logical_pos(lparam);
+            state.on_rbutton_up(x, y);
+            0
+        }
         WM_LBUTTONDOWN => {
             let (x, y) = state.logical_pos(lparam);
             state.on_lbutton_down(x, y);
@@ -4551,6 +5470,9 @@ unsafe extern "system" fn wnd_proc(
                 return 1;
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CHAR => {
+            if state.on_catalog_char(wparam as u32) { 0 } else { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as usize;
@@ -4626,6 +5548,7 @@ unsafe extern "system" fn wnd_proc(
                     TIMER_TOAST_ID,
                     TIMER_ANIM_ID,
                     TIMER_APPLY_ID,
+                    TIMER_UPDATE_ID,
                 ] {
                     KillTimer(hwnd, id);
                 }
@@ -4662,6 +5585,9 @@ pub fn run_ui() -> Result<(), String> {
         let hinst = GetModuleHandleW(null());
         let (small_icon, big_icon) = register_window_class(hinst);
         let mut state = UiState::new(service, scale);
+        let prefs = i18n::UiPrefs::load(&i18n::prefs_path_for_vault(state.service.vault_path()));
+        state.mask_keys = prefs.mask_keys;
+        state.autostart_default_applied = prefs.autostart_default_applied;
         state.hinst = hinst;
         let ptr: *mut UiState = Box::into_raw(Box::new(state));
         STATE.store(ptr, Ordering::SeqCst);
@@ -5633,4 +6559,263 @@ mod tests {
             assert!(manual);
         }
     }
+    #[test]
+    fn default_autostart_action_enables_once_but_respects_windows_disabled_state() {
+        let st = |registered, enabled, disabled_by_user, approval_present| autostart::StartupStatus { registered, enabled, disabled_by_user, approval_present, command: None };
+        assert_eq!(default_autostart_action(true, Some(&st(false, false, false, false))), DefaultAutostart::AlreadyHandled);
+        assert_eq!(default_autostart_action(false, None), DefaultAutostart::RetryLater);
+        assert_eq!(default_autostart_action(false, Some(&st(false, false, false, false))), DefaultAutostart::Enable);
+        assert_eq!(default_autostart_action(false, Some(&st(true, true, false, false))), DefaultAutostart::Preserve);
+        // Task Manager / Startup settings may keep the Run value but mark StartupApproved disabled.
+        assert_eq!(default_autostart_action(false, Some(&st(true, false, true, true))), DefaultAutostart::Preserve);
+        assert_eq!(default_autostart_action(false, Some(&st(false, false, true, true))), DefaultAutostart::Preserve, "explicit OS approval must never be overridden");
+    }
+
+    #[test]
+    fn mask_preference_changes_only_display_and_copy_values_stay_raw() {
+        let raw_tok = "fake-test-token-not-real-0123456789";
+        let raw_key = "fake-api-key-not-real-9876543210";
+        assert_eq!(detected_auth_value(Some(raw_tok), Some(raw_key)), Some(raw_tok));
+        assert_eq!(detected_auth_value(Some(""), Some(raw_key)), Some(raw_key));
+        assert_eq!(detected_auth_value(None, None), None);
+        let masked = display_auth_value(Some(raw_tok), None, true);
+        assert_eq!(masked, mask_key(raw_tok));
+        assert!(!masked.contains(raw_tok));
+        for legacy in ["ANTHROPIC_AUTH_TOKEN =", "ANTHROPIC_API_KEY ="] { assert!(!masked.contains(legacy)); }
+        assert_eq!(display_auth_value(Some(raw_tok), None, false), raw_tok);
+        assert_eq!(display_auth_value(None, Some(raw_key), true), mask_key(raw_key));
+        assert_eq!(display_auth_value(None, Some(raw_key), false), raw_key);
+        assert_eq!(display_auth_value(None, None, false), t("value.unset"));
+
+        use std::fs;
+        use std::sync::atomic::AtomicU64;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("claude-switch-ui-mask-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("settings.json"), r#"{"env":{}}"#).unwrap();
+        let mut svc = AppService::with_paths(dir.join("settings.json"), dir.join("state.dat")).unwrap();
+        let pid = svc.save_provider(None, ProviderDraft { name: "Fake provider".into(), base_url: "https://api.example.test".into(), models_url: String::new(), auth: AuthMode::Bearer, api_key: raw_key.into(), models: vec!["fake-model".into()] }).unwrap();
+        let mut st = UiState::new(svc, 1.0);
+        st.insp = insp_fixture(Some(DetectedConfig { base_url: Some("https://api.example.test/".into()), auth_token: Some(raw_tok.into()), ..detected_fixture(None, None, "fake-model") }));
+        st.selected_provider = Some(pid);
+        st.selected_model = Some("fake-model".into());
+        st.mask_keys = true;
+        let vm = st.make_main_vm();
+        assert_eq!(vm.hero.auth_text, mask_key(raw_tok));
+        assert_eq!(detected_auth_value(st.insp.detected.as_ref().unwrap().auth_token.as_deref(), None), Some(raw_tok), "copy source stays the complete underlying credential");
+        assert_eq!(vm.details.as_ref().unwrap().masked_key, mask_key(raw_key));
+        assert!(vm.hero.can_copy_key && vm.hero.can_copy_base);
+        st.mask_keys = false;
+        let vm = st.make_main_vm();
+        assert_eq!(vm.hero.auth_text, raw_tok);
+        assert_eq!(vm.details.as_ref().unwrap().masked_key, raw_key);
+        assert_eq!(vm.hero.base_url, "https://api.example.test/");
+        drop(st);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_wheel_scrolls_only_the_structured_viewport_and_clamps() {
+        use std::fs;
+        use std::sync::atomic::AtomicU64;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("claude-switch-ui-wheel-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("settings.json"), r#"{"env":{}}"#).unwrap();
+        let svc = AppService::with_paths(dir.join("settings.json"), dir.join("state.dat")).unwrap();
+        let mut st = UiState::new(svc, 2.0);
+        st.client_w = 1252.0;
+        st.client_h = 920.0;
+        st.page = PAGE_EDIT;
+        let models: Vec<String> = (0..40)
+            .map(|i| match i % 4 {
+                0 => format!("claude-test-{i:02}"),
+                1 => format!("gpt-test-{i:02}"),
+                2 => format!("qwen3-test-{i:02}"),
+                _ => format!("acme/opaque-{i:02}"),
+            })
+            .collect();
+        st.catalog = Some(CatalogState {
+            selected: models.iter().cloned().collect(),
+            fetched: models,
+            ..Default::default()
+        });
+        st.compute_geometries();
+        let area = st.edit_geo.as_ref().unwrap().catalog.as_ref().unwrap().viewport;
+        let (x, y) = (area.cx(), area.cy());
+        assert!(st.edit_geo.as_ref().unwrap().catalog.as_ref().unwrap().max_scroll > 300.0);
+        assert!(st.edit_geo.as_ref().unwrap().models.contains(599.0, 521.0), "default 1252x920 catalog field: {:?}", st.edit_geo.as_ref().unwrap().models);
+        st.on_wheel(599.0, 521.0, -120);
+        let one_notch = st.catalog.as_ref().unwrap().scroll;
+        assert!((one_notch - CATALOG_MODEL_H * 3.0).abs() < 0.01, "one wheel notch moves three rows, got {one_notch}");
+        assert_eq!(st.edit_geo.as_ref().unwrap().catalog.as_ref().unwrap().scroll, one_notch);
+        assert_eq!(st.edit_scroll, 0.0, "wheel inside the catalog never scrolls the whole editor");
+        st.on_wheel(x, y, 120);
+        assert!(st.catalog.as_ref().unwrap().scroll.abs() < 0.01);
+        st.on_wheel(x, y, -120 * 100);
+        let max_scroll = st.edit_geo.as_ref().unwrap().catalog.as_ref().unwrap().max_scroll;
+        assert!((st.catalog.as_ref().unwrap().scroll - max_scroll).abs() < 0.01);
+        st.on_wheel(x, y, 120 * 100);
+        assert!(st.catalog.as_ref().unwrap().scroll.abs() < 0.01);
+        // The groups include the numeric version family, not a catch-all for qwen3.
+        let names: Vec<String> = st.make_catalog_vm().unwrap().groups.into_iter().map(|g| g.name).collect();
+        assert!(names.iter().any(|n| n == "Qwen"));
+        let qwen = st.make_catalog_vm().unwrap().groups.into_iter().find(|g| g.name == "Qwen").unwrap();
+        assert_eq!(qwen.models.len(), 10);
+        drop(st);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deselect_all_clears_every_model_but_keeps_the_fetched_catalog_available() {
+        use std::fs;
+        use std::sync::atomic::AtomicU64;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("claude-switch-ui-deselect-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("settings.json"), r#"{"env":{}}"#).unwrap();
+        let svc = AppService::with_paths(dir.join("settings.json"), dir.join("state.dat")).unwrap();
+        let mut st = UiState::new(svc, 1.0);
+        st.client_w = 1252.0;
+        st.client_h = 920.0;
+        st.page = PAGE_EDIT;
+        st.editing_id = None;
+        let fetched: Vec<String> = (0..36).map(|i| format!("fixture-model-{i:02}")).collect();
+        let selected: HashSet<String> = fetched.iter().filter(|id| id.ends_with('0') || id.ends_with('7')).cloned().collect();
+        assert_eq!(selected.len(), 7);
+        st.catalog = Some(CatalogState {
+            selected,
+            fetched: fetched.clone(),
+            extras: vec!["manual/kept-as-unchecked-extra".into()],
+            query: "fixture".into(),
+            scroll: 42.0,
+            ..Default::default()
+        });
+        st.focus = Some(Focus::CatalogDeselectAll);
+        st.fetch_status = "Fetched 36 models.".into();
+        st.compute_geometries();
+        let g = st.edit_geo.as_ref().unwrap();
+        let btn = g.catalog_deselect_btn.expect("visible while all/part of the list is selected");
+        let evm = st.make_editor_vm();
+        assert_eq!(evm.catalog.as_ref().unwrap().selected, 7);
+        assert!(g.hit(btn.cx(), btn.cy(), &evm) == Some(Hit::CatalogDeselectAll));
+        assert_eq!(st.catalog_lines().len(), 7);
+
+        st.deselect_all_catalog_models();
+
+        let catalog = st.catalog.as_ref().unwrap();
+        assert!(catalog.selected.is_empty(), "filtered/hidden checked ids are cleared too");
+        assert_eq!(catalog.fetched, fetched, "no fetched row is discarded");
+        assert_eq!(catalog.extras.len(), 1);
+        assert_eq!(catalog.query, "fixture", "search text is preserved");
+        assert!(st.catalog_lines().is_empty());
+        assert_eq!(st.fetch_status, "Fetched 36 models.", "fetch result stays visible; no save lecture is added");
+        assert_eq!(st.focus, Some(Focus::CatalogSearch), "disabled control hands keyboard focus back to the catalog");
+        let evm = st.make_editor_vm();
+        let cvm = evm.catalog.as_ref().unwrap();
+        assert_eq!((cvm.selected, cvm.total), (0, 36), "rows remain visible and unchecked");
+        let g = st.edit_geo.as_ref().unwrap();
+        let btn = g.catalog_deselect_btn.expect("button stays in place when nothing is selected");
+        assert_eq!(g.hit(btn.cx(), btn.cy(), &evm), None, "nothing-selected button is disabled");
+        // Idempotent second invocation cannot change anything.
+        st.deselect_all_catalog_models();
+        assert!(st.catalog.as_ref().unwrap().selected.is_empty());
+        assert!(st.editor_tab_list().iter().all(|t| *t != TabItem::SelfDrawn(Focus::CatalogDeselectAll)));
+
+        // Re-checking one row works after clearing; enabling state gates the action while busy.
+        st.catalog.as_mut().unwrap().selected.insert(fetched[3].clone());
+        st.focus = Some(Focus::CatalogDeselectAll);
+        assert!(st.editor_tab_list().iter().any(|t| *t == TabItem::SelfDrawn(Focus::CatalogDeselectAll)));
+        st.fetch_status.clear(); // native model EDIT handle is null in this headless fixture; reset status separately
+        drop(st);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn settings_test_state(scale: f32) -> (UiState, PathBuf) {
+        use std::fs;
+        use std::sync::atomic::AtomicU64;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("claude-switch-ui-settings-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("settings.json"), r#"{"env":{}}"#).unwrap();
+        let svc = AppService::with_paths(dir.join("settings.json"), dir.join("state.dat")).unwrap();
+        let mut st = UiState::new(svc, scale);
+        st.client_w = 1252.0;
+        st.client_h = 920.0;
+        st.page = PAGE_MAIN;
+        st.settings_open = true;
+        // Match the live registry snapshot so moving onto autostart is a pure hover change.
+        st.autostart_on = autostart::status().map(|s| s.enabled).unwrap_or(false);
+        (st, dir)
+    }
+
+    /// The retained Settings compositor must be pixel-identical to a normal full repaint:
+    /// neutral open, every hover target, every language-list row, pressed row, closing, and
+    /// an overlay-only animation rebuild. It also proves hover moves never trigger a full paint.
+    #[test]
+    fn retained_settings_compositing_matches_full_repaint_for_hover_press_and_menu() {
+        let (mut st, dir) = settings_test_state(1.25);
+        let (cw, ch) = (1565, 1150);
+        st.mask_keys = false;
+        st.focus = Some(Focus::Settings);
+        let check = |st: &mut UiState, label: &str| {
+            let mut reference = Canvas::new(cw, ch, st.scale);
+            st.render_frame(&mut reference);
+            unsafe { windows_sys::Win32::Graphics::Gdi::GdiFlush(); }
+            let actual = st.frame_surface.as_ref().expect("retained frame").pixels();
+            let expected = reference.pixels();
+            let first = actual.iter().zip(expected).enumerate().find(|(_,(a,b))| a != b).map(|(i, _)| (i % cw as usize, i / cw as usize));
+            assert!(first.is_none(), "{label}: retained pixels differ from full repaint, first device pixel {first:?}");
+        };
+        st.paint_settings_retained(null_mut(), cw, ch);
+        assert!(!st.repaint_full && st.settings_retained && !st.page_backdrop_dirty);
+        check(&mut st, "initial neutral");
+        let g = settings_layout(1252.0, 920.0);
+        for (name, r) in [("language", g.language_select), ("autostart", g.autostart_toggle), ("mask", g.mask_toggle), ("update", g.update_btn), ("done", g.done_btn), ("close", g.close_btn)] {
+            st.on_mouse_move(r.cx(), r.cy());
+            assert!(!st.repaint_full, "{name}: hover must not request a full-page rebuild");
+            assert!(!st.pending_damage.is_empty(), "{name}: hover must damage its own region");
+            assert!(st.pending_damage.iter().all(|d| d.w < 240.0 && d.h < 130.0), "{name}: damage must stay local");
+            st.paint_settings_retained(null_mut(), cw, ch);
+            check(&mut st, name);
+        }
+        st.on_mouse_move(g.language_select.cx(), g.language_select.cy());
+        st.open_lang_menu();
+        assert!(st.repaint_full && !st.page_backdrop_dirty, "opening the menu may only rebuild the overlay baseline");
+        st.paint_settings_retained(null_mut(), cw, ch);
+        check(&mut st, "menu open");
+        let menu = st.lang_menu_layout().unwrap();
+        for i in (0..menu.items.len()).rev() {
+            let r = menu.items[i];
+            st.on_mouse_move(r.x + r.w / 2.0, r.y + r.h / 2.0);
+            assert!(!st.repaint_full && !st.pending_damage.is_empty(), "menu item {i}: highlight must be a local delta");
+            st.paint_settings_retained(null_mut(), cw, ch);
+            check(&mut st, &format!("menu item {i}"));
+        }
+        st.on_mouse_move(2.0, 2.0);
+        assert!(!st.repaint_full && !st.pending_damage.is_empty());
+        st.paint_settings_retained(null_mut(), cw, ch);
+        check(&mut st, "outside menu");
+        // Pressed state and timer-driven full overlay rebuild must agree with a normal paint too.
+        st.on_lbutton_down(2.0, 2.0);
+        st.paint_settings_retained(null_mut(), cw, ch);
+        check(&mut st, "menu closed");
+        st.open_lang_menu();
+        st.on_lbutton_down(menu.items[2].x + menu.items[2].w / 2.0, menu.items[2].y + menu.items[2].h / 2.0);
+        st.paint_settings_retained(null_mut(), cw, ch);
+        check(&mut st, "menu item pressed");
+        st.update_in_flight = None;
+        st.invalidate_overlay_only();
+        st.spin_angle = 63.0;
+        st.paint_settings_retained(null_mut(), cw, ch);
+        check(&mut st, "overlay-only rebuild");
+        assert!(!st.page_backdrop_dirty);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }
