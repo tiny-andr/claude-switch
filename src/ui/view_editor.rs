@@ -172,10 +172,14 @@ fn paint_card_shadow(c: &mut Canvas, card: Rect) {
             continue;
         }
         let rad = (CARD_RADIUS - inset * 0.5).max(6.0).min(w * 0.5 - 0.01).max(0.0);
-        let top = card.bottom() - rad;
+        let bottom = card.bottom() + dy;
+        // 保留旧窄带的实际可见半径 min(rad,(rad+dy)/2)；带高取 2E·r（+极小余量吸收 f32 舍入），
+        // 使底缘与卡片本体同为连续曲率圆角。多出的高度位于卡片下方、不可见。
+        let visible_r = rad.min((rad + dy) * 0.5).min(w * 0.5);
+        let band_h = (2.0 * super::paint::continuous_corner_reach(visible_r) + 0.01).max(1.0);
         c.fill_round_rect(
-            Rect::new(card.x + inset, top, w, (card.bottom() + dy - top).max(1.0)),
-            rad,
+            Rect::new(card.x + inset, bottom - band_h, w, band_h),
+            visible_r,
             argb(alpha, FG),
         );
     }

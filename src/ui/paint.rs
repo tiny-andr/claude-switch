@@ -11,8 +11,13 @@
 //! - 矢量图形不再交给 GDI+：GDI+ 的 AntiAlias 只有约 32 级覆盖率，且在圆弧切线附近系统性
 //!   低估覆盖率并出现非单调的“毛刺”，圆角矩形/圆/胶囊在所有 DPI 下都显得毛糙。
 //!   现在所有矢量 API 走本文件内的 CPU 解析覆盖率光栅化器（像素方格与形状的精确相交面积，
-//!   8 位量化后按 `alpha × coverage` 混合），圆角矩形与椭圆的曲线用矢高 ≤ 0.01 设备像素的
-//!   自适应折线逼近；圆角裁剪在矢量侧也有同样的连续覆盖率。文字仍由 GDI ClearType 绘制。
+//!   8 位量化后按 `alpha × coverage` 混合），曲线用偏差 ≤ 0.01 设备像素的自适应折线逼近；
+//!   圆角裁剪在矢量侧也有同样的连续覆盖率。文字仍由 GDI ClearType 绘制。
+//! - **圆角默认是 Apple 风格的连续曲率轮廓**（`CornerStyle::Continuous`，参数与依据见
+//!   `research/apple-continuous-corners-research-report.md` §4.2）：直边以零曲率接入被拉长的
+//!   肩部，中段略紧于同半径圆弧，再对称切出；每个角是三段三次贝塞尔，沿相邻边占据 `E·r`
+//!   （`E=1.528665`），不再是四分之一圆弧。只有矩形两边都不短于 `2E·r` 时才采用；胶囊、药丸、
+//!   大圆角小按钮等紧几何自动退回同半径圆弧，不会变形。需要严格圆弧时用 `*_styled(..., Circular)`。
 //! - 文字用 GDI（`CreateFontW` / `SelectObject` / `SetTextColor` / `SetBkMode(TRANSPARENT)` /
 //!   `DrawTextW` / `GetTextExtentPoint32W`），ClearType 抗锯齿。字体缓存建议 thread_local HashMap。
 //!   字体族：Display → "Georgia"，Body → "Microsoft YaHei UI"，Mono → "Consolas"。
@@ -23,6 +28,8 @@
 //!   DT_SINGLELINE、DT_NOPREFIX、DT_END_ELLIPSIS）。绘制前用 `SaveDC`/`RestoreDC` 或 SetTextAlign 复位；
 //!   DrawTextW 会修改 rect，注意传局部副本。
 //! - `fill_round_rect` / `stroke_round_rect` 半径 clamp 到 min(w,h)/2；w 或 h <= 0 直接返回。
+//!   内描边的内孔与外轮廓共用同一种已解析的轮廓风格；`push_round_clip` 的矢量掩码与同参数
+//!   填充逐像素同形（GDI HRGN 仅用于约束文字，仍是系统圆弧近似）。
 //! - 路径绘制（polyline / line）线帽与连接均为圆角，图标依赖这一点。`polyline` 的 points 为逻辑坐标，
 //!   少于 2 个点直接返回。
 //! - `push_clip`/`push_round_clip`/`pop_clip` 必须支持嵌套（矢量侧 ClipState + GDI SaveDC）。
@@ -32,7 +39,8 @@
 //! - `Canvas` 需要在 Drop 时释放 HDC/HBITMAP 等 GDI 对象，不能泄漏 GDI 句柄。
 //!
 //! ## 实现补充
-//! - 实心矢量填充：多边形轮廓（圆角矩形四角/圆/椭圆按自适应弧长细分）送入解析覆盖率光栅化器。
+//! - 实心矢量填充：多边形轮廓（圆角矩形四角/圆/椭圆按自适应细分）送入解析覆盖率光栅化器。
+//!   圆弧按矢高、连续曲率圆角的三次贝塞尔按设备空间控制点-弦偏差自适应折线化。
 //!   每条有向边在扫过的像素行内解析积分“边右侧的面积”，逐列前缀求和得到像素方格的精确覆盖面积；
 //!   非零环绕语义（内轮廓反向即可做外减内，用于内描边/圆环）。结果逐像素乘颜色 alpha 并混入 DIB。
 //! - 细线/折线描边：按“到折线的距离 ≤ 线宽一半”的圆帽圆连接定义，用解析距离场覆盖率抗锯齿。
@@ -240,8 +248,94 @@ impl Drop for ClipRegion {
 /// 设备坐标点（f64 中间精度，避免大画布上边界积分损失）。
 type Pt = (f64, f64);
 
-/// 圆弧内接折线允许的最大矢高（设备像素）。面积误差远小于 1/255 覆盖级。
+/// 圆弧/贝塞尔曲线折线化允许的最大偏差（设备像素）。面积误差远小于 1/255 覆盖级。
 const CURVE_TOLERANCE_PX: f64 = 0.01;
+
+// ---------------------------------------------------------------------------
+// 连续曲率圆角（Apple 风格）的公开重建参数
+//
+// 依据 `research/apple-continuous-corners-research-report.md` §4.2：每个角由三段三次贝塞尔
+// 组成，控制点按半径归一化。以右上角为例，原点在尖角，u 向左、v 向下，顺时针行进：
+//   S1 肩部：(E,0) (A,0) (B,0) → (D,I)
+//   S2 中段：(D,I) (Q,N) (N,Q) → (I,D)
+//   S3 收尾：(I,D) (0,B) (0,A) → (0,E)
+// 起止两段的前三个控制点共线，所以直边以零曲率切入/切出；沿每条邻边占据 `E·r`。
+// 这是对公开导出路径的数值重建，不是 Apple 私有实现；公开常量在内部接合处存在约
+// 2.45° 的切线小台阶，因此文档称其为“连续曲率”样式而不是严格的 G² 证明。
+// ---------------------------------------------------------------------------
+
+/// 连续圆角沿相邻直边的最远切点距离：`E·r`。
+pub const CONTINUOUS_CORNER_REACH: f64 = 1.528665;
+/// 控制点轴向坐标：S1 靠近起点的控制点 A 与到达端点的控制点 B。
+const CONTINUOUS_AXIS_A: f64 = 1.08849296;
+const CONTINUOUS_AXIS_B: f64 = 0.86840694;
+/// S1/S3 的大/小离轴端点坐标 D、I，以及 S2 的大/小中段控制坐标 Q、N。
+const CONTINUOUS_OUTER_D: f64 = 0.63149379;
+const CONTINUOUS_INNER_I: f64 = 0.07491139;
+const CONTINUOUS_MID_SMALL_N: f64 = 0.16905956;
+const CONTINUOUS_MID_LARGE_Q: f64 = 0.37282383;
+
+/// 右上角的归一化三次贝塞尔控制点（单位为半径 r；坐标系与符号见上）。
+const CONTINUOUS_CORNER_CUBICS: [[(f64, f64); 4]; 3] = [
+    [
+        (CONTINUOUS_CORNER_REACH, 0.0),
+        (CONTINUOUS_AXIS_A, 0.0),
+        (CONTINUOUS_AXIS_B, 0.0),
+        (CONTINUOUS_OUTER_D, CONTINUOUS_INNER_I),
+    ],
+    [
+        (CONTINUOUS_OUTER_D, CONTINUOUS_INNER_I),
+        (CONTINUOUS_MID_LARGE_Q, CONTINUOUS_MID_SMALL_N),
+        (CONTINUOUS_MID_SMALL_N, CONTINUOUS_MID_LARGE_Q),
+        (CONTINUOUS_INNER_I, CONTINUOUS_OUTER_D),
+    ],
+    [
+        (CONTINUOUS_INNER_I, CONTINUOUS_OUTER_D),
+        (0.0, CONTINUOUS_AXIS_B),
+        (0.0, CONTINUOUS_AXIS_A),
+        (0.0, CONTINUOUS_CORNER_REACH),
+    ],
+];
+
+/// 将公开常量换算成逻辑/设备像素后的切点距离 `E·r`，供需要为圆角留白的调用方
+/// （例如只画卡片底缘的柔和阴影带）复用，避免各自复制常量。
+pub fn continuous_corner_reach(radius: f32) -> f32 {
+    if !radius.is_finite() || radius <= 0.0 {
+        return 0.0;
+    }
+    (radius as f64 * CONTINUOUS_CORNER_REACH) as f32
+}
+
+/// 圆角矩形的轮廓风格。默认的 `fill_round_rect` / `stroke_round_rect` / `push_round_clip`
+/// 使用 [`CornerStyle::Continuous`]；需要与旧版逐像素一致的圆弧时才显式选择 `Circular`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CornerStyle {
+    /// 四分之一圆弧 + 直边（CSS `border-radius` 的经典圆角）。
+    Circular,
+    /// Apple 风格连续曲率：直边以零曲率接入拉长的肩部，中段保持略紧于同半径圆弧的曲率，
+    /// 再对称切出。仅当矩形两边都不短于 `2·E·r` 时采用；更紧的几何（胶囊、药丸、
+    /// 大圆角小控件）自动退回同半径 [`CornerStyle::Circular`]，不会变形或自交。
+    Continuous,
+}
+
+/// 给定请求样式与已 clamp 的半径，决定实际可用的轮廓。
+/// 连续样式要求两条边都容得下两个 `E·r` 的转角，中间才留有非负长度的直边。
+fn effective_corner_style(style: CornerStyle, w: f64, h: f64, radius: f64) -> CornerStyle {
+    match style {
+        CornerStyle::Circular => CornerStyle::Circular,
+        CornerStyle::Continuous => {
+            if radius <= 0.0001 || !(w > 0.0) || !(h > 0.0) {
+                return CornerStyle::Circular;
+            }
+            let span = 2.0 * CONTINUOUS_CORNER_REACH * radius;
+            if w + 1e-9 >= span && h + 1e-9 >= span {
+                CornerStyle::Continuous
+            } else {
+                CornerStyle::Circular
+            }
+        }
+    }
+}
 
 /// 8 位逐通道混合权重分母：alpha(0..=255) × coverage(0..=255)。
 const BLEND_DENOM: u32 = 255 * 255;
@@ -362,14 +456,12 @@ fn append_arc(pts: &mut Vec<Pt>, cx: f64, cy: f64, rx: f64, ry: f64, start: f64,
     }
 }
 
-/// 设备坐标下的顺时针圆角矩形轮廓；半径 clamp 到 `min(w,h)/2`。
-fn rounded_rect_polygon(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Vec<Pt> {
-    let (x, y, w, h) = (x as f64, y as f64, w as f64, h as f64);
+/// 设备坐标下的顺时针圆弧圆角矩形轮廓（调用方已把半径 clamp 到 `min(w,h)/2`）。
+fn circular_rounded_rect_polygon(x: f64, y: f64, w: f64, h: f64, rr: f64) -> Vec<Pt> {
     let mut pts = Vec::new();
     if !(w > 0.0) || !(h > 0.0) || !w.is_finite() || !h.is_finite() || !x.is_finite() || !y.is_finite() {
         return pts;
     }
-    let rr = if radius.is_finite() { (radius as f64).max(0.0).min(w.min(h) * 0.5) } else { 0.0 };
     if rr <= 0.0001 {
         push_unique(&mut pts, x, y);
         push_unique(&mut pts, x + w, y);
@@ -389,6 +481,92 @@ fn rounded_rect_polygon(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Vec<Pt> 
     push_unique(&mut pts, x, y + rr);
     append_arc(&mut pts, x + rr, y + rr, rr, rr, PI, FRAC_PI_2, false);
     pts
+}
+
+/// 三次贝塞尔在设备坐标下相对弦 `p0→p3` 是否已足够平直：两个控制点到弦所在直线的
+/// 距离都不超过 `tol`。符号距离沿贝塞尔是控制点符号距离的加权平均，所以这也约束了
+/// 整条曲线偏离弦的幅度（矢高）。
+fn cubic_is_flat(p0: Pt, p1: Pt, p2: Pt, p3: Pt, tol: f64) -> bool {
+    let dx = p3.0 - p0.0;
+    let dy = p3.1 - p0.1;
+    let chord = dx.hypot(dy);
+    let distance = |p: Pt| -> f64 {
+        if chord < 1e-12 {
+            (p.0 - p0.0).hypot(p.1 - p0.1)
+        } else {
+            ((p.0 - p0.0) * dy - (p.1 - p0.1) * dx).abs() / chord
+        }
+    };
+    distance(p1) <= tol && distance(p2) <= tol
+}
+
+/// 在设备空间把一段三次贝塞尔自适应细分（de Casteljau 中点分割）成内接折线，
+/// 追加到 `pts`（起点须已存在）；相邻子段共享分割点，不引入重复顶点。
+fn flatten_cubic(pts: &mut Vec<Pt>, p0: Pt, p1: Pt, p2: Pt, p3: Pt, tol: f64, depth: u32) {
+    // 24 层足以把任意实际半径的曲率细节压到远低于 0.01px；也是浮点退化时的硬上限。
+    if depth >= 24 || cubic_is_flat(p0, p1, p2, p3, tol) {
+        push_unique(pts, p3.0, p3.1);
+        return;
+    }
+    let mid = |a: Pt, b: Pt| -> Pt { ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5) };
+    let q0 = mid(p0, p1);
+    let q1 = mid(p1, p2);
+    let q2 = mid(p2, p3);
+    let r0 = mid(q0, q1);
+    let r1 = mid(q1, q2);
+    let s = mid(r0, r1);
+    flatten_cubic(pts, p0, q0, r0, s, tol, depth + 1);
+    flatten_cubic(pts, s, r1, q2, p3, tol, depth + 1);
+}
+
+/// 追加一个连续曲率角。`center` 是假想的尖角，`back` 是从尖角指向前一条直边（来路）
+/// 的单位向量，`forward` 是沿后一条直边离开尖角的单位向量；二者正交。
+/// 模板坐标 `(u,v)` 映射为 `center + r·(u·back + v·forward)`，因此同一组归一化控制点
+/// 经镜像/旋转后给出四个完全同构的角。
+fn append_continuous_corner(pts: &mut Vec<Pt>, center: Pt, back: Pt, forward: Pt, r: f64) {
+    let map = |u: f64, v: f64| -> Pt {
+        (center.0 + r * (u * back.0 + v * forward.0), center.1 + r * (u * back.1 + v * forward.1))
+    };
+    for segment in CONTINUOUS_CORNER_CUBICS {
+        let p0 = map(segment[0].0, segment[0].1);
+        let p1 = map(segment[1].0, segment[1].1);
+        let p2 = map(segment[2].0, segment[2].1);
+        let p3 = map(segment[3].0, segment[3].1);
+        push_unique(pts, p0.0, p0.1);
+        flatten_cubic(pts, p0, p1, p2, p3, CURVE_TOLERANCE_PX, 0);
+    }
+}
+
+/// 设备坐标下的顺时针连续曲率圆角矩形：从右上角在顶边的切点开始，经右上、右下、左下、
+/// 左上的三段三次贝塞尔，由四条直边（其中顶边是闭合边）首尾相接。调用方保证 `r > 0`
+/// 且两条边都不短于 `2·E·r`，相邻角之间不会交叠。
+fn continuous_rounded_rect_polygon(x: f64, y: f64, w: f64, h: f64, r: f64) -> Vec<Pt> {
+    let mut pts = Vec::with_capacity(160);
+    // 顺时针：顶边向右 → 右边向下 → 底边向左 → 左边向上。
+    append_continuous_corner(&mut pts, (x + w, y), (-1.0, 0.0), (0.0, 1.0), r);
+    append_continuous_corner(&mut pts, (x + w, y + h), (0.0, -1.0), (-1.0, 0.0), r);
+    append_continuous_corner(&mut pts, (x, y + h), (1.0, 0.0), (0.0, -1.0), r);
+    append_continuous_corner(&mut pts, (x, y), (0.0, 1.0), (1.0, 0.0), r);
+    pts
+}
+
+/// 已决定风格的轮廓构造：`rr` 已 clamp，`style` 已经过 [`effective_corner_style`]。
+fn rounded_rect_polygon_resolved(x: f64, y: f64, w: f64, h: f64, rr: f64, style: CornerStyle) -> Vec<Pt> {
+    match style {
+        CornerStyle::Continuous if rr > 0.0001 => continuous_rounded_rect_polygon(x, y, w, h, rr),
+        _ => circular_rounded_rect_polygon(x, y, w, h, rr),
+    }
+}
+
+/// 设备坐标下的顺时针圆角矩形轮廓；半径 clamp 到 `min(w,h)/2`。
+/// `Continuous` 只在几何足够宽松时采用三段贝塞尔重建，否则自动退回圆弧。
+fn rounded_rect_polygon(x: f64, y: f64, w: f64, h: f64, radius: f64, style: CornerStyle) -> Vec<Pt> {
+    if !(w > 0.0) || !(h > 0.0) || !w.is_finite() || !h.is_finite() || !x.is_finite() || !y.is_finite() {
+        return Vec::new();
+    }
+    let rr = if radius.is_finite() { radius.max(0.0).min(w.min(h) * 0.5) } else { 0.0 };
+    let style = effective_corner_style(style, w, h, rr);
+    rounded_rect_polygon_resolved(x, y, w, h, rr, style)
 }
 
 /// 设备坐标下的顺时针椭圆轮廓（角度 0 在三点钟方向）。
@@ -624,13 +802,14 @@ fn rasterize_coverage<F: FnMut(i32, i32, f32)>(
     }
 }/// 将圆角裁剪并入当前矢量圆角裁剪掩码：取父掩码与当前形状覆盖率的最小值。
 /// 相同边界重复裁剪时不会出现 `c²` 的双重衰减；掩码按画布尺寸整像素存储，绘制时 O(1) 查表。
-fn build_round_clip_mask(width: i32, height: i32, parent: Option<&[u8]>, clip: VectorClip) -> Vec<u8> {
+fn build_round_clip_mask(width: i32, height: i32, parent: Option<&[u8]>, clip: VectorClip, style: CornerStyle) -> Vec<u8> {
     let mut mask = vec![0u8; (width as usize).saturating_mul(height as usize)];
     let VectorClip::RoundRect { x, y, w, h, r } = clip else {
         return mask;
     };
-    // 与直接填充共用同一解析面积光栅化器，圆角裁剪边界与填充边界具有一致的连续覆盖率。
-    let poly = rounded_rect_polygon(x as f32, y as f32, w as f32, h as f32, r as f32);
+    // 与直接填充共用同一解析面积光栅化器，圆角裁剪边界与填充边界具有一致的连续覆盖率
+    // （包括同一套连续曲率轮廓与紧几何回退策略）。
+    let poly = rounded_rect_polygon(x, y, w, h, r, style);
     if poly.len() < 3 {
         return mask;
     }
@@ -1347,7 +1526,14 @@ fn copy_device_rows(&mut self, src: &Canvas, x0: i32, y0: i32, x1: i32, y1: i32)
         }
     }
 
+    /// 圆角矩形实心填充。默认使用 [`CornerStyle::Continuous`]：几何足够宽松时为 Apple 风格
+    /// 连续曲率圆角，胶囊/药丸等紧几何自动退回同半径圆弧。
     pub fn fill_round_rect(&mut self, r: Rect, radius: f32, color: u32) {
+        self.fill_round_rect_styled(r, radius, color, CornerStyle::Continuous);
+    }
+
+    /// 与 [`Self::fill_round_rect`] 相同，但可显式指定轮廓样式。
+    pub fn fill_round_rect_styled(&mut self, r: Rect, radius: f32, color: u32, style: CornerStyle) {
         if !(r.w > 0.0) || !(r.h > 0.0) || (color >> 24) == 0 {
             return;
         }
@@ -1360,14 +1546,20 @@ fn copy_device_rows(&mut self, src: &Canvas, x0: i32, y0: i32, x1: i32, y1: i32)
         }
         let radius = if radius.is_finite() { radius.max(0.0).min(r.w.min(r.h) * 0.5) } else { 0.0 };
         let rad_dev = (radius * self.scale).min(w.min(h) * 0.5);
-        let poly = rounded_rect_polygon(x, y, w, h, rad_dev);
+        let poly = rounded_rect_polygon(x as f64, y as f64, w as f64, h as f64, rad_dev as f64, style);
         if poly.len() >= 3 {
             self.rasterize_contours_solid(&[poly], color);
         }
     }
 
     /// 描边画在矩形内侧（线宽一半内收），保证 1px 发丝线落在整像素上不糊。
+    /// 默认 [`CornerStyle::Continuous`]，外轮廓与内孔始终共用同一种已解析的轮廓风格。
     pub fn stroke_round_rect(&mut self, r: Rect, radius: f32, color: u32, width: f32) {
+        self.stroke_round_rect_styled(r, radius, color, width, CornerStyle::Continuous);
+    }
+
+    /// 与 [`Self::stroke_round_rect`] 相同，但可显式指定轮廓样式。
+    pub fn stroke_round_rect_styled(&mut self, r: Rect, radius: f32, color: u32, width: f32, style: CornerStyle) {
         if !(r.w > 0.0) || !(r.h > 0.0) || !(width > 0.0) || !width.is_finite() || (color >> 24) == 0 {
             return;
         }
@@ -1387,7 +1579,10 @@ fn copy_device_rows(&mut self, src: &Canvas, x0: i32, y0: i32, x1: i32, y1: i32)
             return;
         }
         let orad = (radius * self.scale).min(ow.min(oh) * 0.5);
-        let outer = rounded_rect_polygon(ox, oy, ow, oh, orad);
+        // 风格只解析一次：外轮廓若因几何过紧退回圆弧，内孔也必须是圆弧，反之亦然。
+        // 外轮廓满足 2E·r ≤ min(w,h) 时，内孔 (r−width, w−2·width, h−2·width) 必然也满足。
+        let resolved = effective_corner_style(style, ow as f64, oh as f64, orad as f64);
+        let outer = rounded_rect_polygon_resolved(ox as f64, oy as f64, ow as f64, oh as f64, orad as f64, resolved);
         if outer.len() < 3 {
             return;
         }
@@ -1398,7 +1593,7 @@ fn copy_device_rows(&mut self, src: &Canvas, x0: i32, y0: i32, x1: i32, y1: i32)
         let hh = to_dev_f(r.y + r.h - width, self.scale) - hy;
         if hw > 0.0 && hh > 0.0 {
             let hrad = (hole_radius_logical * self.scale).min(hw.min(hh) * 0.5);
-            let mut inner = rounded_rect_polygon(hx, hy, hw, hh, hrad);
+            let mut inner = rounded_rect_polygon_resolved(hx as f64, hy as f64, hw as f64, hh as f64, hrad as f64, resolved);
             if inner.len() >= 3 {
                 inner.reverse();
                 self.rasterize_contours_solid(&[outer, inner], color);
@@ -1966,7 +2161,14 @@ fn copy_device_rows(&mut self, src: &Canvas, x0: i32, y0: i32, x1: i32, y1: i32)
     }
 
     /// 圆角矩形裁剪（嵌套安全）。矢量侧逐像素连续覆盖率；GDI 侧 HRGN 约束文字。
+    /// 默认 [`CornerStyle::Continuous`]，与同一矩形的填充/描边共用轮廓。
     pub fn push_round_clip(&mut self, r: Rect, radius: f32) {
+        self.push_round_clip_styled(r, radius, CornerStyle::Continuous);
+    }
+
+    /// 与 [`Self::push_round_clip`] 相同，但可显式指定矢量轮廓样式。
+    /// 文字侧的 GDI 区域仍由系统 `CreateRoundRectRgn` 近似（仅影响贴边文字，不进入矢量像素）。
+    pub fn push_round_clip_styled(&mut self, r: Rect, radius: f32, style: CornerStyle) {
         self.flush_gdi();
         let gdi_saved = unsafe { SaveDC(self.dib.hdc) };
         let (left, top, right, bottom) = rect_edges(r, self.scale);
@@ -2003,7 +2205,7 @@ fn copy_device_rows(&mut self, src: &Canvas, x0: i32, y0: i32, x1: i32, y1: i32)
         };
         // 矢量侧：把当前圆角形状并入覆盖掩码（与父圆角掩码取较小覆盖率）。
         let new_mask =
-            build_round_clip_mask(self.dib.width, self.dib.height, self.round_clip_mask.as_deref(), vector);
+            build_round_clip_mask(self.dib.width, self.dib.height, self.round_clip_mask.as_deref(), vector, style);
         let old_mask = std::mem::replace(&mut self.round_clip_mask, Some(new_mask));
         // 文字侧：同一圆角形状的 GDI 区域（HRGN）。
         let ellipse_w = (rad_dev * 2.0).round() as i32;
@@ -3381,6 +3583,84 @@ mod tests {
         (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) <= rr
     }
 
+    // ---- 连续曲率圆角的独立参考实现（只用于测试，不调用产品几何/光栅化代码） ----
+    // 数值独立抄录自研究报告 §4.2（非产品常量），并用均匀参数的直接 Bernstein 求值 +
+    // 逐像素点在轮廓内判定，与产品的自适应细分/面积积分是两条不同的计算路径。
+
+    const REF_CONTINUOUS_E: f64 = 1.528665;
+    const REF_CONTINUOUS_CUBICS: [[[f64; 2]; 4]; 3] = [
+        [[REF_CONTINUOUS_E, 0.0], [1.08849296, 0.0], [0.86840694, 0.0], [0.63149379, 0.07491139]],
+        [[0.63149379, 0.07491139], [0.37282383, 0.16905956], [0.16905956, 0.37282383], [0.07491139, 0.63149379]],
+        [[0.07491139, 0.63149379], [0.0, 0.86840694], [0.0, 1.08849296], [0.0, REF_CONTINUOUS_E]],
+    ];
+
+    fn ref_cubic_at(seg: &[[f64; 2]; 4], t: f64) -> (f64, f64) {
+        let mt = 1.0 - t;
+        let b = [mt * mt * mt, 3.0 * mt * mt * t, 3.0 * mt * t * t, t * t * t];
+        let mut u = 0.0;
+        let mut v = 0.0;
+        for (w, p) in b.iter().zip(seg.iter()) {
+            u += w * p[0];
+            v += w * p[1];
+        }
+        (u, v)
+    }
+
+    /// 归一化右上角边界 `v = f(u)`（u 向左、v 向下，单位 r）。沿三段贝塞尔顺时针行进时
+    /// u 严格递减、v 严格递增；用高密度等参数采样表按 u 升序存放，查询时线性插值。
+    fn ref_continuous_boundary_table() -> &'static Vec<(f64, f64)> {
+        static TABLE: std::sync::OnceLock<Vec<(f64, f64)>> = std::sync::OnceLock::new();
+        TABLE.get_or_init(|| {
+            const SAMPLES: usize = 4096;
+            let mut pts = Vec::with_capacity(SAMPLES * 3 + 3);
+            for seg in REF_CONTINUOUS_CUBICS {
+                for i in 0..=SAMPLES {
+                    let t = i as f64 / SAMPLES as f64;
+                    pts.push(ref_cubic_at(&seg, t));
+                }
+            }
+            pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            pts
+        })
+    }
+
+    /// `u` 为归一化到半径的距离；返回边界上的归一化 `v`。
+    fn ref_continuous_boundary_v(u: f64) -> f64 {
+        if u <= 0.0 {
+            return REF_CONTINUOUS_E;
+        }
+        if u >= REF_CONTINUOUS_E {
+            return 0.0;
+        }
+        let table = ref_continuous_boundary_table();
+        let i = table.partition_point(|&(pu, _)| pu < u);
+        let (u0, v0) = if i == 0 { table[0] } else { table[i - 1] };
+        let (u1, v1) = if i >= table.len() { table[table.len() - 1] } else { table[i] };
+        if (u1 - u0).abs() < 1e-15 {
+            return v1;
+        }
+        v0 + (v1 - v0) * (u - u0) / (u1 - u0)
+    }
+
+    /// 连续曲率圆角矩形的点在形内判定：四角同构，取到最近竖边/横边的距离 (u,v)。
+    /// 若 u 或 v 已越过切点 E·r，点位于直边区域；否则在角区，内域满足 v ≥ f(u)。
+    fn inside_continuous_rect(x: f64, y: f64, rx: f64, ry: f64, rw: f64, rh: f64, rr: f64) -> bool {
+        if x < rx || x > rx + rw || y < ry || y > ry + rh {
+            return false;
+        }
+        let r = rr.max(0.0).min(rw * 0.5).min(rh * 0.5);
+        if r <= 0.0 {
+            return true;
+        }
+        let u = (x - rx).min(rx + rw - x);
+        let v = (y - ry).min(ry + rh - y);
+        let reach = REF_CONTINUOUS_E * r;
+        if u >= reach || v >= reach {
+            return true;
+        }
+        v + 1e-12 >= ref_continuous_boundary_v(u / r) * r
+    }
+
     /// 以 `SS_GRID × SS_GRID` 中点采样估算像素 `[px,px+1]×[py,py+1]` 内形状的面积覆盖率。
     fn ss_coverage<F: Fn(f64, f64) -> bool>(px: i32, py: i32, inside: &F) -> f64 {
         let n = SS_GRID;
@@ -3591,6 +3871,217 @@ mod tests {
             // 2x 下 26 级；描边含内外两条弧，级数更多。GDI+ 基线只有约 32 级且切线附近严重失真。
             assert!(levels_fill >= 12, "scale {scale}: round fill only produced {levels_fill} intermediate coverage levels");
             assert!(levels_stroke >= 20, "scale {scale}: round stroke only produced {levels_stroke} intermediate coverage levels");
+        }
+    }
+
+    #[test]
+    fn continuous_corner_outline_matches_published_geometry_and_tight_shapes_fall_back() {
+        // 宽松判定：两条边都至少 2E·r 才走三段贝塞尔。相邻临界值分别落在两侧。
+        assert_eq!(effective_corner_style(CornerStyle::Continuous, 120.0, 100.0, 32.0), CornerStyle::Continuous);
+        assert_eq!(effective_corner_style(CornerStyle::Continuous, 120.0, 100.0, 33.0), CornerStyle::Circular);
+        assert_eq!(effective_corner_style(CornerStyle::Continuous, 100.0, 38.0, 19.0), CornerStyle::Circular);
+        // 模型行背景 r=8×24：2E·8≈24.46 仅比 24 多 0.46px，也必须整体回退。
+        assert_eq!(effective_corner_style(CornerStyle::Continuous, 120.0, 24.0, 8.0), CornerStyle::Circular);
+        assert_eq!(effective_corner_style(CornerStyle::Continuous, 120.0, 25.0, 8.0), CornerStyle::Continuous);
+        assert_eq!(effective_corner_style(CornerStyle::Circular, 400.0, 400.0, 12.0), CornerStyle::Circular);
+
+        // 半径 0：直角矩形，4 个顶点。
+        let square = rounded_rect_polygon(10.0, 20.0, 100.0, 80.0, 0.0, CornerStyle::Continuous);
+        assert_eq!(square, vec![(10.0, 20.0), (110.0, 20.0), (110.0, 100.0), (10.0, 100.0)]);
+
+        // 紧几何（含半径 clamp 到 min(w,h)/2 的胶囊）必须与显式圆弧逐点一致。
+        for &(w, h, r) in &[(100.0, 38.0, 19.0), (100.0, 24.0, 8.0), (60.0, 60.0, 999.0), (64.0, 48.0, 16.0)] {
+            let auto = rounded_rect_polygon(10.0, 20.0, w, h, r, CornerStyle::Continuous);
+            let circular = rounded_rect_polygon(10.0, 20.0, w, h, r, CornerStyle::Circular);
+            assert_eq!(auto, circular, "tight {w}x{h} r{r} must fall back to the circular contour");
+        }
+
+        // 宽松矩形：轮廓确实切换为连续曲率，切点在 E·r 而不是 r。
+        let (x, y, w, h, r) = (12.0, 12.0, 180.0, 132.0, 24.0);
+        let cont = rounded_rect_polygon(x, y, w, h, r, CornerStyle::Continuous);
+        let circ = rounded_rect_polygon(x, y, w, h, r, CornerStyle::Circular);
+        assert_ne!(cont, circ);
+        let e = r * CONTINUOUS_CORNER_REACH;
+        assert!((cont[0].0 - (x + w - e)).abs() < 1e-9 && (cont[0].1 - y).abs() < 1e-9, "first vertex should be the top-right tangent at E·r: {:?}", cont[0]);
+        let last = *cont.last().unwrap();
+        assert!((last.0 - (x + e)).abs() < 1e-9 && (last.1 - y).abs() < 1e-9, "last vertex should be the top-left tangent at E·r: {last:?}");
+        assert!(cont.len() > 80, "cubic corners should be flattened in device space, got {} vertices", cont.len());
+        for &(px, py) in &cont {
+            assert!(px >= x - 1e-9 && px <= x + w + 1e-9 && py >= y - 1e-9 && py <= y + h + 1e-9, "vertex outside bounds: ({px},{py})");
+        }
+        // S2 的对称中点 t=0.5 必在对角线上：(D+3Q+3N+I)/8 ≈ 0.2915069r。
+        let diag: f64 = (0.63149379 + 3.0 * 0.37282383 + 3.0 * 0.16905956 + 0.07491139) / 8.0;
+        assert!((diag - 0.29150692).abs() < 1e-8);
+        let (tx, ty) = (x + w - r * diag, y + r * diag);
+        let nearest = cont.iter().map(|p| ((p.0 - tx).powi(2) + (p.1 - ty).powi(2)).sqrt()).fold(f64::INFINITY, f64::min);
+        assert!(nearest < 1e-6, "diagonal midpoint vertex missing: nearest {nearest:.9}px");
+
+        // 简并/自交检查：顺时针凸轮廓，转向叉积不反号；有向面积为正。
+        let n = cont.len();
+        let mut twice_area = 0.0;
+        for i in 0..n {
+            let (a, b, c) = (cont[i], cont[(i + 1) % n], cont[(i + 2) % n]);
+            twice_area += a.0 * b.1 - b.0 * a.1;
+            let cross = (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0);
+            assert!(cross >= -1e-7, "outline turns backwards at vertex {i}: cross {cross:.9}");
+        }
+        assert!(twice_area > 0.0);
+
+        // 分数设备坐标 + 极小半径仍应是合法、对称的顺时针轮廓（连续样式自动回退圆弧）。
+        for &(fx, fy, fr) in &[(12.375, 9.625, 0.5), (3.25, 4.75, 3.0), (0.125, 0.5, 7.0)] {
+            let p = rounded_rect_polygon(fx, fy, 120.0, 90.0, fr, CornerStyle::Continuous);
+            assert!(p.len() >= 4 && p.iter().all(|q| q.0.is_finite() && q.1.is_finite()));
+            let mut area = 0.0;
+            for i in 0..p.len() {
+                let a = p[i];
+                let b = p[(i + 1) % p.len()];
+                area += a.0 * b.1 - b.0 * a.1;
+            }
+            assert!(area > 0.0);
+        }
+    }
+
+    #[test]
+    fn continuous_round_rect_fill_stroke_alpha_and_clip_match_area_reference_at_all_scales() {
+        let _lk = lock();
+        // 宽松夹具：短边 72 ≥ 2E·20 ≈ 61.15，内孔半径 18.5 在 69 高的内缩矩形中同样宽松。
+        const X: f64 = 12.0;
+        const Y: f64 = 12.0;
+        const W: f64 = 88.0;
+        const H: f64 = 72.0;
+        const R: f64 = 20.0;
+        const SW: f64 = 1.5;
+        let rect = Rect::new(X as f32, Y as f32, W as f32, H as f32);
+        const ALPHA_COLOR: u32 = 0x8033_66CC;
+        const LIGHT_BG: u32 = 0xFFFF_FFFF;
+        const DARK_BG: u32 = 0xFF1A_1410;
+        let alpha = (ALPHA_COLOR >> 24) as f64 / 255.0;
+
+        for &scale in &AA_SCALES {
+            let s = scale as f64;
+            let dev_w = ((2.0 * X + W) * s).round() as i32;
+            let dev_h = ((2.0 * Y + H) * s).round() as i32;
+            let left = (X * s).round() as i32;
+            let top = (Y * s).round() as i32;
+            let right = ((X + W) * s).round() as i32;
+            let bottom = ((Y + H) * s).round() as i32;
+            assert_eq!(right - left, (W * s).round() as i32);
+            assert_eq!(bottom - top, (H * s).round() as i32);
+            assert_eq!(left, dev_w - right, "fixture must be horizontally centered");
+            assert_eq!(top, dev_h - bottom, "fixture must be vertically centered");
+            let (sx, sy, sw, sh, sr) = (X * s, Y * s, W * s, H * s, R * s);
+            assert_eq!(effective_corner_style(CornerStyle::Continuous, sw, sh, sr), CornerStyle::Continuous, "scale {scale}: fixture must be in the roomy regime");
+
+            // 默认 API 即连续曲率；显式样式 API 给出同像素结果。
+            let mut fill = Canvas::new(dev_w, dev_h, scale);
+            fill.clear(LIGHT_BG);
+            fill.fill_round_rect(rect, R as f32, 0xFF00_0000);
+            let mut fill_forced = Canvas::new(dev_w, dev_h, scale);
+            fill_forced.clear(LIGHT_BG);
+            fill_forced.fill_round_rect_styled(rect, R as f32, 0xFF00_0000, CornerStyle::Continuous);
+            assert_eq!(fill.pixels(), fill_forced.pixels(), "scale {scale}: default fill must use the continuous style");
+
+            let mut clip_solid = Canvas::new(dev_w, dev_h, scale);
+            clip_solid.clear(LIGHT_BG);
+            clip_solid.push_round_clip(rect, R as f32);
+            clip_solid.fill_rect(rect, 0xFF00_0000);
+            clip_solid.pop_clip();
+
+            let mut alpha_light = Canvas::new(dev_w, dev_h, scale);
+            alpha_light.clear(LIGHT_BG);
+            alpha_light.fill_round_rect(rect, R as f32, ALPHA_COLOR);
+
+            let mut alpha_dark = Canvas::new(dev_w, dev_h, scale);
+            alpha_dark.clear(DARK_BG);
+            alpha_dark.fill_round_rect(rect, R as f32, ALPHA_COLOR);
+
+            let mut stroke = Canvas::new(dev_w, dev_h, scale);
+            stroke.clear(LIGHT_BG);
+            stroke.stroke_round_rect(rect, R as f32, 0xFF00_0000, SW as f32);
+
+            // 同一夹具的圆弧版本：轮廓不同，用于确认测试确实在比较连续曲率而不是旧圆弧。
+            let mut circular = Canvas::new(dev_w, dev_h, scale);
+            circular.clear(LIGHT_BG);
+            circular.fill_round_rect_styled(rect, R as f32, 0xFF00_0000, CornerStyle::Circular);
+            assert_ne!(fill.pixels(), circular.pixels(), "scale {scale}: continuous output must differ from circular arcs");
+
+            let fill_ref = |ux: f64, uy: f64| inside_continuous_rect(ux, uy, sx, sy, sw, sh, sr);
+            let hx = (X + SW) * s;
+            let hy = (Y + SW) * s;
+            let hw = (W - 2.0 * SW) * s;
+            let hh = (H - 2.0 * SW) * s;
+            let hr = (R - SW) * s;
+            // 内描边 = 连续外轮廓 − 四边内收 width、半径减 width 的连续内轮廓。
+            let stroke_ref = |ux: f64, uy: f64| fill_ref(ux, uy) && !inside_continuous_rect(ux, uy, hx, hy, hw, hh, hr);
+
+            // 连续的切点在 E·r，采样范围比圆弧的 r 更靠外。
+            let reach = (REF_CONTINUOUS_E * sr).ceil() as i32 + 2;
+            let mut e_fill = ErrStats::new();
+            let mut e_clip = ErrStats::new();
+            let mut e_stroke = ErrStats::new();
+            let mut e_circle_delta = 0.0f64;
+            let mut e_alpha_count = 0usize;
+            for dy in -2..=reach {
+                for dx in -2..=reach {
+                    let tx = left + dx;
+                    let ty = top + dy;
+                    if tx < 0 || ty < 0 || tx >= dev_w || ty >= dev_h {
+                        continue;
+                    }
+                    let mirrors = [
+                        (tx, ty),
+                        (right - 1 - dx, ty),
+                        (tx, bottom - 1 - dy),
+                        (right - 1 - dx, bottom - 1 - dy),
+                    ];
+                    let ref_fill = ss_coverage(tx, ty, &fill_ref);
+                    let ref_stroke = ss_coverage(tx, ty, &stroke_ref);
+                    for &(mx, my) in &mirrors {
+                        assert!(mx >= 0 && my >= 0 && mx < dev_w && my < dev_h);
+                        let actual_fill = black_coverage(&fill, mx, my);
+                        e_fill.add(actual_fill, ref_fill);
+                        e_circle_delta = e_circle_delta.max((actual_fill - black_coverage(&circular, mx, my)).abs());
+                        e_clip.add(black_coverage(&clip_solid, mx, my), ref_fill);
+                        e_stroke.add(black_coverage(&stroke, mx, my), ref_stroke);
+
+                        for &(canvas, bg) in &[(&alpha_light, LIGHT_BG), (&alpha_dark, DARK_BG)] {
+                            let px = canvas.pixel(mx, my);
+                            let (ar, ag, ab) = rgb_of(px);
+                            for (actual, shift) in [(ar, 16u32), (ag, 8), (ab, 0)] {
+                                let b = ((bg >> shift) & 0xFF) as f64;
+                                let f = ((ALPHA_COLOR >> shift) & 0xFF) as f64;
+                                let expected = b + (f - b) * alpha * ref_fill;
+                                let err = (actual as f64 - expected).abs();
+                                assert!(
+                                    err <= 4.0,
+                                    "scale {scale}: translucent continuous round rect channel mismatch at ({mx},{my}): actual {actual}, expected {expected:.2}"
+                                );
+                            }
+                            assert_eq!(px >> 24, 0xFF, "canvas alpha byte must stay opaque");
+                        }
+                        e_alpha_count += 1;
+                    }
+                    // 同一组三段贝塞尔按四个角镜像构造；覆盖率必须四向一致（允许末位舍入 ±1 级）。
+                    assert_mirror_gray(&fill, tx, ty, 1, &format!("continuous fill scale {scale}"));
+                    assert_mirror_gray(&clip_solid, tx, ty, 1, &format!("continuous round clip fill scale {scale}"));
+                    assert_mirror_gray(&stroke, tx, ty, 1, &format!("continuous stroke scale {scale}"));
+                }
+            }
+            assert!(e_fill.count > 800 && e_alpha_count == e_fill.count);
+            // 超采样参考误差约 0.002；连续曲线以设备空间 0.01px 矢高细分，允许与既有圆弧同样的误差带。
+            assert!(e_fill.max <= 0.04, "scale {scale}: continuous fill max coverage error {:.4} (mean {:.5})", e_fill.max, e_fill.mean());
+            assert!(e_fill.mean() <= 0.008, "scale {scale}: continuous fill mean coverage error {:.5}", e_fill.mean());
+            assert!(e_clip.max <= 0.04, "scale {scale}: continuous clip fill max coverage error {:.4} (mean {:.5})", e_clip.max, e_clip.mean());
+            assert!(e_clip.mean() <= 0.008, "scale {scale}: continuous clip fill mean coverage error {:.5}", e_clip.mean());
+            assert!(e_stroke.max <= 0.045, "scale {scale}: continuous stroke max coverage error {:.4} (mean {:.5})", e_stroke.max, e_stroke.mean());
+            assert!(e_stroke.mean() <= 0.012, "scale {scale}: continuous stroke mean coverage error {:.5}", e_stroke.mean());
+            // 肩部/斜边的亚像素覆盖率确实改变（不是意外画成圆弧）。
+            assert!(e_circle_delta >= 0.05, "scale {scale}: continuous silhouette should differ from circular by at least one coverage step, max delta {e_circle_delta:.4}");
+
+            let levels_fill = count_intermediate_levels(&fill);
+            let levels_stroke = count_intermediate_levels(&stroke);
+            assert!(levels_fill >= 12, "scale {scale}: continuous fill only produced {levels_fill} intermediate coverage levels");
+            assert!(levels_stroke >= 20, "scale {scale}: continuous stroke only produced {levels_stroke} intermediate coverage levels");
         }
     }
 

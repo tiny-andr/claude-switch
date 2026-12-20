@@ -1109,3 +1109,38 @@ hero / editor-hero 深色底上的暖白 surface 透明度一览：
 
 
 
+
+## 附录 I：矩形圆角的连续曲率轮廓（Apple 风格公开重建，2026-12-20）
+
+### I.1 依据与取舍
+
+- 依据 `research/apple-continuous-corners-research-report.md`（§2–§5、§7.2）：Apple 的「连续曲率」圆角不是四分之一圆，也不是 Lamé 超椭圆，而是每个角由三段三次贝塞尔组成的样条。直边的起始段前三个控制点共线，因此以零曲率接入被拉长的肩部；中段曲率略高于同半径圆弧，再对称切出。按公开导出路径重建，每个角沿相邻直边占据 `E·r = 1.528665·r`，内部 `S1→S2`／`S2→S3` 接合处存在约 `2.45°` 的切线小台阶，所以本仓库称其为「连续曲率样式」或「Apple 风格公开重建」，不宣称它是 Apple 私有光栅器，也不宣称严格 G²。
+- 只采用公开重建常量：`E=1.528665`、`A=1.08849296`、`B=0.86840694`、`D=0.63149379`、`I=0.07491139`、`N=0.16905956`、`Q=0.37282383`。代码内注明来源为报告 §4.2；没有为「看起来更圆」改成超椭圆或纯圆弧，也没有引入网络、字体、图片或新 crate。
+- 只改变矢量轮廓的几何与阴影带的留白；色板、字体、字号、圆角半径 token（24/16/13/…/999）、控件矩形与命中几何、原生窗口外壳、动效、文案与所有安全不变量全部保持。
+
+### I.2 光栅化实现（`src/ui/paint.rs`）
+
+- 新增 `CornerStyle::{Continuous, Circular}`：`fill_round_rect`、`stroke_round_rect`、`push_round_clip` 默认解析为 `Continuous`；对应 `*_styled(..., CornerStyle)` 可显式指定样式。`continuous_corner_reach(r)` 暴露 `E·r`，供需要给圆角留白的视图复用同一常量。
+- **宽松条件**：设半径已 clamp 到 `min(w,h)/2`，仅当 `w ≥ 2E·r` 且 `h ≥ 2E·r`（约 `r ≤ min(w,h)/3.05733`）时采用三段贝塞尔；否则自动退回同半径 `Circular`。因此胶囊/药丸/拨钮轨道（`r = h/2`）、高 38 半径 16 的按钮、半径 13 高 38 的输入框、`r=8` 高 24 的模型行等紧几何完全不变；Hero/工作台/编辑卡片/设置与结果弹窗、大面板与足够宽松的菜单/行等自动统一为连续曲率。报告 §4.4 的三类紧致几何分支未被盲目套用常量。
+- 轮廓在设备坐标（f64）构造：以右上角模板的 `(u,v)` 经正交基映射 `C + r·(u·back + v·forward)` 旋转/镜像到四角，顺时针依次为右上、右下、左下、左上，相邻角之间以直边相连。每段三次贝塞尔在**设备空间**用 de Casteljau 中点分割自适应细分，控制点到弦的距离均不超过 `0.01` 设备像素才落点；高 DPI 与大半径自动加密，小半径合并为少量线段，不产生重复顶点。
+- **内描边**：风格只对外轮廓解析一次，内孔 `(r−width, w−2·width, h−2·width)` 强制与外轮廓同风格、反向绕行做外减内；若外轮廓退回圆弧，内孔必为圆弧；若外轮廓宽松，可证内孔同样满足宽松条件。避免外圈圆弧、内圈连续曲率造成环宽不均。
+- **裁剪**：`push_round_clip` 的矢量掩码调用同一 `rounded_rect_polygon`，所以纯色填充、水平渐变、圆角裁剪叠加与直接描边/填充共享同一轮廓；GDI `HRGN` 仍由系统 `CreateRoundRectRgn` 生成以约束不透明/半透明文字，它只是圆弧近似，不参与矢量像素合形，贴边文字若进入亚像素差异区仍受系统整数区域约束（既有行为边界）。
+- 既有圆形 `fill_circle`/`stroke_circle`/`stroke_ellipse`、细线 SDF、文字 ClearType 与局部动效缓存路径均未改；保留合成测试继续以整帧像素对照验证缓存与重绘一致。
+
+### I.3 卡片阴影与轮廓同形（`src/ui/view_main.rs`、`src/ui/view_editor.rs`）
+
+- 主界面 Hero/工作台与编辑卡片的 `draw_card_shadow`／`paint_card_shadow` 仍只绘制底缘可见的窄带。旧窄带高度为 `rad + dy`，`fill_round_rect` 的半径 clamp 实际生效的可见半径是 `min(rad, (rad+dy)/2)`；本次保留这一可见半径与各层 `(dy, inset, alpha)`，不改变阴影分布与浓度。
+- 连续曲率的底缘从阴影底边向上占据 `E·r`，且整条矩形轮廓上下两角都成立需要高度至少 `2E·r`。因此把阴影带顶抬到 `bottom + dy − 2E·visible_r`（另加 `0.01` 逻辑 px 吸收 f32 舍入）。多出的高度位于不透明卡片背后，不可见；可见的底缘与卡片本体采用同一连续轮廓。设置、Toast、Modal、语言/模板菜单等整面板阴影复用默认连续样式，与各自面板同形。
+
+### I.4 自动化验证
+
+- 新增 `ui::paint::tests::continuous_corner_outline_matches_published_geometry_and_tight_shapes_fall_back`：宽松临界两侧判定、胶囊/紧矩形与显式圆弧逐点一致、`r=0` 四顶点、切点精确在 `E·r`、S2 对角中点 `(D+3Q+3N+I)/8 ≈ 0.29150692r`、全部顶点在包围盒内、顺时针凸转向叉积不反号、有向面积为正、分数坐标与极小半径合法。
+- 新增 `ui::paint::tests::continuous_round_rect_fill_stroke_alpha_and_clip_match_area_reference_at_all_scales`：在 100%/125%/150%/200% 下用**独立参考**（测试内单独抄录报告常量 + 均匀参数 Bernstein 高密采样表 + 每像素 24×24 中点超采样，不复用产品的常量/细分/面积积分）对照实心填充、圆角裁剪填充、内描边、半透明填充（浅/深底）。同时断言默认 API 等于显式 `Continuous`、结果明显不同于同夹具 `Circular`、四角镜像灰度逐点一致（±1 级）、覆盖率达到与既有圆弧相同的误差带并具有足够多的中间覆盖率级数。既有圆弧参考、渐变裁剪、圆/环、GDI 泄漏与局部合成测试继续通过。
+- 真实结果（本机，`cargo test --locked` 系列）：GUI 测试目标 **149 passed, 1 failed, 1 ignored**——唯一失败仍是既有基线 `ui::paint::tests::translucent_text_and_tracked_text_handle_negative_and_offscreen_coordinates`（`got 89`，未改该 GDI 半透明路径，未放宽断言）；忽略项为需显式触发、会改剪贴板的既有测试。库测试 **200 passed, 1 failed**——唯一失败仍是既有中文系统语言回退断言 `i18n::tests::prefs_round_trip_invalid_and_missing`（`left: ZhCn, right: En`）。本次新增两项全部通过，余下 147 项既有 GUI 用例全部通过，无新增失败。
+
+### I.5 构建、实机复核与交付状态
+
+- 环境：正在运行的旧 `target/release/ClaudeSwitch.exe`（PID 29496）先由用户手动退出，未终止用户进程。随后 `cargo build --release --locked` 退出码 **0**（`tmp/corner-release-build.log`）。最终 `target/release/ClaudeSwitch.exe` **1,075,712 字节**，构建时间 **2026-12-20 10:00:49**，SHA-256 `4A85D5CD3676CDBF0353D63BB18FBCE3FAB49A1EF58940F7CEAA52B18418EB9B`；`target/release/ClaudeSwitchCli.exe` 存在且可运行，**722,944 字节**，构建时间 **2026-12-20 09:26:54**，SHA-256 `BFCDBD33494A5A83E4B63F3959617FF750B8A85EF15EE2B8AEB61A2EFBFC8499`（本轮未改库/CLI 源码，cargo 复用与 HEAD 一致的已锁定产物）。`cargo check --locked --all-targets` 成功无警告；`git diff --check` 退出码 0。CLI 验收 `cargo test --locked --test cli_acceptance -- --test-threads=1` **4 passed**；`lead_acceptance` **3 passed**（在用户退出 GUI、互斥体空闲后执行）。本轮未执行 `git commit`/`git push`，因此按约定不生成新的便携 zip；`dist/` 旧包不含本次改动。
+- 实机隔离复核（仅假供应商、假 Key、假库；沙箱 `prefs.json` 预置 `"autostart_default_applied": true`，未触碰真实供应商库、Claude 配置、剪贴板或真实开机自启开关）：在 2530×1911 物理外框 / DPI 192（逻辑 1252×920）的 release 窗口实际打开并检查主界面、设置弹窗、新增供应商编辑页与「从模板开始」下拉弹层。新增截图位于被忽略的 `tmp/corner-shots/`：`main-new-zh.png`、`settings-new-zh.png`、`editor-new-zh.png`、`template-menu-new-zh.png`；放大检查 Hero、工作台、设置面板、编辑卡片与模板菜单的四角，均无毛刺、漏底、彩边或自交；可见的 Hero/工作台底缘阴影随连续轮廓柔和收尾，设置分组里的拨钮/语言下拉、按钮与原生输入框继续保持圆弧/胶囊形。截图工具为 `tmp/window-shot.ps1`，验证进程为本次启动的沙箱实例并在结束后关闭。
+- 前后像素对照：把未修改的 `994334c`（HEAD）在忽略目录的临时 git worktree 中单独构建成旧 release，用同一份假数据沙箱、同一窗口尺寸和同一截图参数采集 `tmp/corner-shots/main-old-zh.png`；对照脚本 `tmp/diff-old-new.ps1` 与差异掩码 `tmp/corner-shots/diff-mask.png`。整窗 2530×1911 中扣除与形状无关的悬停行状态和页脚动态会话 PID 文本后，仅 **1,854** 个物理像素发生变化，全部落在 Hero/工作台的外轮廓与底部阴影、以及当前选中的供应商行的圆角与 AA 边缘（其中 y<340 的 Hero 区域 566 个，其余 1,288 个）；其余正文、图标、直线边、圆形控件与布局 0 差异，证明优化只作用于圆角几何，没有移动或改色任何内容。对照用的临时 worktree、旧构建与旧沙箱已删除。
+- 未包含/未改变：原生标题栏与窗口外框圆角仍由 Windows/DWM 绘制（本次只优化应用自绘的矩形圆角）；未引入新 crate、未改版本号、未改任何 CLI 契约或写入安全语义。`research/` 报告保持原文未改。

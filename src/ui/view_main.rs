@@ -190,10 +190,16 @@ fn draw_card_shadow(c: &mut Canvas, r: Rect, radius: f32, layers: &[(f32, f32, u
     for &(dy, inset, alpha) in layers {
         let w = (r.w - 2.0 * inset).max(1.0);
         let rad = (radius - inset * 0.5).max(6.0).min(w * 0.5 - 0.01).max(0.0);
-        let top = r.bottom() - rad;
         let bottom = r.bottom() + dy;
-        let band = Rect::new(r.x + inset, top, w, (bottom - top).max(1.0));
-        c.fill_round_rect(band, rad, argb(alpha, tone));
+        // 旧版窄带高 rad+dy，fill 的半径 clamp 实际生效的是 min(rad, (rad+dy)/2)；保留这个
+        // 底部可见半径，避免顺手改变阴影浓度分布。连续曲率圆角的上下两角都要占 E·r，
+        // 整条轮廓至少需要 2E·r 高：把带顶抬到阴影底边之上 2E·r，多出的上部始终被不透明卡片
+        // 盖住，可见的底缘与卡片外轮廓使用同一套连续曲率。+0.01 吸收 f32 舍入，防止刚好贴合时
+        // 被判为“不宽松”而退回圆弧。
+        let visible_r = rad.min((rad + dy) * 0.5).min(w * 0.5);
+        let band_h = (2.0 * paint::continuous_corner_reach(visible_r) + 0.01).max(1.0);
+        let band = Rect::new(r.x + inset, bottom - band_h, w, band_h);
+        c.fill_round_rect(band, visible_r, argb(alpha, tone));
     }
 }
 
