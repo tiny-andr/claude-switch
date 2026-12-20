@@ -1,4 +1,4 @@
-# ClaudeSwitchCli（v1.1.0）
+# ClaudeSwitchCli（v1.1.1）
 
 给 agent / 脚本用的无窗口控制台入口，与 `ClaudeSwitch.exe` 共用供应商库、Claude 配置、会话保护和撤销历史。CLI 可自行新增/编辑/删除供应商、在线拉取模型列表并检测 Key，也可选择已保存的供应商与模型应用/撤销，并在 Windows 与 Linux 上导出/导入供应商。
 
