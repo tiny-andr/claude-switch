@@ -2,6 +2,7 @@
 //! These are overlays painted above the page; all geometry and state come from `view.rs`.
 
 use super::icons::{self, Icon};
+use super::motion::{self, SettingsFx};
 use super::paint::{Canvas, Family, Font, HAlign, VAlign, Weight};
 use super::theme::*;
 use super::view::*;
@@ -20,18 +21,30 @@ fn shadow(c: &mut Canvas, p: Rect, radius: f32, layers: usize) {
     }
 }
 
-fn paint_toggle(c: &mut Canvas, r: Rect, on: bool, hover: bool, pressed: bool, focused: bool) {
+/// Pill switch. `on` selects the semantic palette; `t` (0..=1) is the directly drawn knob
+/// travel and track-colour blend. At rest `t` equals `on`, producing the settled pixels.
+fn paint_toggle(c: &mut Canvas, r: Rect, on: bool, hover: bool, pressed: bool, focused: bool, t: f32) {
     let radius = r.h / 2.0;
-    let track = if on {
-        if pressed { ACCENT_ACTIVE } else if hover { ACCENT_HOVER } else { ACCENT }
-    } else if hover || pressed {
+    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else if on { 1.0 } else { 0.0 };
+    let on_col = if pressed { ACCENT_ACTIVE } else if hover { ACCENT_HOVER } else { ACCENT };
+    let off_col = if hover || pressed {
         if pressed { FG2 } else { mix(MUTED, FG, 70) }
     } else {
         MUTED
     };
+    // `mix(a, b, pct)` returns `a` at 0% and `b` at 100%; t=0 is the off colour.
+    let track = if t >= 0.999 {
+        on_col
+    } else if t <= 0.001 {
+        off_col
+    } else {
+        mix(on_col, off_col, (t * 255.0).round() as u8)
+    };
     c.fill_round_rect(r, radius, track);
     let knob_r = (r.h - 6.0) / 2.0;
-    let knob_x = if on { r.right() - 3.0 - knob_r } else { r.x + 3.0 + knob_r };
+    let x_off = r.x + 3.0 + knob_r;
+    let x_on = r.right() - 3.0 - knob_r;
+    let knob_x = motion::lerp(x_off, x_on, t);
     c.fill_circle(knob_x, r.cy(), knob_r, SURFACE);
     if focused {
         draw_focus_ring(c, r, radius, argb(150, ACCENT));
@@ -52,6 +65,14 @@ pub fn paint_settings(c: &mut Canvas, vm: &SettingsVm, g: &SettingsGeometry, wid
 /// Dialog pixels only, without the full-window scrim. The controller composites this above
 /// its cached dimmed page and repaints only damaged control regions while the pointer moves.
 pub fn paint_settings_surface(c: &mut Canvas, vm: &SettingsVm, g: &SettingsGeometry) {
+    let fx = SettingsFx::settled(vm.autostart_on, vm.mask_keys);
+    paint_settings_surface_with_fx(c, vm, g, &fx);
+}
+
+/// Dialog pixels with direct-drawn tween values (toggle knobs in flight). The controller
+/// calls this only inside tiny damaged clips above its neutral baseline; full renders use the
+/// settled wrapper and therefore stay pixel-identical at rest.
+pub fn paint_settings_surface_with_fx(c: &mut Canvas, vm: &SettingsVm, g: &SettingsGeometry, fx: &SettingsFx) {
     let p = g.panel;
     shadow(c, p, 24.0, 4);
     c.fill_round_rect(p, 24.0, SURFACE);
@@ -91,8 +112,8 @@ pub fn paint_settings_surface(c: &mut Canvas, vm: &SettingsVm, g: &SettingsGeome
     icons::draw(c, Icon::ChevronDown, Rect::new(lr.right() - 28.0, lr.cy() - 8.0, 16.0, 16.0), MUTED, 1.7);
     if lf { draw_focus_ring(c, lr, 12.0, argb(140, ACCENT)); }
 
-    paint_toggle(c, g.autostart_toggle, vm.autostart_on, vm.hover == Some(Hit::SettingsAutostart), vm.pressed == Some(Hit::SettingsAutostart), vm.focus == Some(1));
-    paint_toggle(c, g.mask_toggle, vm.mask_keys, vm.hover == Some(Hit::SettingsMask), vm.pressed == Some(Hit::SettingsMask), vm.focus == Some(2));
+    paint_toggle(c, g.autostart_toggle, vm.autostart_on, vm.hover == Some(Hit::SettingsAutostart), vm.pressed == Some(Hit::SettingsAutostart), vm.focus == Some(1), fx.autostart);
+    paint_toggle(c, g.mask_toggle, vm.mask_keys, vm.hover == Some(Hit::SettingsMask), vm.pressed == Some(Hit::SettingsMask), vm.focus == Some(2), fx.mask);
 
     // Updates: one button, result immediately to its right.
     let ub = g.update_btn;

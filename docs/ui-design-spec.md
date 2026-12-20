@@ -1082,6 +1082,30 @@ hero / editor-hero 深色底上的暖白 surface 透明度一览：
 - 根因是 F.3 的路径判定过窄：官方内置模板的 Base 带 `/anthropic`，应请求 `/inference/go/anthropic/v1/messages`。`netcheck::is_opencode_go_messages` 改为同时接受两个官方 Go Messages 路径；发送的仍是每次新生成的 UUIDv4 `x-opencode-session`，不改认证、模型、`max_tokens`、超时或输出契约。纯构造回归新增真实长前缀（带/不带尾斜杠）、`openai`/`anthropic-other` 等负例。
 - 真实测试：修复前 CLI provider 2 退出码 5、HTTP 400；对真实端点手动带 UUID 会话头的最小请求返回 HTTP 200；最终重建后 `ClaudeSwitchCli.exe check --provider 2 --json` 退出码 0、`usable:true`、`http_status:200`、`elapsed_ms:2083`。GUI 与 CLI 共用 `netcheck::prepare_request`，没有为 GUI 另写网络逻辑。只测试授权供应商，真实 Key 未出现在任何命令输出或文件中；未修改真实库或 Claude 设置。
 
+## 附录 H：只重绘局部像素的动效（2026-12-20，方案 A 实装记录）
+
+### H.1 取舍与实现
+
+- 首轮全窗口快照交叉淡化已撤回：它每个 tick 先重建整帧再逐像素混合整块 200% DPI 位图，主界面悬停也会重启整窗淡化；设置保留合成器在淡化期间被绕过。最终代码没有 `blend_from`、整窗淡化、悬停/选择淡化、编辑页转场、菜单缩放或滚轮缓停；这些交互恢复即时状态更新。主界面普通状态整帧重绘仍是 CPU/GDI 的基线成本，不属于动效帧。
+- `src/ui/motion.rs` 只保留纯时钟原语：`cubic-bezier(.2,0,0,1)`、180 ms 开关位移、240 ms / 8 px Toast 入场、可中断并从当前屏幕值反向的 `ToggleTween`、尊重 `SPI_GETCLIENTAREAANIMATION` 的 `MotionState`。`WM_SETTINGCHANGE` 重新读取 Windows「显示动画」；关闭后无位移/淡入，直接显示最终开/关与 Toast，真实进度、忙碌旋转、成功与错误反馈不删。
+- **开关**：`view_settings::paint_settings_surface_with_fx` 在同一 Canvas 内按 `t` 插值旋钮位置和轨道颜色；静止时 `t` 等于真实布尔值，像素与旧绘制一致。设置指针按下、松开与悬停都走已有 `settings_baseline` 的小矩形损坏路径，不再为按下态整窗重建。点击开关只把该 pill 加入 `pending_damage`，不调用 `invalidate()`；从旧基线恢复后以实时 fx 覆盖不透明轨道和旋钮，因此 tween 可立即开始。反向点击从飞行中的位置继续。停止后只做一次普通整帧重建，让弹窗背后压暗页（例如刚重新打码的密钥文本）与中性基线跟上真实偏好；这次收尾不属于活动位移帧。无动画偏好或无法动画时直接整帧显示目标。
+- **Toast**：`Toast.entrance` 仅在真实窗口且没有更高层弹层覆盖时启用。第一次绘制把完整页面画到 `toast_underlay`（不画 toast），再在 `toast_layer` 中只恢复其目标矩形并绘制不透明 Toast；后续每个 tick 仅对 Toast 自己带阴影/位移余量的矩形做 `Canvas::blend_rect_from`（只混合局部设备像素，保留目标 alpha 字节），其余像素逐字节等于 underlay。为避免首次同步页面重绘吃掉整个 240 ms，生产路径在 underlay 与 cache 就绪后才置零入场时钟；状态变化导致的重画不会重启进行中的时钟。进度 1 时直接拷回精确目标像素，结果与静止整帧逐像素相同，并释放两块临时层。设置弹窗盖住 Toast 时不启动底层动画，关闭后按静态通知显示。
+- **时钟**：仍只有一个 `TIMER_ANIM_ID`。只有局部 tween / Toast 入场时以 15 ms 请求 + `timeBeginPeriod(1)` 运行，停止或 `Drop` 时 `timeEndPeriod(1)` 归还；无局部动效时系统默认精度。既有忙碌旋转保持 33 ms 节拍。空闲不排队重绘。
+
+### H.2 200% DPI 实测（release、非 debug）
+
+- 环境与真实性：最终结构的 release 用临时内存缓冲探针记录 `WM_TIMER` 到达时间与每次 `WM_PAINT` 的开始/持续时间；探针只在 UI 线程写内存、空闲后由后台线程落盘，交付前已全部移除并重新构建，最终 exe 不含标记。沙箱 `prefs.json` 预置 `autostart_default_applied:true`，只用假供应商、假 Key；窗口 DPI 192，物理客户区 2504×1840。实际用窗口消息打开设置、点击「隐藏密钥」与主界面「刷新」；未点击会改真实注册表的开机自启开关，未调用真实配置 apply/undo/import/export 或在线检测。
+- 基线成本（不是动画帧）：该机 release 整帧 CPU 重绘约 100–180 ms（启动首页 112–181 ms，打开设置/回到主页约 112–162 ms，系统繁忙时略有上浮）。首版把 toggle 的首次点击也走整帧重建，153 ms 重建结束后只剩 2–3 个局部帧；现已去掉这条错误路径。
+- 开关（最终 15 ms 节拍的一次完整记录）：点击后首帧在 +2.08 ms 开始，局部重绘 12 帧覆盖 0–178 ms 的活动位移；帧起始间隔 15.12–17.99 ms，均值 **16.18 ms**、中位 **16.13 ms**，单帧绘制 3.77–6.28 ms（中位 **4.88 ms**；同轮第二个 tick 曾有一次 14.13 ms 系统抖动，仍小于 16.7 ms）。另一轮重复的局部帧均值 15.42 ms、中位 15.58 ms、最大 18.54 ms，绘制中位 4.54 ms、最大 6.05 ms；两轮均无整窗重建或整帧混合进入活动 tick。位移结束后的一次性偏好收尾重建单独发生，不插入上述活动帧。改前同机默认时钟曾出现 31–32 ms 的成对跳帧；缩短请求为 15 ms 并仅在活动期间提升精度后实测 tick 连续稳定在约 15.6 ms。
+- Toast（修正后最终时钟逻辑）：首次按下发刷新时的一次性整帧 + underlay 缓存耗时 **111.52 ms**；从入队时钟起随后自动记录 **17 个局部帧**（16 个 tween 帧 + 1 个最终精确帧），覆盖 **240.86 ms**。局部绘制 5.44–8.52 ms，中位 **6.45 ms**；相邻起点间隔首两个为 8.60 / 13.40 ms（定时器相位 + 首个淡入），其后 14.49–16.69 ms，全部间隔中位 **15.46 ms**、均值 **15.05 ms**。没有重画页面或整窗混合，入场完成后两块 scratch 释放。
+- 最终未插探针的 release 在沙箱复核：设置内把「隐藏密钥」关→开，停稳后背景压暗页从旧明文刷新回打码；主页点刷新可见底部「已刷新。」Toast；动画与 4.2 秒自动收起后，1 秒采样进程 CPU 时间增量 **0 ms**。CUA 截图工具单次调用含约 1 秒取图开销，只用于最终状态/可见性核对，不拿截图间隔冒充实测帧间隔。
+
+### H.3 验证与交付
+
+- `cargo check --locked --all-targets` 成功且无警告；`git diff --check` 退出码 0。新增 `motion.rs` 的 6 个时钟/中断/无障碍单测、`paint::tests::blend_rect_from_*` 局部合成不越界与保留 alpha、`ui::tests::settings_toggle_tick_*` 的 200% DPI 局部像素差异/完整 off 基线对照、`ui::tests::toast_entrance_*` 的 underlay 复用/外部零变化/最终与整帧逐像素一致均通过；既有设置保留合成整像素回归继续通过。
+- `cargo test --locked --no-fail-fast -- --test-threads=1` 真实结果：库 **200 passed, 1 failed**（既有中文环境 `i18n::tests::prefs_round_trip_invalid_and_missing` 回退语言断言）；GUI **147 passed, 1 failed, 1 ignored**（唯一失败为既有 `ui::paint::tests::translucent_text_and_tracked_text_handle_negative_and_offscreen_coordinates`，未放宽断言；忽略项为会改剪贴板的显式往返）；`cli_acceptance` **4 passed**；`lead_acceptance` **3 passed**；CLI 二进制单测 target 0 项。总退出码因两项已知基线失败为 101，本次新增用例无失败。
+- `cargo build --release --locked` 退出码 **0**。最终 `target/release/ClaudeSwitch.exe` **1,072,128 字节**，构建时间 **2026-12-20 09:40:10**，SHA-256 `6E712B6C7A1C66BDFD8469920CD12BBF2B4252DFA71A3206F91610A7CCEA364F`；`target/release/ClaudeSwitchCli.exe` **722,944 字节**，构建时间 **2026-12-20 09:26:54**，SHA-256 `BFCDBD33494A5A83E4B63F3959617FF750B8A85EF15EE2B8AEB61A2EFBFC8499`。两者均确认不含临时探针标记。改动文件：`Cargo.toml`（仅启用已锁定 `windows-sys` 的 `Win32_Media` 特性以调用 `timeBeginPeriod/timeEndPeriod`，未增 crate/未改锁文件）、`src/ui.rs`、`src/ui/motion.rs`（新）、`src/ui/paint.rs`、`src/ui/view_settings.rs`、`README.md`、`README.zh-CN.md` 与本规范。未提交、未推送，因此未生成新 zip；`dist/` 旧包不含本次改动。
+
 
 
 

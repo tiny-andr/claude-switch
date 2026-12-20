@@ -14,6 +14,7 @@
 #![allow(dead_code)]
 
 pub mod icons;
+pub mod motion;
 pub mod paint;
 pub mod theme;
 pub mod view;
@@ -53,6 +54,7 @@ use claude_switch::templates::{self, ModelSupport};
 use zeroize::Zeroizing;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateRectRgn, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW,
     InvalidateRect, MonitorFromWindow, ScreenToClient, SetBkColor, SetBkMode, SetTextColor, SetWindowRgn,
@@ -90,6 +92,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use self::icons::Icon;
+use self::motion::{MotionState, SettingsFx, ToggleKind};
 use self::paint::Canvas;
 use self::theme::*;
 use self::view::*;
@@ -122,6 +125,17 @@ const APPLY_MIN_PROGRESS_MS: u64 = 900;
 const APPLY_SUCCESS_HOLD_MS: u64 = 2600;
 /// 流光完整扫过一枚按钮的周期（秒）。
 const APPLY_SHEEN_PERIOD_S: f32 = 1.45;
+
+/// 开关钮位移 / Toast 入场期间共享时钟的刷新间隔（约 60fps）；只在确有局部动画时运行。
+const MOTION_TICK_MS: u32 = 15;
+/// 仅在局部动画活动期间向 Windows 请求的 1 ms 时钟精度（结束后立即归还）。
+const MOTION_TIMER_PERIOD_MS: u32 = 1;
+/// 既有忙碌微旋转的原始节拍，保持其角速度不变。
+const SPINNER_TICK_MS: u32 = 33;
+/// Windows「显示动画」无障碍偏好（SystemParametersInfoW）。
+const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+/// 用户在辅助功能里切换「显示动画」时立即生效。
+const WM_SETTINGCHANGE: u32 = 0x001A;
 
 /// 应用失败弹窗的文案。会话保护拒绝时直接告诉用户发生了什么、下一步怎么办，
 /// 不再把 `claude agents --json` 之类的内部命令和长技术原因塞进弹窗。
@@ -299,6 +313,31 @@ struct ApplyInFlight {
 struct Toast {
     vm: ToastVm,
     until: Instant,
+    /// Start of the local entrance tween. `None` means "paint settled immediately" (reduced
+    /// motion, headless tests, or an overlay already covers the toast). Cleared by the first
+    /// paint that reaches progress 1; the final local frame is opaque and then stays cached.
+    entrance: Option<Instant>,
+    /// Set only by a real `toast_now`: the first painted frame arms the clock *after* the
+    /// one-time underlay render finishes, so that synchronous page repaint does not consume
+    /// the 240 ms entrance before its first visible frame. Unit fixtures leave it false to
+    /// drive the compositor with an explicit synthetic clock.
+    arm_clock_on_first_paint: bool,
+}
+
+/// Windows accessibility preference: with "Show animations" off, knob travel and toast
+/// entrance collapse to their final state. Business waits (apply minimum progress etc.) are
+/// not affected.
+fn system_reduced_motion() -> bool {
+    let mut enabled: i32 = 1;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            &mut enabled as *mut i32 as *mut c_void,
+            0,
+        )
+    };
+    ok != 0 && enabled == 0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -451,6 +490,12 @@ struct UiState {
 
     spin_angle: f32,
     anim_timer_on: bool,
+    /// Currently scheduled shared-clock interval in milliseconds (0 while stopped).
+    anim_tick_ms: u32,
+    /// Whether this state currently holds a `timeBeginPeriod(1)` request for local motion.
+    motion_timer_boosted: bool,
+    /// Local-only direct tweens (toggle knobs) and Windows' reduced-motion preference.
+    motion: MotionState,
 
     main_geo: Option<MainGeometry>,
     edit_geo: Option<EditorGeometry>,
@@ -470,6 +515,15 @@ struct UiState {
     /// Settings dialog + language list with neutral pointer hover (pressed/focus preserved).
     settings_baseline: Option<Canvas>,
     settings_retained: bool,
+    /// A Settings switch changed real state while only its local pill was repainted. When
+    /// the knob arrives, rebuild once so the decorative dimmed page behind the dialog shows
+    /// the new preference (for example re-masked API keys) instead of the pre-click text.
+    settings_settle_on_motion_end: bool,
+    /// Toast entrance scratch layers, only allocated during the 240 ms local fade. `underlay`
+    /// is the fully painted page without the toast; `layer` receives only the target toast
+    /// rectangle on top of that underlay before local interpolation into the frame.
+    toast_underlay: Option<Canvas>,
+    toast_layer: Option<Canvas>,
 
     // 原生 EDIT 上次落位缓存
     child_shown: [bool; 5],
@@ -667,6 +721,9 @@ impl UiState {
             model_scroll: 0.0,
             spin_angle: 0.0,
             anim_timer_on: false,
+            anim_tick_ms: 0,
+            motion_timer_boosted: false,
+            motion: MotionState::new(system_reduced_motion()),
             main_geo: None,
             edit_geo: None,
             frame_surface: None,
@@ -676,6 +733,9 @@ impl UiState {
             page_backdrop_dirty: true,
             settings_baseline: None,
             settings_retained: false,
+            settings_settle_on_motion_end: false,
+            toast_underlay: None,
+            toast_layer: None,
             child_shown: [false; 5],
             child_rect: [(0, 0, 0, 0); 5],
             child_clipped: [false; 5],
@@ -752,25 +812,187 @@ impl UiState {
         }
     }
 
+    /// Toast entrance is a local overlay animation. It needs a live window, animations enabled
+    /// and no surface painted above the toast (Settings/result/modal cover it).
+    fn toast_entrance_allowed(&self) -> bool {
+        !self.hwnd.is_null()
+            && !self.motion.reduced
+            && !self.settings_open
+            && self.modal.is_none()
+            && self.test_result.is_none()
+            && !self.lang_menu_open
+    }
+
+    /// Drop any in-flight entrance and release its scratch layers; the toast remains visible
+    /// at its settled position until its normal dismissal deadline.
+    fn settle_toast_entrance(&mut self) {
+        if let Some(t) = self.toast.as_mut() {
+            t.entrance = None;
+        }
+        self.toast_underlay = None;
+        self.toast_layer = None;
+    }
+
+    fn toast_entrance_stored(&self) -> bool {
+        self.toast.as_ref().is_some_and(|t| t.entrance.is_some())
+    }
+
+    fn toast_entrance_active(&self, now: Instant) -> bool {
+        self.toast.as_ref().is_some_and(|t| {
+            t.entrance.is_some_and(|start| motion::progress(start, motion::TOAST_IN_MS, now) < 1.0)
+        })
+    }
+
     fn toast_now(&mut self, tone: Tone, text: &str) {
+        let now = Instant::now();
+        let entrance = self.toast_entrance_allowed().then_some(now);
+        if entrance.is_none() {
+            self.toast_underlay = None;
+            self.toast_layer = None;
+        }
         self.toast = Some(Toast {
             vm: ToastVm { tone, text: text.to_string() },
-            until: Instant::now() + Duration::from_millis(TOAST_MS),
+            until: now + Duration::from_millis(TOAST_MS),
+            entrance,
+            arm_clock_on_first_paint: entrance.is_some(),
         });
         unsafe {
             SetTimer(self.hwnd, TIMER_TOAST_ID, TOAST_MS as u32, None);
         }
         self.toast_hover_close = false;
-        self.invalidate();
+        // While Settings is open the toast sits beneath its dimmed composition. Do not
+        // rebuild the whole page (and interrupt knob travel) just to paint something the
+        // dialog covers; the ordinary full render on close or next state change shows it.
+        if !self.settings_retained_active() {
+            self.invalidate();
+        }
+        self.update_anim_timer();
     }
 
     fn hide_toast(&mut self) {
         self.toast = None;
         self.toast_hover_close = false;
+        self.toast_underlay = None;
+        self.toast_layer = None;
         unsafe {
             KillTimer(self.hwnd, TIMER_TOAST_ID);
         }
         self.invalidate();
+        self.update_anim_timer();
+    }
+
+    /// Current knob travel for a Settings toggle. At rest this is the real on/off value; an
+    /// in-flight tween overrides it without touching the persisted/registry state.
+    fn toggle_fraction(&self, kind: ToggleKind, now: Instant) -> f32 {
+        if let Some(v) = self.motion.toggle_value(kind, now) {
+            return v;
+        }
+        match kind {
+            ToggleKind::Autostart => if self.autostart_on { 1.0 } else { 0.0 },
+            ToggleKind::Mask => if self.mask_keys { 1.0 } else { 0.0 },
+        }
+    }
+
+    fn settings_fx(&self, now: Instant) -> SettingsFx {
+        SettingsFx { autostart: self.toggle_fraction(ToggleKind::Autostart, now), mask: self.toggle_fraction(ToggleKind::Mask, now) }
+    }
+
+    /// Start/reverse a knob tween from its on-screen value. Only real interactive toggles in
+    /// the retained Settings surface animate; headless fixtures and reduced motion settle.
+    fn animate_toggle(&mut self, kind: ToggleKind, from: f32, target: bool, now: Instant) {
+        if self.hwnd.is_null() || !self.settings_retained_active() {
+            self.motion.stop_toggle(kind);
+            return;
+        }
+        let target = if target { 1.0 } else { 0.0 };
+        self.motion.retarget_toggle(kind, from, target, now);
+        self.update_anim_timer();
+    }
+
+    /// Logical bounds of a 22-high toggle pill plus room for its antialiased boundary. These
+    /// are the only pixels a knob tick repaints; the rest of the baseline stays untouched.
+    fn toggle_damage_rect(&self, kind: ToggleKind) -> Rect {
+        let g = settings_layout(self.client_w, self.client_h);
+        let r = match kind {
+            ToggleKind::Autostart => g.autostart_toggle,
+            ToggleKind::Mask => g.mask_toggle,
+        };
+        r.inset(-4.0, -4.0)
+    }
+
+    /// Queue local toggle damage for the retained compositor. Never sets `repaint_full`, so a
+    /// tick copies back just these tiny rectangles from the neutral baseline and repaints them.
+    fn invalidate_toggle_local(&mut self, kinds: &[ToggleKind]) {
+        if self.settings_retained_active() {
+            for &kind in kinds {
+                self.pending_damage.push(self.toggle_damage_rect(kind));
+            }
+            unsafe {
+                InvalidateRect(self.hwnd, null(), 0);
+            }
+        }
+    }
+
+    fn invalidate_toast_local(&mut self) {
+        if self.toast_entrance_stored() && !self.settings_retained_active() {
+            unsafe {
+                InvalidateRect(self.hwnd, null(), 0);
+            }
+        }
+    }
+
+    /// A Settings switch changed real state. Do not call `invalidate()` here: that would
+    /// re-render the whole dimmed page and neutral dialog (well over a 180 ms control tween
+    /// on a 200% DPI CPU frame) before the first travel frame could even be painted. The
+    /// cached baseline is allowed to hold the previous knob pixels for this short journey;
+    /// live fx fully overpaints the opaque pills inside the damage clip. The dimmed page
+    /// behind the dialog is decorative while open and is rebuilt from real state on close.
+    /// Queue the unique local rectangles for Settings pointer feedback (hover/pressed).
+    /// Used for press and release so a toggle click paints its pressed tint in ~3 ms and the
+    /// travel tween can start on the very next tick, instead of a 150+ ms full rebuild.
+    fn push_settings_pointer_damage(&mut self, hits: &[Option<Hit>]) {
+        for &hit in hits {
+            if let Some(r) = self.settings_hover_damage(hit) {
+                if !self.pending_damage.contains(&r) {
+                    self.pending_damage.push(r);
+                }
+            }
+        }
+    }
+
+    /// `true` when a pure pointer-feedback change can stay inside the retained frame.
+    fn settings_pointer_local_ready(&self) -> bool {
+        self.settings_retained_active() && self.settings_retained && !self.repaint_full
+    }
+
+    fn repaint_after_toggle_changed(&mut self, kind: ToggleKind) {
+        if self.settings_retained_active() && self.motion.has_stored_tween() {
+            // The retained baseline can be from before this state change. Keep it healthy;
+            // only the toggle's local pixels and the already dimmed page are stale. The
+            // backdrop is refreshed once when the travel clock reports completion.
+            self.settings_settle_on_motion_end = true;
+            self.invalidate_toggle_local(&[kind]);
+        } else {
+            // No travel to wait for (reduced motion, error with no state change, or headless):
+            // show the real target and rebuild the page behind the dialog immediately.
+            self.invalidate();
+        }
+    }
+
+    /// Re-read Windows' "Show animations" preference. Turning it off mid-flight snaps the
+    /// local tweens to their real target values on the next paint.
+    fn refresh_reduced_motion(&mut self) {
+        let reduced = system_reduced_motion();
+        if reduced == self.motion.reduced {
+            return;
+        }
+        self.motion.set_reduced(reduced);
+        if reduced {
+            self.settle_toast_entrance();
+            self.settings_settle_on_motion_end = false;
+            self.invalidate();
+        }
+        self.update_anim_timer();
     }
 
     /// 用户开始下一个操作时立刻收起绿色「应用成功」反馈，避免旧操作的成功状态
@@ -784,18 +1006,74 @@ impl UiState {
         }
     }
 
+    /// Keep one shared clock alive only while a real spinner or a local tween needs it. Local
+/// motion uses ~60 fps; a lone busy spinner keeps its original 33 ms cadence.
     fn update_anim_timer(&mut self) {
+        let now = Instant::now();
         let busy = self.check.is_some() || self.fetch.is_some() || self.update_in_flight.is_some();
+        let local_motion = self.motion.has_active_tween(now) || self.toast_entrance_active(now);
+        let needed = busy || local_motion;
+        let interval = if local_motion { MOTION_TICK_MS } else { SPINNER_TICK_MS };
+        // Default Windows timer granularity (~15.6 ms) quantizes a 16 ms SetTimer into
+        // irregular ~16/31 ms intervals. Hold 1 ms resolution only for the brief local
+        // tween/toast entrance; idle, spinners and all other states keep system defaults.
+        if local_motion && !self.motion_timer_boosted {
+            unsafe { timeBeginPeriod(MOTION_TIMER_PERIOD_MS); }
+            self.motion_timer_boosted = true;
+        } else if !local_motion && self.motion_timer_boosted {
+            unsafe { timeEndPeriod(MOTION_TIMER_PERIOD_MS); }
+            self.motion_timer_boosted = false;
+        }
         unsafe {
-            if busy && !self.anim_timer_on {
-                SetTimer(self.hwnd, TIMER_ANIM_ID, 33, None);
+            if needed && (!self.anim_timer_on || self.anim_tick_ms != interval) {
+                SetTimer(self.hwnd, TIMER_ANIM_ID, interval, None);
                 self.anim_timer_on = true;
-            } else if !busy && self.anim_timer_on {
+                self.anim_tick_ms = interval;
+            } else if !needed && self.anim_timer_on {
                 KillTimer(self.hwnd, TIMER_ANIM_ID);
                 self.anim_timer_on = false;
+                self.anim_tick_ms = 0;
                 self.spin_angle = 0.0;
             }
         }
+    }
+
+    /// One shared-clock tick. Busy spinners may rebuild their page as before; toggle and
+    /// toast ticks only queue local damage, and never trigger a whole-window rebuild.
+    fn on_anim_tick(&mut self) {
+        let now = Instant::now();
+        let busy = self.check.is_some() || self.fetch.is_some() || self.update_in_flight.is_some();
+        if busy {
+            self.spin_angle = (self.spin_angle + 21.0) % 360.0;
+            // An update check spins on the Settings dialog only. Reuse the dimmed page;
+            // main-page/editor spinners can change arbitrary content, so rebuild those.
+            if self.settings_retained_active()
+                && self.check.is_none()
+                && self.fetch.is_none()
+                && self.apply_in_flight.is_none()
+                && self.update_in_flight.is_some()
+            {
+                self.invalidate_overlay_only();
+            } else {
+                self.invalidate();
+            }
+        }
+        // Keep every stored tween until its progress reaches 1; the tick that crosses the end
+        // still repaints the final settled frame locally, then the tween is dropped.
+        if self.motion.service_tweens(now) {
+            if self.settings_settle_on_motion_end && !self.motion.has_stored_tween() && self.settings_retained_active() {
+                // Travel is complete. The last local frames already show the knob at rest;
+                // now pay the one-time full rebuild off the animation's active frames so
+                // content behind the dimmed backdrop reflects the new preference too.
+                self.invalidate();
+            } else {
+                self.invalidate_toggle_local(&ToggleKind::ALL);
+            }
+        }
+        if self.toast_entrance_stored() {
+            self.invalidate_toast_local();
+        }
+        self.update_anim_timer();
     }
 
     // -----------------------------------------------------------------------
@@ -1073,10 +1351,13 @@ impl UiState {
             return;
         }
         self.settings_open = true;
+        self.settings_settle_on_motion_end = false;
         self.settings_focus = 0;
         self.hover = Some(Hit::Settings);
         self.pressed = None;
         self.lang_menu_open = false;
+        // Any page toast is immediately covered by the dimmed Settings composition.
+        self.settle_toast_entrance();
         self.refresh_autostart_state();
         self.invalidate();
     }
@@ -1087,6 +1368,8 @@ impl UiState {
         if !self.settings_open { return; }
         self.lang_menu_open = false;
         self.settings_open = false;
+        self.motion.stop_all_tweens();
+        self.settings_settle_on_motion_end = false;
         self.hover = None;
         self.pressed = None;
         if let Some(inf) = self.update_in_flight.take() {
@@ -1099,9 +1382,14 @@ impl UiState {
     }
 
     fn toggle_mask_keys(&mut self) {
+        let now = Instant::now();
+        // Capture the on-screen position first: a click during travel reverses the knob from
+        // where it currently is, not from either endpoint.
+        let from = self.toggle_fraction(ToggleKind::Mask, now);
         self.mask_keys = !self.mask_keys;
+        self.animate_toggle(ToggleKind::Mask, from, self.mask_keys, now);
         self.persist_prefs();
-        self.invalidate();
+        self.repaint_after_toggle_changed(ToggleKind::Mask);
     }
 
     fn on_update_clicked(&mut self) {
@@ -1862,6 +2150,9 @@ impl UiState {
 
     /// 标题条上的开机自启开关：目标状态取反，写入/清理注册表后以读回结果为准并弹出 toast。
     fn on_autostart_clicked(&mut self) {
+        let now = Instant::now();
+        // Start any travel from the knob's on-screen position (including a reversal mid-flight).
+        let from = self.toggle_fraction(ToggleKind::Autostart, now);
         // 以注册表实际状态为起点：若用户刚在任务管理器/设置里改过，不会因为缓存过时而切反。
         self.refresh_autostart_state();
         let target = !self.autostart_on;
@@ -1892,8 +2183,11 @@ impl UiState {
             }
         }
         self.autostart_default_applied = true;
+        // The knob always settles on what the registry actually reports, never on the
+        // optimistic target. An unchanged result simply stays put.
+        self.animate_toggle(ToggleKind::Autostart, from, self.autostart_on, now);
         self.persist_prefs();
-        self.invalidate();
+        self.repaint_after_toggle_changed(ToggleKind::Autostart);
     }
 
     /// 切换到指定语言：立即更新全局语言、原子写入 prefs、重建字体/占位文案/几何并整窗重绘。
@@ -2173,10 +2467,20 @@ impl UiState {
         if self.settings_open {
             let g = settings_layout(self.client_w, self.client_h);
             let h = g.hit(x, y, self.update_in_flight.is_some());
+            let old_hover = self.hover;
+            let old_pressed = self.pressed;
+            let local = self.settings_pointer_local_ready();
             self.pressed = h;
             self.hover = h;
             if h.is_some() { unsafe { SetCapture(self.hwnd); } }
-            self.invalidate();
+            if local {
+                self.push_settings_pointer_damage(&[old_pressed, old_hover, h]);
+                if !self.pending_damage.is_empty() {
+                    unsafe { InvalidateRect(self.hwnd, null(), 0); }
+                }
+            } else {
+                self.invalidate();
+            }
             return;
         }
         if let Some((ax, ay)) = self.ctx_menu {
@@ -2368,6 +2672,8 @@ impl UiState {
             return;
         }
         let pressed = self.pressed.take();
+        let settings_local = self.settings_pointer_local_ready();
+        let old_hover = self.hover;
         let ours = unsafe { GetCapture() } == self.hwnd;
         if ours {
             unsafe {
@@ -2382,6 +2688,17 @@ impl UiState {
             if cur == Some(p) {
                 self.perform_click(p);
             }
+        }
+        // Release normally clears the pressed tint and restores hover. In Settings that is
+        // local damage. Actions which changed more (opened the language list, started an
+        // update, closed the dialog) already raised `repaint_full` or left the retained
+        // surface, and fall through to the ordinary full invalidation below.
+        if settings_local && self.settings_retained_active() && self.settings_retained && !self.repaint_full {
+            self.push_settings_pointer_damage(&[pressed, old_hover, cur]);
+            if !self.pending_damage.is_empty() {
+                unsafe { InvalidateRect(self.hwnd, null(), 0); }
+            }
+            return;
         }
         self.invalidate();
     }
@@ -4505,25 +4822,7 @@ impl UiState {
                     None => self.hide_toast(),
                 }
             }
-            TIMER_ANIM_ID => {
-                if self.check.is_some() || self.fetch.is_some() || self.update_in_flight.is_some() {
-                    self.spin_angle = (self.spin_angle + 21.0) % 360.0;
-                    // An update check spins on the Settings dialog only. Reuse the dimmed page;
-                    // main-page/editor spinners can change arbitrary content, so rebuild those.
-                    if self.settings_retained_active()
-                        && self.check.is_none()
-                        && self.fetch.is_none()
-                        && self.apply_in_flight.is_none()
-                        && self.update_in_flight.is_some()
-                    {
-                        self.invalidate_overlay_only();
-                    } else {
-                        self.invalidate();
-                    }
-                } else {
-                    self.update_anim_timer();
-                }
-            }
+            TIMER_ANIM_ID => self.on_anim_tick(),
             TIMER_APPLY_ID => self.poll_apply(),
             _ => {}
         }
@@ -4564,11 +4863,13 @@ impl UiState {
     }
 
     /// Settings dialog and its language popup above an already dimmed base. No scrim/page.
-    fn paint_settings_overlay(&mut self, c: &mut Canvas) {
+    /// `fx` supplies direct-drawn knob travel; the neutral baseline always passes settled
+    /// values while clipped damage passes the live wall-clock values.
+    fn paint_settings_overlay(&mut self, c: &mut Canvas, fx: &SettingsFx) {
         let (w, h) = c.logical_size();
         let vm = self.make_settings_vm();
         let g = settings_layout(w, h);
-        view_settings::paint_settings_surface(c, &vm, &g);
+        view_settings::paint_settings_surface_with_fx(c, &vm, &g, fx);
         if self.lang_menu_open {
             if let Some(menu) = self.lang_menu_layout() {
                 let hover = match self.hover { Some(Hit::LanguageItem(i)) => Some(i), _ => None };
@@ -4582,6 +4883,13 @@ impl UiState {
     /// repaint those clips with the live hover/pressed state. Rounded corners, ClearType and
     /// all other pixels still come from the same painters — no alternate UI renderer exists.
     fn paint_settings_retained(&mut self, hdc: HDC, cw: i32, ch: i32) {
+        let now = Instant::now();
+        self.paint_settings_retained_at(hdc, cw, ch, now);
+    }
+
+    /// Clock-injected form of the retained compositor, so tests can sample exact wall-clock
+    /// values of knob travel without relying on how long a debug build takes to paint.
+    fn paint_settings_retained_at(&mut self, hdc: HDC, cw: i32, ch: i32, now: Instant) {
         let scale = self.scale;
         let mut frame = match self.frame_surface.take() {
             Some(c) if Self::canvas_matches(&c, cw, ch, scale) => c,
@@ -4609,7 +4917,8 @@ impl UiState {
             // Render neutral hover into the same compositor. The baseline deliberately omits
             // hover so restoring an old region never resurrects its highlight.
             let actual_hover = self.hover.take();
-            self.paint_settings_overlay(&mut frame);
+            let settled = SettingsFx::settled(self.autostart_on, self.mask_keys);
+            self.paint_settings_overlay(&mut frame, &settled);
             self.hover = actual_hover;
             match self.settings_baseline.as_mut() {
                 Some(base) => base.copy_all_from(&frame),
@@ -4621,11 +4930,20 @@ impl UiState {
             }
             self.settings_retained = true;
             self.repaint_full = false;
+            self.settings_settle_on_motion_end = false;
             self.pending_damage.clear();
             // A full rebuild can be triggered while the pointer is already over a control
             // (click, focus change, animation tick). Paint that live hover over the neutral base.
             if let Some(r) = self.settings_hover_damage(self.hover) {
                 self.pending_damage.push(r);
+            }
+            // A full rebuild can also happen while a knob is mid-flight (focus, busy spinner,
+            // etc.). The neutral baseline is settled, so the live value must be re-overlaid
+            // over each travelling control's tiny rectangle.
+            if self.motion.has_stored_tween() {
+                for kind in ToggleKind::ALL {
+                    self.pending_damage.push(self.toggle_damage_rect(kind));
+                }
             }
         }
         if !self.pending_damage.is_empty() {
@@ -4635,15 +4953,86 @@ impl UiState {
                     frame.copy_rect_from(base, r);
                 }
             }
+            // One wall-clock sample for the whole frame, so simultaneously damaged controls
+            // cannot disagree about time. At/past the end this equals the real on/off values.
+            let fx = self.settings_fx(now);
             for &r in &damage {
                 frame.push_clip(r);
-                self.paint_settings_overlay(&mut frame);
+                self.paint_settings_overlay(&mut frame, &fx);
                 frame.pop_clip();
             }
         }
         self.sync_children();
         frame.present(hdc);
         self.frame_surface = Some(frame);
+    }
+
+    /// Padded logical rectangle a toast entrance can touch: the pill, its soft shadow (up to
+    /// 6 px below) and the full 8 px rise, plus a small antialiasing margin. All fade work is
+    /// confined to this box; the rest of the 200% DPI frame is never scanned per tick.
+    fn toast_entrance_area(toast: Rect) -> Rect {
+        Rect::new(toast.x - 4.0, toast.y - 4.0, toast.w + 8.0, toast.h + motion::TOAST_RISE + 24.0)
+    }
+
+    fn toast_buffers_valid(&self, cw: i32, ch: i32) -> bool {
+        let under_ok = self.toast_underlay.as_ref().is_some_and(|c| Self::canvas_matches(c, cw, ch, self.scale));
+        let layer_ok = self.toast_layer.as_ref().is_some_and(|c| Self::canvas_matches(c, cw, ch, self.scale));
+        under_ok && layer_ok
+    }
+
+    /// Render the whole page *without* the toast, keeping the real toast state intact. This is
+    /// the opaque underlay used to restore only the toast's own rectangle. The normal painter
+    /// is reused untouched; only the notification call is suppressed.
+    fn render_toast_underlay(&mut self, c: &mut Canvas) {
+        let saved = self.toast.take();
+        self.render_frame(c);
+        self.toast = saved;
+    }
+
+    /// Composite the entrance for the toast's local rectangle only. `layer` is reset from the
+    /// underlay, receives the opaque target toast at its current rise offset, and is blended
+    /// into `frame` by the eased opacity. Once progress reaches 1 the exact target pixels are
+    /// copied back, the entrance is marked finished and one more ordinary frame is never
+    /// needed: the cached frame already equals the settled rendering.
+    fn composite_toast_entrance(&mut self, frame: &mut Canvas, now: Instant) {
+        let Some(t) = self.toast.as_ref() else { return };
+        let Some(start) = t.entrance else { return };
+        let (toast, close) = self.toast_rects_for(&t.vm);
+        let hover_close = self.toast_hover_close;
+        let raw = motion::progress(start, motion::TOAST_IN_MS, now);
+        let eased = motion::ease_standard(raw);
+        let finished = raw >= 1.0;
+        let alpha = if finished { 1.0 } else { eased };
+        let dy = if finished { 0.0 } else { motion::TOAST_RISE * (1.0 - eased) };
+        let raw_area = Self::toast_entrance_area(toast);
+        // The toast sits near the bottom edge; its padded shadow box can extend past the
+        // client area. Canvas copies/blends require an in-bounds rectangle, so clip it to
+        // the frame once here (offscreen shadow pixels do not exist in either layer).
+        let (lw, lh) = frame.logical_size();
+        let (ax0, ay0) = (raw_area.x.max(0.0), raw_area.y.max(0.0));
+        let (ax1, ay1) = (raw_area.right().min(lw), raw_area.bottom().min(lh));
+        if ax1 <= ax0 || ay1 <= ay0 {
+            return;
+        }
+        let area = Rect::new(ax0, ay0, ax1 - ax0, ay1 - ay0);
+        let (Some(under), Some(layer)) = (self.toast_underlay.as_ref(), self.toast_layer.as_mut()) else { return };
+        // Restore the clean underlay in the target scratch, then draw only the opaque toast
+        // pixels at their current offset. The rest of `layer` is never read or written here.
+        layer.copy_rect_from(under, area);
+        view_overlay::paint_toast(layer, &t.vm, toast.offset(0.0, dy), close.offset(0.0, dy), hover_close);
+        if finished {
+            frame.copy_rect_from(layer, area);
+        } else {
+            // Interpolate from the clean underlay, not from the previous partially faded
+            // frame. Shadows drawn into `layer` already sit on the underlay and fade with it.
+            frame.copy_rect_from(under, area);
+            frame.blend_rect_from(layer, area, alpha);
+        }
+        if finished {
+            if let Some(t) = self.toast.as_mut() {
+                t.entrance = None;
+            }
+        }
     }
 
     fn paint(&mut self, hdc: HDC) {
@@ -4664,7 +5053,7 @@ impl UiState {
             Some(c) if Self::canvas_matches(&c, cw, ch, self.scale) => c,
             _ => Canvas::new(cw, ch, self.scale),
         };
-        self.render_frame(&mut c);
+        self.paint_page_frame(&mut c, cw, ch, Instant::now());
         c.present(hdc);
         self.frame_surface = Some(c);
         self.repaint_full = false;
@@ -4675,10 +5064,63 @@ impl UiState {
             self.settings_baseline = None;
         }
     }
+
+    /// Non-Settings compositor. An entrance first paints the toast-less underlay once, then
+    /// every following tick reuses the cached underlay and updates only the toast rectangle:
+    /// no page repaint, no full-window blend and no text rendering outside that local box.
+    fn paint_page_frame(&mut self, c: &mut Canvas, cw: i32, ch: i32, now: Instant) {
+        if self.toast_entrance_stored() && !self.toast_entrance_allowed() {
+            self.settle_toast_entrance();
+        }
+        if self.toast_entrance_stored() {
+            // Only the first frame of an entrance (or one following a real state change)
+            // rebuilds the underlay. Later timer ticks reuse both cached layers.
+            let mut composite_at = now;
+            if self.repaint_full || !self.toast_buffers_valid(cw, ch) {
+                self.render_toast_underlay(c);
+                let scale = self.scale;
+                let mut under = match self.toast_underlay.take() {
+                    Some(u) if Self::canvas_matches(&u, cw, ch, scale) => u,
+                    _ => Canvas::new(cw, ch, scale),
+                };
+                under.copy_all_from(c);
+                self.toast_underlay = Some(under);
+                let layer = match self.toast_layer.take() {
+                    Some(l) if Self::canvas_matches(&l, cw, ch, scale) => l,
+                    _ => Canvas::new(cw, ch, scale),
+                };
+                self.toast_layer = Some(layer);
+                // Arm a fresh entrance only now, when the underlay and scratch are ready.
+                // The first visible tick can then follow immediately; a full state repaint
+                // during an already-running entrance does not restart its clock.
+                if let Some(t) = self.toast.as_mut() {
+                    if std::mem::take(&mut t.arm_clock_on_first_paint) && t.entrance.is_some() {
+                        let ready = Instant::now();
+                        t.entrance = Some(ready);
+                        composite_at = ready;
+                    }
+                }
+            }
+            self.composite_toast_entrance(c, composite_at);
+            if !self.toast_entrance_stored() {
+                // Final opaque frame is already in `c`; release the entrance scratch.
+                self.toast_underlay = None;
+                self.toast_layer = None;
+            }
+        } else {
+            self.render_frame(c);
+            self.toast_underlay = None;
+            self.toast_layer = None;
+        }
+    }
 }
 
 impl Drop for UiState {
     fn drop(&mut self) {
+        if self.motion_timer_boosted {
+            unsafe { timeEndPeriod(MOTION_TIMER_PERIOD_MS); }
+            self.motion_timer_boosted = false;
+        }
         if let Some(inf) = self.check.take() {
             inf.cancel.store(true, Ordering::SeqCst);
             if let Some(j) = inf.join {
@@ -5401,6 +5843,10 @@ unsafe extern "system" fn wnd_proc(
                 state.sync_children();
                 state.invalidate();
             }
+            0
+        }
+        WM_SETTINGCHANGE => {
+            state.refresh_reduced_motion();
             0
         }
         WM_PAINT => {
@@ -6814,6 +7260,204 @@ mod tests {
         st.paint_settings_retained(null_mut(), cw, ch);
         check(&mut st, "overlay-only rebuild");
         assert!(!st.page_backdrop_dirty);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Toggle travel is drawn straight into the Canvas: the neutral Settings baseline stays
+    /// cached, only the knob's damaged rectangles are re-composited per tick, no full rebuild
+    /// flag is raised, and progress 0/mid/1 show on, intermediate, and off pixels respectively.
+    #[test]
+    fn settings_toggle_tick_repaints_only_local_damage_and_interpolates_in_canvas() {
+        let (mut st, dir) = settings_test_state(2.0);
+        let (cw, ch) = (2504, 1840);
+        st.focus = Some(Focus::Settings);
+        st.mask_keys = false;
+        st.settings_retained = false;
+        let t0 = Instant::now();
+        // Start on the "on" pixel position even though the real target value is already off:
+        // this is exactly the hand-off after flipping the persisted boolean.
+        st.motion.retarget_toggle(ToggleKind::Mask, 1.0, 0.0, t0);
+        st.invalidate();
+        st.paint_settings_retained_at(null_mut(), cw, ch, t0);
+        assert!(!st.repaint_full && st.settings_retained && !st.page_backdrop_dirty);
+        assert!(st.pending_damage.is_empty(), "damage consumed by the local pass");
+        let g = settings_layout(1252.0, 920.0);
+        let toggle = g.mask_toggle;
+        assert_eq!((toggle.w, toggle.h), (SETTINGS_TOGGLE_W, SETTINGS_TOGGLE_H));
+        let start_pixels = st.frame_surface.as_ref().unwrap().pixels().to_vec();
+        let pixels_of = |frame: &mut UiState| -> Vec<u32> {
+            let mut reference = Canvas::new(cw, ch, frame.scale);
+            frame.render_frame(&mut reference);
+            unsafe { windows_sys::Win32::Graphics::Gdi::GdiFlush(); }
+            reference.pixels().to_vec()
+        };
+        // A full render with the semantic value ON is the pixel reference for travel 1.0.
+        // The persisted value stays OFF; only the in-flight visual value is ON at t0.
+        st.mask_keys = true;
+        let on_reference = pixels_of(&mut st);
+        st.mask_keys = false;
+        assert!(!st.mask_keys);
+        let off_reference = pixels_of(&mut st);
+        let first_diff = |a: &[u32], b: &[u32]| a.iter().zip(b).enumerate().find(|(_, (x, y))| x != y).map(|(i, _)| (i % cw as usize, i / cw as usize));
+        assert_eq!(first_diff(&start_pixels, &on_reference), None, "at t0 live fx must draw the old ON pixels over the settled baseline");
+        assert_ne!(first_diff(&start_pixels, &off_reference), None);
+
+        // A timer tick mid-flight queues only local rectangles and never asks for a rebuild.
+        let before_pixels = st.frame_surface.as_ref().unwrap().pixels().to_vec();
+        let mid = t0 + motion::ms(60.0);
+        assert!(st.motion.service_tweens(mid));
+        let stamp = st.settings_backdrop.as_ref().unwrap().pixels().as_ptr() as usize;
+        st.invalidate_toggle_local(&ToggleKind::ALL);
+        assert!(!st.repaint_full, "a tween tick must never request a full-window rebuild");
+        assert!(!st.page_backdrop_dirty);
+        assert_eq!(st.pending_damage.len(), 2, "only the two tiny toggle pills are damaged");
+        for r in &st.pending_damage {
+            assert!(r.w <= 52.0 && r.h <= 34.0, "toggle damage must stay local: {r:?}");
+        }
+        st.paint_settings_retained_at(null_mut(), cw, ch, mid);
+        assert!(!st.repaint_full && st.pending_damage.is_empty());
+        assert_eq!(st.settings_backdrop.as_ref().unwrap().pixels().as_ptr() as usize, stamp, "dimmed page cache is reused, never re-rendered");
+        let mid_pixels = st.frame_surface.as_ref().unwrap().pixels();
+        assert_ne!(first_diff(mid_pixels, &before_pixels), None, "mid-flight pixels move");
+        assert_ne!(first_diff(mid_pixels, &on_reference), None, "mid-flight is not settled ON");
+        assert_ne!(first_diff(mid_pixels, &off_reference), None, "mid-flight is not settled OFF");
+        // Only the padded mask pill may differ from the previous presented frame; every other
+        // pixel of the 2504x1840 surface is untouched by this tick.
+        let area = st.toggle_damage_rect(ToggleKind::Mask);
+        let ax0 = (area.x * 2.0).floor().max(0.0) as usize;
+        let ay0 = (area.y * 2.0).floor().max(0.0) as usize;
+        let ax1 = ((area.right() * 2.0).ceil() as usize).min(cw as usize);
+        let ay1 = ((area.bottom() * 2.0).ceil() as usize).min(ch as usize);
+        let mut changed_inside = 0;
+        let mut changed_outside = 0;
+        for y in 0..ch as usize {
+            let row = &before_pixels[y * cw as usize..][..cw as usize];
+            let now_row = &mid_pixels[y * cw as usize..][..cw as usize];
+            for x in 0..cw as usize {
+                if row[x] != now_row[x] {
+                    if x >= ax0 && x < ax1 && y >= ay0 && y < ay1 {
+                        changed_inside += 1;
+                    } else {
+                        changed_outside += 1;
+                    }
+                }
+            }
+        }
+        assert!(changed_inside > 0, "knob/track pixels must actually travel inside the pill");
+        assert_eq!(changed_outside, 0, "knob tick must not touch any pixel outside its local rectangle");
+
+        // At the end the tween is dropped on the service tick, the prior tick still paints the
+        // exact settled OFF pixels locally, and the clock can stop.
+        let end = t0 + motion::ms(motion::TOGGLE_MS + 1.0);
+        assert!(st.motion.service_tweens(end));
+        assert!(!st.motion.has_stored_tween());
+        assert!(!st.motion.has_active_tween(end));
+        st.invalidate_toggle_local(&ToggleKind::ALL);
+        st.paint_settings_retained_at(null_mut(), cw, ch, end);
+        let final_pixels = st.frame_surface.as_ref().unwrap().pixels();
+        assert_eq!(first_diff(final_pixels, &off_reference), None, "final local frame equals settled OFF rendering");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Toast entrance at 200%: only the toast's padded pill rectangle is blended on each
+    /// tick, everything outside it remains byte-identical to the cached underlay, the
+    /// scratch layers are allocated once and reused, and the final local frame is
+    /// pixel-identical to an ordinary settled render. No whole-window alpha blend exists.
+    #[test]
+    fn toast_entrance_blends_only_its_own_rectangle_and_settles_to_full_paint_pixels() {
+        let (mut st, dir) = settings_test_state(2.0);
+        st.settings_open = false;
+        // Deterministic animation-enabled clock fixture; no Win32 call is made with this
+        // non-null sentinel in the headless composition path (only KillTimer on cleanup).
+        st.hwnd = 1usize as HWND;
+        st.motion.reduced = false;
+        let t0 = Instant::now();
+        st.toast = Some(Toast {
+            vm: ToastVm { tone: Tone::Info, text: "Local toast preview".into() },
+            until: t0 + Duration::from_millis(TOAST_MS),
+            entrance: Some(t0),
+            arm_clock_on_first_paint: false,
+        });
+        st.invalidate();
+        let (cw, ch) = (2504, 1840);
+        let (tr, _) = st.toast_rects_for(&st.toast.as_ref().unwrap().vm);
+        let area = UiState::toast_entrance_area(tr);
+        let (x0, y0) = ((area.x * 2.0).floor() as usize, (area.y * 2.0).floor() as usize);
+        let (x1, y1) = (((area.right() * 2.0).ceil() as usize).min(cw as usize), ((area.bottom() * 2.0).ceil() as usize).min(ch as usize));
+        let inside = |x: usize, y: usize| x >= x0 && x < x1 && y >= y0 && y < y1;
+        let area_pixels = (x1 - x0) * (y1 - y0);
+        assert!(area_pixels * 10 < (cw as usize) * (ch as usize), "toast damage must be a small fraction of the frame: {area_pixels} px");
+        let mut frame = Canvas::new(cw, ch, 2.0);
+
+        // First presented frame after toast_now: full underlay once + local blend at t=60ms.
+        let first_at = t0 + motion::ms(60.0);
+        assert!(motion::progress(t0, motion::TOAST_IN_MS, first_at) > 0.0 && motion::progress(t0, motion::TOAST_IN_MS, first_at) < 1.0);
+        st.paint_page_frame(&mut frame, cw, ch, first_at);
+        st.repaint_full = false; // what paint() records after presenting
+        assert!(st.toast_entrance_stored() && st.toast_buffers_valid(cw, ch));
+        let under_ptr = st.toast_underlay.as_ref().unwrap().pixels().as_ptr() as usize;
+        let layer_ptr = st.toast_layer.as_ref().unwrap().pixels().as_ptr() as usize;
+        let first_pixels = frame.pixels().to_vec();
+        let (mut inside_changed, mut outside_changed, mut alpha_changed) = (0usize, 0usize, 0usize);
+        {
+            let under = st.toast_underlay.as_ref().unwrap().pixels();
+            for y in 0..ch as usize {
+                let row = &first_pixels[y * cw as usize..][..cw as usize];
+                let base = &under[y * cw as usize..][..cw as usize];
+                for x in 0..cw as usize {
+                    if row[x] != base[x] {
+                        if inside(x, y) { inside_changed += 1; } else { outside_changed += 1; }
+                    }
+                    // GDI does not maintain the alpha byte; the CPU blend owns it and must
+                    // leave exactly the destination byte it found on the DIB.
+                    if (row[x] >> 24) != (base[x] >> 24) { alpha_changed += 1; }
+                }
+            }
+        }
+        assert!(inside_changed > 0, "entrance is visible inside its own rectangle");
+        assert_eq!(outside_changed, 0, "pixels outside the toast rectangle equal the toast-less underlay");
+        assert_eq!(alpha_changed, 0, "local blend must preserve the backing store's alpha byte");
+        assert_eq!(st.settings_backdrop.as_ref().map(|c| c.pixels().as_ptr() as usize), None);
+
+        // Second tick (t=140ms): reuse the same scratch allocations; never re-render the page.
+        let second_at = t0 + motion::ms(140.0);
+        st.paint_page_frame(&mut frame, cw, ch, second_at);
+        assert_eq!(st.toast_underlay.as_ref().unwrap().pixels().as_ptr() as usize, under_ptr, "underlay is reused, not rebuilt");
+        assert_eq!(st.toast_layer.as_ref().unwrap().pixels().as_ptr() as usize, layer_ptr, "target scratch is reused");
+        assert!(st.toast_entrance_stored());
+        let (mut moved_inside, mut moved_outside) = (0usize, 0usize);
+        {
+            let under = st.toast_underlay.as_ref().unwrap().pixels();
+            let mid = frame.pixels();
+            for y in 0..ch as usize {
+                let now_row = &mid[y * cw as usize..][..cw as usize];
+                let prev_row = &first_pixels[y * cw as usize..][..cw as usize];
+                let base = &under[y * cw as usize..][..cw as usize];
+                for x in 0..cw as usize {
+                    if now_row[x] != base[x] && !inside(x, y) { moved_outside += 1; }
+                    if now_row[x] != prev_row[x] {
+                        if inside(x, y) { moved_inside += 1; } else { moved_outside += 1; }
+                    }
+                }
+            }
+        }
+        assert!(moved_inside > 0, "toast advance changes its local pixels");
+        assert_eq!(moved_outside, 0, "a timer tick must not alter a single pixel outside the toast rectangle");
+
+        // Final tick at t=251ms: exact opaque target, entrance done, scratch released. A
+        // subsequent ordinary paint is unnecessary because this frame already equals it.
+        st.paint_page_frame(&mut frame, cw, ch, t0 + motion::ms(motion::TOAST_IN_MS + 1.0));
+        assert!(!st.toast_entrance_stored(), "entrance finished");
+        assert!(st.toast_underlay.is_none() && st.toast_layer.is_none(), "scratch layers released after entrance");
+        let mut reference = Canvas::new(cw, ch, st.scale);
+        st.render_frame(&mut reference);
+        unsafe { windows_sys::Win32::Graphics::Gdi::GdiFlush(); }
+        let first = frame.pixels().iter().zip(reference.pixels()).enumerate().find(|(_, (a, b))| a != b).map(|(i, _)| (i % cw as usize, i / cw as usize));
+        assert_eq!(first, None, "final local frame must be pixel-identical to a settled full render");
+        st.hide_toast();
+        assert!(st.toast.is_none());
         drop(st);
         let _ = std::fs::remove_dir_all(&dir);
     }

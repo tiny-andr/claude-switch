@@ -1083,6 +1083,52 @@ fn copy_device_rows(&mut self, src: &Canvas, x0: i32, y0: i32, x1: i32, y1: i32)
         self.copy_device_rows(src, x0, y0, x1, y1);
     }
 
+    /// Interpolate a small opaque target rectangle over an opaque underlay already present
+    /// on this canvas. Only the snapped local damage is touched (used by the toast entrance
+    /// to cross-fade its own box); RGB channels blend with an 8-bit weight and the backing
+    /// store's alpha byte is preserved unchanged. The caller restores the underlay each step.
+    pub fn blend_rect_from(&mut self, src: &Canvas, r: Rect, opacity: f32) {
+        if !r.x.is_finite() || !r.y.is_finite() || !r.w.is_finite() || !r.h.is_finite() || r.w <= 0.0 || r.h <= 0.0 {
+            return;
+        }
+        if std::ptr::eq(self, src) || self.dib.width != src.dib.width || self.dib.height != src.dib.height {
+            return;
+        }
+        if !opacity.is_finite() || opacity <= 0.0 {
+            return;
+        }
+        let x0 = ((r.x * self.scale).floor().clamp(-DEV_LIMIT, DEV_LIMIT)) as i32;
+        let y0 = ((r.y * self.scale).floor().clamp(-DEV_LIMIT, DEV_LIMIT)) as i32;
+        let x1 = (((r.x + r.w) * self.scale).ceil().clamp(-DEV_LIMIT, DEV_LIMIT)) as i32;
+        let y1 = (((r.y + r.h) * self.scale).ceil().clamp(-DEV_LIMIT, DEV_LIMIT)) as i32;
+        if x0 < 0 || y0 < 0 || x1 > self.dib.width || y1 > self.dib.height || x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        if opacity >= 1.0 {
+            self.copy_device_rows(src, x0, y0, x1, y1);
+            return;
+        }
+        self.flush_gdi();
+        src.flush_gdi();
+        let w = (opacity.clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
+        let inv = 256 - w;
+        let stride = self.dib.width as usize;
+        for py in y0..y1 {
+            let row = py as usize * stride;
+            for px in x0..x1 {
+                let offset = row + px as usize;
+                unsafe {
+                    let s = *(src.dib.bits as *const u32).add(offset);
+                    let d = &mut *(self.dib.bits as *mut u32).add(offset);
+                    let r = (((*d >> 16) & 0xFF) * inv + ((s >> 16) & 0xFF) * w + 128) >> 8;
+                    let g = (((*d >> 8) & 0xFF) * inv + ((s >> 8) & 0xFF) * w + 128) >> 8;
+                    let b = ((*d & 0xFF) * inv + (s & 0xFF) * w + 128) >> 8;
+                    *d = (*d & 0xFF00_0000) | (r << 16) | (g << 8) | b;
+                }
+            }
+        }
+    }
+
 /// 用解析覆盖率把一个或多个有向闭合轮廓（顺时针为正向；内轮廓反向即做外减内）
     /// 以实心颜色合成进画布 DIB。
     fn rasterize_contours_solid(&mut self, contours: &[Vec<Pt>], color: u32) {
@@ -3722,5 +3768,43 @@ mod tests {
                 mid
             );
         }
+    }
+
+    #[test]
+    fn blend_rect_from_interpolates_only_local_damage_and_keeps_opaque_backing() {
+        let mut dst = Canvas::new(8, 8, 1.0);
+        dst.clear(0xFF00_0000);
+        let mut src = Canvas::new(8, 8, 1.0);
+        src.clear(0xFFFF_FFFF);
+        let area = Rect::new(2.0, 2.0, 4.0, 4.0);
+        dst.blend_rect_from(&src, area, 0.5);
+        // Inside: 50% of black -> white; outside stays untouched.
+        assert_eq!(dst.pixel(2, 2), 0xFF80_8080);
+        assert_eq!(dst.pixel(5, 5), 0xFF80_8080);
+        assert_eq!(dst.pixel(1, 2), 0xFF00_0000);
+        assert_eq!(dst.pixel(6, 2), 0xFF00_0000);
+        assert_eq!(dst.pixel(2, 6), 0xFF00_0000);
+        // Zero is a no-op, one copies the target; backing alpha remains opaque.
+        dst.blend_rect_from(&src, area, 0.0);
+        assert_eq!(dst.pixel(2, 2), 0xFF80_8080);
+        dst.blend_rect_from(&src, area, 1.0);
+        assert_eq!(dst.pixel(2, 2), 0xFFFF_FFFF);
+        assert_eq!(dst.pixel(1, 1), 0xFF00_0000);
+        // Fractional logical bounds snap outward so antialiased edges blend completely.
+        let mut fractional = Canvas::new(8, 8, 1.0);
+        fractional.clear(0xFF00_0000);
+        fractional.blend_rect_from(&src, Rect::new(2.5, 2.5, 1.0, 1.0), 0.25);
+        for y in 2..=3 {
+            for x in 2..=3 {
+                assert_eq!(fractional.pixel(x, y), 0xFF40_4040, "snapped pixel ({x},{y})");
+            }
+        }
+        assert_eq!(fractional.pixel(1, 2), 0xFF00_0000);
+        // Mismatched surfaces and out-of-range rectangles are ignored, never read OOB.
+        let mut small = Canvas::new(4, 4, 1.0);
+        small.clear(0xFFFF_FFFF);
+        fractional.blend_rect_from(&small, area, 0.5);
+        fractional.blend_rect_from(&src, Rect::new(-4.0, -4.0, 20.0, 20.0), 0.5);
+        assert_eq!(fractional.pixel(2, 2), 0xFF40_4040);
     }
 }
