@@ -14,6 +14,7 @@ use base64::Engine as _;
 use claude_switch::model::{AuthMode, Provider};
 use claude_switch::netcheck::{self, KeyCheckStatus, ModelListStatus};
 use claude_switch::proxy::{self, ProxyConfig, ProxyScheme, ProxyTestStatus};
+use claude_switch::tools::{self, ReleaseFailure, ReleaseState};
 use claude_switch::update::{self, UpdateStatus};
 
 const FAKE_USER: &str = "fake-proxy-user";
@@ -490,5 +491,55 @@ fn invalid_config_is_rejected_before_any_request_and_disabled_means_direct() {
     let (upstream, _seen, server) = spawn_upstream(MESSAGE_JSON, 1);
     let key = netcheck::check_key_with_proxy(&provider(&upstream), "fake-model", &NO_PROXY, timeout, &disabled);
     assert_eq!(key.status, KeyCheckStatus::Usable, "{}", key.summary);
+    server.join().unwrap();
+}
+
+#[test]
+fn tools_release_metadata_check_uses_explicit_proxy_and_disabled_means_direct() {
+    // Merged behavior: the Tools "latest" metadata request is ClaudeSwitch's own online action,
+    // so an enabled proxy routes it (SOCKS5 and HTTP forward, with credentials) and a disabled
+    // proxy connects directly. Only loopback sockets and fake credentials are used here.
+    let timeout = Duration::from_secs(8);
+    let latest = "2.1.354\n";
+
+    let (http_port, seen, http) = spawn_http_proxy(Some((FAKE_USER, FAKE_PASS)), 1);
+    let (upstream, origin_seen, server) = spawn_upstream(latest, 1);
+    let cfg = ProxyConfig { username: FAKE_USER.into(), password: FAKE_PASS.into(), ..config(ProxyScheme::Http, http_port) };
+    let endpoint = format!("{upstream}/claude-code-releases/latest");
+    let result = tools::check_latest_for_at_with_proxy(&endpoint, &cfg, "2.1.353", &NO_PROXY, timeout);
+    assert_eq!(result.state, ReleaseState::UpdateAvailable { latest: "2.1.354".into() }, "{result:?}");
+    assert_eq!(result.http_status, Some(200));
+    let proxy_request = seen.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(proxy_request.method, "GET");
+    assert!(proxy_request.target.starts_with("http://127.0.0.1:"), "HTTP forward proxy receives an absolute-form target");
+    assert!(proxy_request.header("proxy-authorization").is_some(), "proxy credentials authenticate only to the proxy");
+    let origin_request = origin_seen.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(origin_request.target, "/claude-code-releases/latest");
+    assert!(origin_request.header("proxy-authorization").is_none(), "the origin never sees proxy credentials");
+    assert!(origin_request.header("authorization").is_none(), "no Claude/provider credentials are attached");
+    server.join().unwrap();
+    http.join().unwrap();
+
+    let (socks_port, socks) = spawn_socks5(Some((FAKE_USER, FAKE_PASS)), 1);
+    let (upstream, _seen, server) = spawn_upstream(latest, 1);
+    let cfg = ProxyConfig { username: FAKE_USER.into(), password: FAKE_PASS.into(), ..config(ProxyScheme::Socks5, socks_port) };
+    let endpoint = format!("{upstream}/claude-code-releases/latest");
+    let result = tools::check_latest_for_at_with_proxy(&endpoint, &cfg, "2.1.353", &NO_PROXY, timeout);
+    assert_eq!(result.state, ReleaseState::UpdateAvailable { latest: "2.1.354".into() }, "{result:?}");
+    server.join().unwrap();
+    socks.join().unwrap();
+
+    // Invalid enabled configuration is rejected before any socket is opened.
+    let bad = ProxyConfig { host: "http://not-a-host".into(), ..ProxyConfig::default() };
+    let rejected = tools::check_latest_for_at_with_proxy(&endpoint, &bad, "2.1.353", &NO_PROXY, timeout);
+    assert!(matches!(rejected.state, ReleaseState::Unknown { reason: ReleaseFailure::Network }), "{rejected:?}");
+    assert_eq!(rejected.http_status, None);
+
+    // Disabled ignores leftover fields and talks directly to the loopback test origin.
+    let disabled = ProxyConfig { enabled: false, host: "127.0.0.1".into(), port: socks_port, username: FAKE_USER.into(), password: FAKE_PASS.into(), ..ProxyConfig::default() };
+    let (upstream, _seen, server) = spawn_upstream(latest, 1);
+    let endpoint = format!("{upstream}/claude-code-releases/latest");
+    let result = tools::check_latest_for_at_with_proxy(&endpoint, &disabled, "2.1.353", &NO_PROXY, timeout);
+    assert_eq!(result.state, ReleaseState::UpdateAvailable { latest: "2.1.354".into() }, "{result:?}");
     server.join().unwrap();
 }

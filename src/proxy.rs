@@ -1,5 +1,7 @@
 //! Outbound proxy preferences shared by ClaudeSwitch's own online actions (GUI key checks,
-//! model lists, update checks and the explicit connectivity test; CLI `models` / `check`).
+//! model lists, update checks, Tools `latest` release metadata checks and the explicit
+//! connectivity test; CLI `models` / `check` / `tools status`). The official Claude Code
+//! installer runs as Anthropic's own PowerShell process and keeps its own network settings.
 //! These preferences do not configure Claude Code or its environment.
 //!
 //! Two explicit proxy schemes are supported: SOCKS5 (RFC 1928, optionally RFC 1929

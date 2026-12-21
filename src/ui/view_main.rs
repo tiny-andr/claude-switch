@@ -607,6 +607,14 @@ fn paint_wb_head(c: &mut Canvas, vm: &MainVm, g: &MainGeometry) {
     ss.focused = vm.focus == Some(Focus::Settings);
     draw_button(c, g.settings_btn, ButtonStyle::Soft, Some(Icon::Settings), t("btn.settings"), 14.0, 18.0, 8.0, 16.0, 16.0, &ss);
 
+    // Tools: same Soft capsule immediately to the right of Settings.
+    let mut ts = BtnState::under(SURFACE);
+    ts.disabled = !vm.enabled.tools;
+    ts.hover = vm.hover == Some(Hit::Tools) && !ts.disabled;
+    ts.pressed = vm.pressed == Some(Hit::Tools) && !ts.disabled;
+    ts.focused = vm.focus == Some(Focus::Tools);
+    draw_button(c, g.tools_btn, ButtonStyle::Soft, Some(Icon::Tools), t("btn.tools"), 14.0, 18.0, 8.0, 16.0, 16.0, &ts);
+
     // 新增供应商：Soft 胶囊。
     let mut st = BtnState::under(SURFACE);
     st.disabled = !vm.enabled.add;

@@ -1,6 +1,6 @@
 # ClaudeSwitchCli（v1.1.1）
 
-给 agent / 脚本用的无窗口控制台入口，与 `ClaudeSwitch.exe` 共用供应商库、Claude 配置、会话保护和撤销历史。CLI 可自行新增/编辑/删除供应商、在线拉取模型列表并检测 Key，也可选择已保存的供应商与模型应用/撤销，并在 Windows 与 Linux 上导出/导入供应商。
+给 agent / 脚本用的无窗口控制台入口，与 `ClaudeSwitch.exe` 共用供应商库、Claude 配置、会话保护和撤销历史。CLI 可自行新增/编辑/删除供应商、在线拉取模型列表并检测 Key，也可选择已保存的供应商与模型应用/撤销，并在 Windows 与 Linux 上导出/导入供应商。Windows 上还可用 `tools status` / `tools install` 检测或安装官方原生 Claude Code（与 GUI 工具面板共用后端）。
 
 Windows 上提供 GUI（`ClaudeSwitch.exe`）与 CLI（`ClaudeSwitchCli.exe`）；Linux 上只构建与提供 `ClaudeSwitchCli`。
 
@@ -67,6 +67,58 @@ printf '%s\n' "$MY_KEY" | ClaudeSwitchCli add --name Work --base-url https://api
 ```json
 {"ok":true,"schema":1,"command":"undo","undone_provider_id":2,"undone_provider_name":"Work","undone_model":"claude-opus-5-5","changed_fields":["ANTHROPIC_BASE_URL","ANTHROPIC_AUTH_TOKEN","ANTHROPIC_MODEL"],"next_action":"start_new_session"}
 ```
+
+## tools 契约（Windows，Claude Code 原生安装与状态）
+
+`tools` 与 GUI 的「工具」面板共用 `claude_switch::tools`。它只安装、检测和提示，不登录、不保存或读取 Claude 凭据，也不改写已有健康安装。唯一通道是官方默认 `latest`；没有 `--channel` 或镜像选项。
+
+```powershell
+ClaudeSwitchCli.exe tools status claude-code --json    # 只读：版本、真实二进制路径、默认通道更新提示
+ClaudeSwitchCli.exe tools install claude-code --json   # 没装时委托官方原生安装；已安装时 no-op
+ClaudeSwitchCli.exe tools status claude-code           # 人读短输出（英文）
+```
+
+### `tools status claude-code [--json]`
+
+- 只读，不打开供应商库、不取单写者锁、不读写 `settings.json`。扫描当前 PATH（并合并注册表里的当前用户 PATH）：目录中的 `claude.exe` 直接作为候选；npm 的 `claude.cmd` / `.ps1` / `claude` 外壳解析到其 `node_modules/@anthropic-ai/claude-code/bin/claude.exe` 真实二进制。`%USERPROFILE%\.local\bin\claude.exe` 即使不在 PATH 也会检测并追加到列表。每份候选只运行一次带 8 秒超时的 `claude.exe --version`，不启动交互会话。
+- `source`：`native`（官方原生的固定位置）、`npm`（npm 外壳及其捆绑 exe）、`other`（PATH 中其他直接的 `claude.exe`）。`binary_path` 永远是实际探测的 exe，不把 npm 的 `.cmd` 外壳当二进制；`launcher_path` 仅 npm 项返回。`healthy` 表示 `--version` 输出了合法版本；失败项的 `issue` 为 `not_found` / `spawn_failed` / `timed_out` / `nonzero_exit` / `invalid_output`，不回显原始输出。
+- 顶层 `version` / `binary_path` / `source` / `on_path` 是主项（PATH 首个命中，即使它已损坏；否则第一份健康项；再否则第一份项）。`installed` 为是否存在任意健康安装；`multiple` 表示发现多份；`installations` 保留全部项及顺序。只有 `--version` 成功且无错误项才算健康，因此无版本、超时或损坏都不会被当作「未安装」而被覆盖。
+
+成功 JSON（VM 实测形状）：
+
+```json
+{"ok":true,"schema":1,"command":"tools.status","tool":"claude-code","supported":true,"installed":true,"version":"2.1.353","binary_path":"C:\\Users\\admin\\.local\\bin\\claude.exe","source":"native","on_path":true,"multiple":false,"installations":[{"source":"native","version":"2.1.353","binary_path":"C:\\Users\\admin\\.local\\bin\\claude.exe","on_path":true,"healthy":true}],"update":{"channel":"latest","state":"up_to_date","installed_version":"2.1.353","latest_version":"2.1.353","http_status":200,"elapsed_ms":1199}}
+```
+
+- 有健康安装版本时才查询更新。仅对固定官方地址 `https://downloads.claude.ai/claude-code-releases/latest` 发起匿名 HTTPS GET：不发送 Key、Cookie 或凭据，总预算 15 秒，响应正文最多接受 128 字节的纯 ASCII 版本号（多余内容一律视为无效），不跟随重定向，校验系统默认 HTTPS 证书。`update.channel` 恒为 `latest`；`state` 为 `up_to_date`（安装版本等于或新于最新正式版）、`update_available`（给出 `latest_version`）、`unknown`（给出 `reason`，绝不冒充最新）或 `not_applicable`（未安装健康版本，此时不发请求）。`reason` 为 `timeout` / `network` / `http_error` / `invalid_response` / `too_large`；HTTP 非 200 时保留 `http_status`。更新只是提示：本命令不运行 `claude update`，也不修改安装。离线、代理失败或响应异常时仍是 `ok:true` 的本地状态读取，退出码 0，`update.state:"unknown"`。这次是 ClaudeSwitch 自己的在线动作，路由与 CLI 的 `models` / `check` 相同：需要查询时只读数据目录的 `proxy.dat`（不创建、不修改），存在且 `enabled=true` 时显式走保存的 SOCKS5 或 HTTP 代理，不回退系统/环境代理，代理认证失败或代理不可达映射为 `reason:"network"`、超时映射为 `timeout`；`enabled=false` 时直连并忽略残留字段；没有 `proxy.dat` 时保留旧行为（Windows 跟随 WinHTTP 系统代理，其他平台跟随环境代理）。`proxy.dat` 损坏或不可读时返回 `STATE_ERROR`（退出码 5），不会静默改为直连。
+- 未安装时 `installed:false`，顶层 `version` / `binary_path` / `source` 为 `null`，`update.state` 为 `not_applicable`，`latest_version:null`，不访问网络。非 Windows 返回 `supported:false` 的同形只读结果。人读输出使用 `Claude Code: installed (<source>)` / `not installed` / `installation found but not usable`、`Version`、`Issue`、`Binary`、`Launcher`、`PATH`、`Update` 等短行；平台不支持时只输出 `Claude Code tooling: unsupported on this platform`。
+
+### `tools install claude-code [--json]`
+
+- 先获取与 GUI/其他 CLI 共用的单写者锁（GUI 开着时立即 `APP_BUSY`，退出码 3，可重试），但不读写供应商库或 Claude 配置，也不要求 Claude 会话空闲。非 Windows 返回 `UNSUPPORTED_PLATFORM`（退出码 5）。
+- **没有健康安装**时，用系统自带的 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` 无窗口、无配置、非交互地执行官方文档的默认脚本 `irm https://claude.ai/install.ps1 | iex`。不调用 npm/Node/Git，不提权、不写系统 PATH、不创建后台服务、不自动登录。这个官方 PowerShell 进程自行按它的网络设置下载安装脚本与 Claude Code，不经过 ClaudeSwitch 的应用内代理，ClaudeSwitch 也不把 `proxy.dat` 中的代理设置或凭据传给它；`tools install` 不会为了安装而新增任何自己的联网请求。脚本输出只用于判断退出状态，不转发、不写日志。结束后重新扫描并实际运行 `%USERPROFILE%\.local\bin\claude.exe --version` 复核；成功才报告 `version`。只有该原生目录不在用户 PATH 时才追加到 `HKCU\Environment\Path` 末尾（保留原值为 `REG_EXPAND_SZ` 或其他条目里的 `%USERPROFILE%` 等变量、不重复、不碰系统 PATH），并广播环境变更；已经打开的旧终端/其他进程可能仍需重开。
+- **已有健康安装**（native、npm 或 other）时绝不运行安装器，不覆盖、不迁移、不更新、不卸载；返回 `already_installed:true`、该实际版本与二进制路径、`path_added:false`。唯一附带动作是原生安装若健康却不在用户 PATH，则补登记该目录，此时 `already_installed:true`、`path_added:true`、`on_path:true`，未重装任何文件。
+- 已有**无法运行**的 npm/其他安装时返回 `INSTALL_UNUSABLE`（退出码 4，不可原样重试），不做并排安装。无法运行的官方原生安装（例如上次中断/复核失败）允许显式再次运行官方安装器修复；`INSTALL_VERIFY_FAILED` 后重试也可走此路径。若原生复核已健康、仅 PATH 登记失败，重试只修复 PATH，不再下载或覆盖二进制。
+
+成功 JSON（VM 实装形状）：
+
+```json
+{"ok":true,"schema":1,"command":"tools.install","tool":"claude-code","channel":"latest","already_installed":false,"version":"2.1.353","binary_path":"C:\\Users\\admin\\.local\\bin\\claude.exe","source":"native","on_path":true,"path_added":true}
+```
+
+- `already_installed:false` 表示本次委托安装器并新复核到原生版；`already_installed:true` 表示原本已有健康安装。`path_added` 只表示本次是否真的在用户 PATH 追加了条目。人读输出在已安装且无需改动时写明 `no changes were made`；仅补 PATH 时写明加入了当前用户 PATH，并提示新开终端使用 `claude`。安装结束于已验证的原生二进制，不执行 `claude` 登录。
+
+|错误码|退出码|retryable|触发条件与处理|
+|---|---|---|---|
+|`UNSUPPORTED_PLATFORM`|5|false|非 Windows；安装属于 Windows 功能|
+|`INSTALL_UNUSABLE`|4|false|找到无法运行的非原生安装；先由用户修复/移除，不覆盖|
+|`POWERSHELL_MISSING`|5|false|找不到运行官方脚本所需的 Windows PowerShell 5.1|
+|`INSTALL_LAUNCH_FAILED`|5|true|无法启动 PowerShell（策略/安全软件/系统限制）|
+|`INSTALL_FAILED`|5|true|官方安装器非零退出或异常终止；消息仅含分类与可选退出码，不含安装器原始输出|
+|`PATH_UPDATE_FAILED`|5|true|原生二进制已复核，但写当前用户 PATH 失败；重试只补 PATH|
+|`INSTALL_VERIFY_FAILED`|5|true|安装器结束但未复核到可运行的原生二进制；稍后重试修复|
+
+参数错误（未知工具、额外参数、`--channel`、`tools update` 等）退出码 2、错误码 `USAGE`，`command` 为 `tools`。失败 JSON 沿用统一 `{ok:false,schema,command,error:{code,message,hint,retryable}}` 形状。人读错误只写 stderr。
 
 ## add / edit / remove 契约
 
@@ -199,7 +251,7 @@ cargo build --release --locked --bin ClaudeSwitchCli
 - Claude 配置路径：`$HOME/.claude/settings.json`（对应 Windows 的 `%USERPROFILE%\.claude\settings.json`）；`HOME` 未设置时给出明确错误。
 - 本工具数据目录：`$XDG_DATA_HOME/claude-switch`（`XDG_DATA_HOME` 已设置且非空时），否则 `$HOME/.local/share/claude-switch`；对应 Windows 的 `%LOCALAPPDATA%\ClaudeSwitch`。
   - `state.dat`：Linux 上无 DPAPI，按约定保存 `AppData` 明文 JSON，文件权限固定 `0600`，临时文件 + 原子替换，加载/保存均执行与 Windows 相同的完整性校验。
-  - `proxy.dat`：与 GUI 共用的代理偏好，由 GUI 写入；Windows 为 CurrentUser DPAPI 密文，Linux 为权限 `0600` 的明文 JSON（同样采用原子替换）。CLI 的 `models` / `check` 只读取它，不保存密码到日志或输出。
+  - `proxy.dat`：与 GUI 共用的代理偏好，由 GUI 写入；Windows 为 CurrentUser DPAPI 密文，Linux 为权限 `0600` 的明文 JSON（同样采用原子替换）。CLI 的 `models` / `check` 以及需要查询更新的 `tools status` 只读取它，不保存密码到日志或输出。
   - `claude-switch.log`：脱敏业务日志；时间格式为本地时间 `YYYY-MM-DD HH:MM:SS`。
   - `claude-switch.lock`：单写者锁文件。
 - 单写者锁：对数据目录下的 `claude-switch.lock` 做非阻塞 `flock(LOCK_EX | LOCK_NB)`；被占用时与 Windows 一样返回 `APP_BUSY`（退出码 3）。Linux 没有 GUI 进程。

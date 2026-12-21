@@ -25,6 +25,7 @@ pub mod view_editor;
 pub mod view_main;
 pub mod view_overlay;
 pub mod view_settings;
+pub mod view_tools;
 
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -40,6 +41,7 @@ use claude_switch::autostart;
 use claude_switch::i18n::{self, t, tf, tnf, Lang};
 use claude_switch::instance::{MAIN_WINDOW_CLASS, WM_RESTORE_FROM_TRAY};
 use claude_switch::guard;
+use claude_switch::inject::{InjectorField, InjectorInspection, InjectorValue};
 use claude_switch::model::{
     mask_key, normalize_models_list_url, AuthMode, Provider, ProviderDraft,
 };
@@ -55,6 +57,7 @@ use claude_switch::service::{
 };
 use claude_switch::settings::{CheckLevel, ModelField, SettingsInspection};
 use claude_switch::templates::{self, ModelSupport};
+use claude_switch::tools as claude_tools;
 use zeroize::Zeroizing;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -67,7 +70,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::Controls::{
-    EM_GETPASSWORDCHAR, EM_SETMARGINS, EM_SETPASSWORDCHAR, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
+    EM_EMPTYUNDOBUFFER, EM_GETPASSWORDCHAR, EM_LINESCROLL, EM_SCROLLCARET, EM_SETSEL, EM_SETLIMITTEXT,
+    EM_SETMARGINS, EM_SETPASSWORDCHAR, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
 };
 use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow,
@@ -75,7 +79,7 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetCapture, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture,
-    SetFocus, VK_DOWN, VK_END, VK_ESCAPE, VK_F10, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR,
+    SetFocus, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F10, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR,
     VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -85,7 +89,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage,
     EC_LEFTMARGIN, EC_RIGHTMARGIN, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_LEFT,
-    ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
+    ES_MULTILINE, ES_NOHIDESEL, ES_PASSWORD, ES_READONLY, ES_WANTRETURN, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
     IDC_IBEAM, IMAGE_ICON, LR_DEFAULTCOLOR, MINMAXINFO, MSG, SC_KEYMENU, SM_CXICON, SM_CXSMICON,
     SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA, SwitchToThisWindow, SWP_NOACTIVATE, SWP_NOZORDER,
     SWP_SHOWWINDOW, IsIconic, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWDEFAULT, WM_CHAR,
@@ -94,7 +98,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONUP, WM_RBUTTONDOWN,
     WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETICON, WM_SETCURSOR, WM_SIZE,
     WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    WM_SETREDRAW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_VSCROLL,
 };
 
 use self::icons::Icon;
@@ -123,6 +127,7 @@ const TIMER_ANIM_ID: usize = 5;
 const TIMER_APPLY_ID: usize = 6;
 const TIMER_UPDATE_ID: usize = 7;
 const TIMER_PROXY_ID: usize = 8;
+const TIMER_TOOLS_ID: usize = 9;
 
 /// 应用按钮内进度条/流光的刷新间隔（约 60fps）。
 const APPLY_TICK_MS: u32 = 16;
@@ -173,6 +178,8 @@ const ID_EDIT_URL: usize = 131;
 const ID_EDIT_KEY: usize = 133;
 const ID_EDIT_MODELS: usize = 134;
 const ID_EDIT_MODELS_URL: usize = 135;
+/// Read-only raw settings viewer text. Kept separate from the five editable form fields.
+const ID_READER_EDIT: usize = 136;
 
 /// Settings → network proxy fields. These are real single-line native EDIT children, just
 /// like the provider form, so IME, selection, paste and password masking behave natively.
@@ -299,6 +306,17 @@ struct ProxyTestInFlight {
     _join: Option<JoinHandle<()>>,
 }
 
+struct ToolsSlotJob<T> {
+    slot: Arc<Mutex<Option<T>>>,
+    join: Option<JoinHandle<()>>,
+}
+
+struct ToolsReleaseJob {
+    cancel: Arc<AtomicBool>,
+    slot: Arc<Mutex<Option<claude_tools::ReleaseCheckResult>>>,
+    join: Option<JoinHandle<()>>,
+}
+
 /// In-memory browse state for the last successful fetch. `selected` is written through to
 /// the native models EDIT on every toggle, so Save still reads the same canonical text.
 #[derive(Default)]
@@ -372,6 +390,9 @@ enum ModalAction {
     DeleteProvider(u64),
     /// 表单已有内容时，确认用指定模板替换。下标对应 `templates::all()`。
     TemplateConfirm(usize),
+    /// Settings injector: user explicitly confirmed replacing existing values and/or writing
+    /// bypassPermissions. Flags are passed to the guarded backend transaction unchanged.
+    InjectorConfirm { allow_takeover: bool, allow_bypass: bool },
     Error,
 }
 
@@ -391,6 +412,11 @@ enum TabItem {
 
 const fn colorref(argb: u32) -> u32 {
     ((argb & 0xFF) << 16) | (argb & 0xFF00) | ((argb >> 16) & 0xFF)
+}
+
+/// Painted reader viewport background; the native read-only EDIT uses the identical brush.
+fn reader_view_bg() -> u32 {
+    mix(SURFACE_WARM, SURFACE, 58)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -555,6 +581,11 @@ struct UiState {
     hfont_edit: HFONT,
     hfont_mono_ph: HFONT,
     h_models_ph: HWND,
+    /// Native multiline read-only EDIT used only while the settings.json reader is open.
+    h_reader: HWND,
+    reader_brush: HBRUSH,
+    reader_shown: bool,
+    reader_rect: (i32, i32, i32, i32),
     ph_shown: [bool; 2],
     ph_rect: [(i32, i32, i32, i32); 2],
     ph_clipped: [bool; 2],
@@ -664,6 +695,37 @@ struct UiState {
     /// rectangle on top of that underlay before local interpolation into the frame.
     toast_underlay: Option<Canvas>,
     toast_layer: Option<Canvas>,
+
+    // ---- Tools panel: Claude Code install and local status ----
+    tools_open: bool,
+    tools_status: Option<claude_tools::ClaudeStatus>,
+    tools_scan_failed: bool,
+    tools_release_result: Option<claude_tools::ReleaseCheckResult>,
+    tools_install_error: Option<claude_tools::InstallError>,
+    tools_just_installed: bool,
+    tools_path_added: bool,
+    tools_scan: Option<ToolsSlotJob<Result<claude_tools::ClaudeStatus, ()>>>,
+    tools_release: Option<ToolsReleaseJob>,
+    tools_install: Option<ToolsSlotJob<Result<claude_tools::InstallOutcome, claude_tools::InstallError>>>,
+    /// Selected entry in the registered Tools catalog (today there is only Claude Code).
+    tools_selected: usize,
+    tools_focus: usize,
+    /// Keyboard focus-visible modality for Tools. Pointer presses suppress the ring so a
+    /// clicked card never leaves an outline on the previously focused, unselected tool.
+    tools_focus_visible: bool,
+    tools_copied: bool,
+    tools_backdrop: Option<Canvas>,
+    tools_baseline: Option<Canvas>,
+    tools_retained: bool,
+    /// Fresh live settings.json injector values + vault ownership metadata. Never logged.
+    tools_injector: Option<Result<InjectorInspection, String>>,
+    /// Per-field staged choices in `InjectorField::ALL` order; None = do not inject/restore.
+    tools_inject_staged: [Option<String>; 4],
+    tools_inject_open: Option<usize>,
+    tools_inject_error: Option<String>,
+    tools_inject_notice: Option<String>,
+    /// Raw read-only settings reader. Held only while its dedicated window is open.
+    tools_reader: Option<SettingsReaderVm>,
 
     // 原生 EDIT 上次落位缓存
     child_shown: [bool; 5],
@@ -819,6 +881,89 @@ fn edit_focus_for_command(id: usize) -> Option<Focus> {
     }
 }
 
+/// Convert raw settings text for the native multiline EDIT. Windows EDIT expects CRLF line
+/// ends; lone LF/CR are normalised for display only. A literal NUL would terminate Win32 text,
+/// so it is shown as the visible control picture ␀ instead of silently hiding the remainder.
+/// `Copy all` always copies the untouched original `Arc<String>`, not this display encoding.
+fn reader_display_utf16(raw: &str) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::with_capacity(raw.len() + 16);
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(b'\r' as u16);
+                out.push(b'\n' as u16);
+            }
+            '\n' => {
+                out.push(b'\r' as u16);
+                out.push(b'\n' as u16);
+            }
+            '\0' => out.push(0x2400),
+            _ => {
+                let mut units = [0u16; 2];
+                out.extend_from_slice(ch.encode_utf16(&mut units));
+            }
+        }
+    }
+    out
+}
+
+/// Device-pixel rectangle of the native raw-text editor inside the painted viewport.
+/// Eight logical pixels keep the rounded outer border/background painted by Canvas visible.
+fn reader_child_device_rect(g: &SettingsReaderGeometry, scale: f32) -> (i32, i32, i32, i32) {
+    let r = g.view.inset(8.0, 8.0);
+    let x = (r.x * scale).floor() as i32;
+    let y = (r.y * scale).floor() as i32;
+    let right = (r.right() * scale).ceil() as i32;
+    let bottom = (r.bottom() * scale).ceil() as i32;
+    (x, y, (right - x).max(1), (bottom - y).max(1))
+}
+
+/// User-facing copy for a failed injector transaction. The backend deliberately keeps stable
+/// Chinese diagnostics (also used by CLI/tests); the GUI localizes the session-guard family
+/// and pending block, the errors a user normally encounters, instead of leaking those Chinese
+/// sentences into the English workspace. Unknown I/O and settings errors remain verbatim for
+/// diagnosis rather than being replaced by a misleading generic success/failure claim.
+fn injector_error_text(raw: &str) -> String {
+    const BUSY: &str = "检测到 Claude 会话正在回复或执行任务（PID ";
+    if let Some(rest) = raw.strip_prefix(BUSY) {
+        if let Some(end) = rest.find('）') {
+            let pids = &rest[..end];
+            if !pids.is_empty() && pids.chars().all(|c| c.is_ascii_digit() || c == ',' || c == ' ') {
+                return tf("inject.error.session_busy", &[("pids", pids)]);
+            }
+        }
+    }
+    if raw.starts_with("无法确认 Claude 会话是否空闲") {
+        return t("inject.error.session_unknown").to_string();
+    }
+    if raw.starts_with("存在未完成的切换记录") {
+        return t("inject.warn.pending").to_string();
+    }
+    raw.to_string()
+}
+
+/// Outcome message after a successful injector transaction. Only a real byte edit counts as
+/// an applied/restored change; adoption and release are metadata-only and say so explicitly.
+fn injector_success_notice(changed_count: usize, restoring_all: bool, had_owned: bool, adopting: bool) -> String {
+    if restoring_all && had_owned {
+        if changed_count == 0 {
+            t("inject.notice.released").to_string()
+        } else {
+            t("inject.notice.restored").to_string()
+        }
+    } else if changed_count > 0 {
+        tf("inject.notice.applied", &[("count", &changed_count.to_string())])
+    } else if adopting {
+        t("inject.notice.adopted").to_string()
+    } else {
+        t("inject.notice.recorded").to_string()
+    }
+}
+
 impl UiState {
     fn new(service: AppService, scale: f32) -> Self {
         let insp = service.inspect_claude();
@@ -864,6 +1009,10 @@ impl UiState {
             hfont_edit: null_mut(),
             hfont_mono_ph: null_mut(),
             h_models_ph: null_mut(),
+            h_reader: null_mut(),
+            reader_brush: null_mut(),
+            reader_shown: false,
+            reader_rect: (0, 0, 0, 0),
             ph_shown: [false; 2],
             ph_rect: [(0, 0, 0, 0); 2],
             ph_clipped: [false; 2],
@@ -924,6 +1073,29 @@ impl UiState {
             settings_settle_on_motion_end: false,
             toast_underlay: None,
             toast_layer: None,
+            tools_open: false,
+            tools_status: None,
+            tools_scan_failed: false,
+            tools_release_result: None,
+            tools_install_error: None,
+            tools_just_installed: false,
+            tools_path_added: false,
+            tools_scan: None,
+            tools_release: None,
+            tools_install: None,
+            tools_selected: 0,
+            tools_focus: 0,
+            tools_focus_visible: false,
+            tools_copied: false,
+            tools_backdrop: None,
+            tools_baseline: None,
+            tools_retained: false,
+            tools_injector: None,
+            tools_inject_staged: [None, None, None, None],
+            tools_inject_open: None,
+            tools_inject_error: None,
+            tools_inject_notice: None,
+            tools_reader: None,
             child_shown: [false; 5],
             child_rect: [(0, 0, 0, 0); 5],
             child_clipped: [false; 5],
@@ -1002,6 +1174,12 @@ impl UiState {
                     self.pending_damage.push(r);
                 }
             }
+        } else if self.tools_pointer_local_ready() {
+            for hit in [self.hover, old] {
+                if let Some(r) = self.tools_hover_damage(hit) {
+                    self.pending_damage.push(r);
+                }
+            }
         }
         unsafe {
             InvalidateRect(self.hwnd, null(), 0);
@@ -1014,6 +1192,7 @@ impl UiState {
         !self.hwnd.is_null()
             && !self.motion.reduced
             && !self.settings_open
+            && !self.tools_open
             && self.modal.is_none()
             && self.test_result.is_none()
             && !self.lang_menu_open
@@ -1215,7 +1394,7 @@ impl UiState {
 /// motion uses ~60 fps; a lone busy spinner keeps its original 33 ms cadence.
     fn update_anim_timer(&mut self) {
         let now = Instant::now();
-        let busy = self.check.is_some() || self.fetch.is_some() || self.update_in_flight.is_some() || self.proxy_test_in_flight.is_some();
+        let busy = self.check.is_some() || self.fetch.is_some() || self.update_in_flight.is_some() || self.proxy_test_in_flight.is_some() || (self.tools_open && self.tools_busy());
         let local_motion = self.motion.has_active_tween(now) || self.toast_entrance_active(now);
         let needed = busy || local_motion;
         let interval = if local_motion { MOTION_TICK_MS } else { SPINNER_TICK_MS };
@@ -1247,17 +1426,24 @@ impl UiState {
     /// toast ticks only queue local damage, and never trigger a whole-window rebuild.
     fn on_anim_tick(&mut self) {
         let now = Instant::now();
-        let busy = self.check.is_some() || self.fetch.is_some() || self.update_in_flight.is_some() || self.proxy_test_in_flight.is_some();
+        let busy = self.check.is_some() || self.fetch.is_some() || self.update_in_flight.is_some() || self.proxy_test_in_flight.is_some() || (self.tools_open && self.tools_busy());
         if busy {
             self.spin_angle = (self.spin_angle + 21.0) % 360.0;
-            // Update/proxy-test spinners live on the Settings dialog only. Reuse the dimmed
+            // Update/proxy-test/tool spinners live on overlay dialogs only. Reuse the dimmed
             // page; main-page/editor spinners can change arbitrary content, so rebuild those.
-            if self.settings_retained_active()
+            let overlay_only = (self.settings_retained_active()
                 && self.check.is_none()
                 && self.fetch.is_none()
                 && self.apply_in_flight.is_none()
-                && (self.update_in_flight.is_some() || self.proxy_test_in_flight.is_some())
-            {
+                && (self.update_in_flight.is_some() || self.proxy_test_in_flight.is_some()))
+                || (self.tools_retained_active()
+                    && self.check.is_none()
+                    && self.fetch.is_none()
+                    && self.apply_in_flight.is_none()
+                    && self.update_in_flight.is_none()
+                    && self.proxy_test_in_flight.is_none()
+                    && self.tools_busy());
+            if overlay_only {
                 self.invalidate_overlay_only();
             } else {
                 self.invalidate();
@@ -1567,7 +1753,7 @@ impl UiState {
     }
 
     fn open_settings(&mut self) {
-        if self.page != PAGE_MAIN || self.modal.is_some() || self.applying() || self.ctx_menu.is_some() || self.test_result.is_some() {
+        if self.page != PAGE_MAIN || self.modal.is_some() || self.applying() || self.ctx_menu.is_some() || self.test_result.is_some() || self.tools_open {
             return;
         }
         self.settings_open = true;
@@ -1913,6 +2099,1071 @@ impl UiState {
     }
 
     // -----------------------------------------------------------------------
+    // Tools 面板：Claude Code 检测 / 安装 / 默认通道更新提示
+    // -----------------------------------------------------------------------
+
+    fn tools_jobs_pending(&self) -> bool {
+        self.tools_scan.is_some() || self.tools_release.is_some() || self.tools_install.is_some()
+    }
+
+    fn tools_busy(&self) -> bool {
+        self.tools_install.is_some() || self.tools_scan.is_some() || self.tools_release.is_some()
+    }
+
+    fn tools_retained_active(&self) -> bool {
+        self.tools_open && self.page == PAGE_MAIN && self.modal.is_none() && self.test_result.is_none() && !self.settings_open
+    }
+
+    fn tools_pointer_local_ready(&self) -> bool {
+        self.tools_retained_active() && self.tools_retained && !self.repaint_full
+    }
+
+    fn tools_hover_damage(&self, hit: Option<Hit>) -> Option<Rect> {
+        match hit? {
+            // The status tooltip and its drop shadow are ephemeral. Damage only their safe
+            // interior region (starting at the status lane down to the card's lower shadow
+            // edge). Never use the outer rectangular panel: clipped repaint of its rounded
+            // corners would blend against final pixels instead of the dimmed backdrop.
+            Hit::ToolsInjectInfo(i) => {
+                let vm = self.make_tools_vm();
+                let g = tools_layout(self.client_w, self.client_h, &vm);
+                let ig = g.injector.as_ref()?;
+                let status = ig.rows.get(i)?.status;
+                let cw = (g.card.w - 48.0).max(0.0);
+                let max_w = (cw - 16.0).max(120.0);
+                Some(Rect::new(status.x - 2.0, status.y, max_w + 4.0, (g.card.bottom() + 6.0 - status.y).max(0.0)))
+            }
+            Hit::ReaderCopyAll | Hit::ReaderClose => {
+                let reader = self.tools_reader.as_ref()?;
+                let rg = settings_reader_layout(self.client_w, self.client_h, reader);
+                let r = match hit? {
+                    Hit::ReaderCopyAll => rg.copy_enabled.then_some(rg.copy_btn),
+                    Hit::ReaderClose => Some(rg.close_btn),
+                    _ => None,
+                }?;
+                Some(r.inset(-4.0, -4.0))
+            }
+            Hit::ToolsInjectOpen(_) | Hit::ToolsInjectOption(_, _) | Hit::ToolsInjectApply
+            | Hit::ToolsInjectRestoreAll | Hit::ToolsInjectViewer => {
+                let vm = self.make_tools_vm();
+                let g = tools_layout(self.client_w, self.client_h, &vm);
+                let ig = g.injector.as_ref()?;
+                let r = match hit? {
+                    Hit::ToolsInjectOpen(i) => ig.rows.get(i).map(|r| r.select),
+                    Hit::ToolsInjectOption(row, idx) => {
+                        let k = ig.option_indices.iter().position(|v| *v == idx)?;
+                        (vm.injector.as_ref()?.open_row == Some(row)).then(|| ig.options.get(k).copied()).flatten()
+                    }
+                    Hit::ToolsInjectApply => ig.apply_btn,
+                    Hit::ToolsInjectRestoreAll => ig.restore_btn,
+                    Hit::ToolsInjectViewer => ig.viewer_btn,
+                    _ => None,
+                }?;
+                Some(r.inset(-4.0, -4.0))
+            }
+            Hit::ToolsItem(_) | Hit::ToolsClose | Hit::ToolsCopyPath | Hit::ToolsRefresh | Hit::ToolsPrimary | Hit::ToolsDone => {
+                let vm = self.make_tools_vm();
+                let g = tools_layout(self.client_w, self.client_h, &vm);
+                let r = match hit? {
+                    Hit::ToolsItem(i) => g.rail_items.get(i).copied(),
+                    Hit::ToolsClose => g.close_enabled.then_some(g.close_btn),
+                    Hit::ToolsCopyPath => g.copy_btn,
+                    Hit::ToolsRefresh => g.refresh_enabled.then_some(g.refresh_btn).flatten(),
+                    Hit::ToolsPrimary => g.primary_btn,
+                    Hit::ToolsDone => g.done_btn.or(g.secondary_btn),
+                    _ => None,
+                }?;
+                Some(r.inset(-4.0, -4.0))
+            }
+            _ => None,
+        }
+    }
+
+    fn ensure_tools_timer(&mut self) {
+        if !self.hwnd.is_null() {
+            unsafe {
+                SetTimer(self.hwnd, TIMER_TOOLS_ID, 80, None);
+            }
+        }
+    }
+
+    fn stop_tools_timer_if_idle(&mut self) {
+        if !self.tools_jobs_pending() && !self.hwnd.is_null() {
+            unsafe {
+                KillTimer(self.hwnd, TIMER_TOOLS_ID);
+            }
+        }
+    }
+
+    fn start_tools_scan(&mut self) {
+        if self.tools_scan.is_some() {
+            return;
+        }
+        let slot: Arc<Mutex<Option<Result<claude_tools::ClaudeStatus, ()>>>> = Arc::new(Mutex::new(None));
+        let s2 = slot.clone();
+        let spawned = std::thread::Builder::new().name("claude-tool-scan".to_string()).spawn(move || {
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(claude_tools::inspect_claude)) {
+                Ok(status) => Ok(status),
+                Err(_) => Err(()),
+            };
+            if let Ok(mut g) = s2.lock() {
+                *g = Some(result);
+            }
+        });
+        match spawned {
+            Ok(handle) => {
+                self.tools_scan = Some(ToolsSlotJob { slot, join: Some(handle) });
+                self.ensure_tools_timer();
+                self.update_anim_timer();
+            }
+            Err(_) => {
+                self.tools_scan_failed = true;
+                self.invalidate();
+            }
+        }
+    }
+
+    fn start_tools_release(&mut self, version: String) {
+        if self.tools_release.is_some() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let slot: Arc<Mutex<Option<claude_tools::ReleaseCheckResult>>> = Arc::new(Mutex::new(None));
+        let c2 = cancel.clone();
+        let s2 = slot.clone();
+        let v2 = version.clone();
+        // Snapshot the app's own proxy preference: enabled uses only the configured proxy,
+        // disabled connects directly. Never fall back to system/environment proxy settings.
+        let proxy_config = self.proxy.clone();
+        let spawned = std::thread::Builder::new().name("claude-tool-release-wait".to_string()).spawn(move || {
+            let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                claude_tools::check_latest_for_with_proxy(&proxy_config, &v2, &c2, claude_tools::RELEASE_TIMEOUT)
+            })) {
+                Ok(r) => r,
+                Err(_) => claude_tools::ReleaseCheckResult {
+                    channel: claude_tools::CHANNEL,
+                    installed_version: v2.clone(),
+                    latest_version: None,
+                    state: claude_tools::ReleaseState::Unknown { reason: claude_tools::ReleaseFailure::InvalidResponse },
+                    http_status: None,
+                    elapsed_ms: 0,
+                },
+            };
+            if let Ok(mut g) = s2.lock() {
+                *g = Some(res);
+            }
+        });
+        match spawned {
+            Ok(handle) => {
+                self.tools_release = Some(ToolsReleaseJob { cancel, slot, join: Some(handle) });
+                self.ensure_tools_timer();
+                self.update_anim_timer();
+            }
+            Err(_) => {
+                self.tools_release_result = Some(claude_tools::ReleaseCheckResult {
+                    channel: claude_tools::CHANNEL,
+                    installed_version: version,
+                    latest_version: None,
+                    state: claude_tools::ReleaseState::Unknown { reason: claude_tools::ReleaseFailure::Network },
+                    http_status: None,
+                    elapsed_ms: 0,
+                });
+            }
+        }
+    }
+
+    fn open_tools(&mut self) {
+        if self.page != PAGE_MAIN
+            || self.tools_open
+            || self.settings_open
+            || self.modal.is_some()
+            || self.applying()
+            || self.check.is_some()
+            || self.ctx_menu.is_some()
+            || self.test_result.is_some()
+        {
+            return;
+        }
+        self.tools_open = true;
+        self.tools_status = None;
+        self.tools_scan_failed = false;
+        self.tools_release_result = None;
+        self.tools_install_error = None;
+        self.tools_just_installed = false;
+        self.tools_path_added = false;
+        self.tools_selected = 0;
+        self.tools_focus = 0;
+        self.tools_focus_visible = false;
+        self.tools_copied = false;
+        self.tools_retained = false;
+        self.tools_inject_open = None;
+        self.tools_inject_error = None;
+        self.tools_inject_notice = None;
+        self.release_reader_raw();
+        self.refresh_injector(true);
+        self.hover = Some(Hit::Tools);
+        self.pressed = None;
+        self.settle_toast_entrance();
+        self.start_tools_scan();
+        self.update_anim_timer();
+        self.invalidate();
+    }
+
+    /// Close the Tools panel. Installation is a committed mutation and cannot be dismissed;
+    /// every other state can close. A non-install background probe is allowed to finish and
+    /// its late result is simply ignored.
+    fn close_tools(&mut self) {
+        if !self.tools_open || self.tools_install.is_some() {
+            return;
+        }
+        self.tools_open = false;
+        self.hover = None;
+        self.pressed = None;
+        self.tools_copied = false;
+        if let Some(job) = self.tools_release.take() {
+            job.cancel.store(true, Ordering::SeqCst);
+            if let Some(j) = job.join {
+                let _ = j.join();
+            }
+        }
+        self.tools_inject_open = None;
+        self.tools_inject_error = None;
+        self.tools_inject_notice = None;
+        // Drop the raw settings copy as soon as its window closes; it is never persisted/logged.
+        self.release_reader_raw();
+        self.tools_backdrop = None;
+        self.tools_baseline = None;
+        self.tools_retained = false;
+        self.page_backdrop_dirty = true;
+        self.stop_tools_timer_if_idle();
+        self.update_anim_timer();
+        self.invalidate();
+    }
+
+    fn on_tools_install_clicked(&mut self) {
+        if !self.tools_open || self.tools_install.is_some() {
+            return;
+        }
+        self.tools_install_error = None;
+        self.tools_just_installed = false;
+        self.tools_path_added = false;
+        self.tools_scan_failed = false;
+        self.tools_copied = false;
+        self.tools_focus = 0;
+        self.pressed = None;
+        let slot: Arc<Mutex<Option<Result<claude_tools::InstallOutcome, claude_tools::InstallError>>>> = Arc::new(Mutex::new(None));
+        let s2 = slot.clone();
+        let spawned = std::thread::Builder::new().name("claude-tool-install".to_string()).spawn(move || {
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(claude_tools::install_latest_claude)) {
+                Ok(r) => r,
+                Err(_) => Err(claude_tools::InstallError { kind: claude_tools::InstallErrorKind::LaunchFailed }),
+            };
+            if let Ok(mut g) = s2.lock() {
+                *g = Some(result);
+            }
+        });
+        match spawned {
+            Ok(handle) => {
+                self.tools_install = Some(ToolsSlotJob { slot, join: Some(handle) });
+                self.ensure_tools_timer();
+                self.update_anim_timer();
+                self.invalidate();
+            }
+            Err(_) => {
+                self.tools_install_error = Some(claude_tools::InstallError { kind: claude_tools::InstallErrorKind::LaunchFailed });
+                self.invalidate();
+            }
+        }
+    }
+
+    fn on_tools_refresh_clicked(&mut self) {
+        if !self.tools_open || self.tools_release.is_some() {
+            return;
+        }
+        let Some(version) = self.tools_status.as_ref().and_then(|s| s.current_version()).map(str::to_string) else {
+            return;
+        };
+        self.tools_release_result = None;
+        // Recheck disappears from the focus list while checking; land on Copy path rather than
+        // letting the old index silently turn Enter into Done/Close.
+        self.tools_focus = 0;
+        self.start_tools_release(version);
+        self.invalidate();
+    }
+
+    /// Switch the right-hand workspace to another registered tool. Nothing to switch to while
+    /// only Claude Code is registered (the rail is hidden); a committed install keeps its
+    /// workspace visible until it finishes.
+    fn on_tools_item_clicked(&mut self, index: usize) {
+        if !self.tools_open || self.tools_install.is_some() {
+            return;
+        }
+        let vm = self.make_tools_vm();
+        if index >= vm.catalog.len() || index == vm.active_index() {
+            return;
+        }
+        self.tools_selected = index;
+        // Keep the logical focus index on the active card for a later keyboard Tab. Pointer
+        // presses hide the ring through `tools_focus_visible`; keyboard activation keeps it.
+        self.tools_focus = index;
+        self.tools_copied = false;
+        self.tools_inject_open = None;
+        self.tools_inject_error = None;
+        self.tools_inject_notice = None;
+        self.release_reader_raw();
+        if index == 1 {
+            // Always inspect the live file when entering the injector; vault metadata alone is
+            // never treated as the current state of settings.json.
+            self.refresh_injector(true);
+        }
+        self.hover = Some(Hit::ToolsItem(index));
+        self.pressed = None;
+        self.invalidate();
+    }
+
+    /// Reload live injector values. With `reset`, staged choices snap back to the real state:
+    /// owned fields show their last injected preset, every unowned field shows "do not inject".
+    fn refresh_injector(&mut self, reset: bool) {
+        let inspection = self.service.inspect_injector();
+        if reset {
+            let mut staged: [Option<String>; 4] = [None, None, None, None];
+            if let Ok(insp) = &inspection {
+                for (i, field) in InjectorField::ALL.into_iter().enumerate() {
+                    if let Some(entry) = insp.meta.owned(field) {
+                        staged[i] = Some(entry.written.clone());
+                    }
+                }
+            }
+            self.tools_inject_staged = staged;
+            self.tools_inject_open = None;
+        }
+        self.tools_injector = Some(inspection);
+    }
+
+    fn injector_field_index(field: InjectorField) -> usize {
+        InjectorField::ALL.iter().position(|f| *f == field).unwrap_or(0)
+    }
+
+    fn on_inject_open_clicked(&mut self, row: usize) {
+        if !self.tools_open || self.tools_install.is_some() || self.modal.is_some() || self.tools_reader.is_some() {
+            return;
+        }
+        let vm = self.make_tools_vm();
+        let Some(inj) = vm.injector.as_ref() else { return };
+        let Some(r) = inj.rows.get(row) else { return };
+        let option = match r.staged.as_deref() {
+            None => 0,
+            Some(v) => r.field.allowed().iter().position(|a| *a == v).map(|i| i + 1).unwrap_or(0),
+        };
+        self.tools_inject_open = Some(row);
+        // With the selector open, focus targets are exactly that row's options.
+        self.tools_focus = option;
+        self.hover = None;
+        self.pressed = None;
+        self.invalidate();
+    }
+
+    fn close_inject_dropdown(&mut self) {
+        if self.tools_inject_open.take().is_some() {
+            self.tools_focus = self.tools_selected;
+            self.hover = None;
+            self.pressed = None;
+            self.invalidate();
+        }
+    }
+
+    fn on_inject_option_clicked(&mut self, row: usize, option: usize) {
+        if !self.tools_open || self.tools_selected != 1 || self.modal.is_some() {
+            return;
+        }
+        let Some(field) = InjectorField::ALL.get(row).copied() else { return };
+        let value = if option == 0 {
+            None
+        } else {
+            match field.allowed().get(option - 1) {
+                Some(raw) => Some((*raw).to_string()),
+                None => return,
+            }
+        };
+        self.tools_inject_staged[row] = value;
+        self.tools_inject_open = None;
+        self.tools_focus = self.tools_selected;
+        self.tools_inject_error = None;
+        self.tools_inject_notice = None;
+        self.hover = None;
+        self.pressed = None;
+        self.invalidate();
+    }
+
+    fn on_inject_apply_clicked(&mut self) {
+        if !self.tools_open || self.tools_selected != 1 || self.tools_install.is_some() || self.modal.is_some() {
+            return;
+        }
+        let vm = self.make_tools_vm();
+        let Some(inj) = vm.injector.as_ref() else { return };
+        if !inj.can_apply || inj.open_row.is_some() {
+            return;
+        }
+        let mut allow_takeover = false;
+        let mut allow_bypass = false;
+        for row in &inj.rows {
+            let owned_written = row.owned.as_ref().map(|o| o.written.as_str());
+            match row.staged.as_deref() {
+                Some("bypassPermissions") => {
+                    // An unowned value, even if it already equals bypassPermissions, is only
+                    // being adopted now: still require the explicit high-risk confirmation.
+                    let already_managed_same = owned_written == Some("bypassPermissions");
+                    if !already_managed_same {
+                        allow_bypass = true;
+                    }
+                }
+                Some(target) => {
+                    if owned_written.is_none() {
+                        if let InjectorValue::Text(existing) = &row.observed {
+                            if existing != target {
+                                allow_takeover = true;
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        if allow_bypass || allow_takeover {
+            let mut parts: Vec<String> = Vec::new();
+            if allow_bypass {
+                parts.push(t("inject.warn.bypass").to_string());
+            }
+            if allow_takeover {
+                parts.push(t("inject.warn.takeover").to_string());
+            }
+            let vm_modal = ModalVm {
+                icon: Icon::Alert,
+                danger: true,
+                title: t("inject.confirm.title").to_string(),
+                message: parts.join("\n\n"),
+                buttons: vec![
+                    ModalButtonVm { label: t("btn.cancel").to_string(), icon: None, style: ButtonStyle::Ghost, focused: true },
+                    ModalButtonVm {
+                        label: t("inject.confirm.button").to_string(),
+                        icon: if allow_bypass { Some(Icon::Alert) } else { Some(Icon::Check) },
+                        style: if allow_bypass { ButtonStyle::Danger } else { ButtonStyle::Primary },
+                        focused: false,
+                    },
+                ],
+            };
+            self.modal = Some(ModalState {
+                vm: vm_modal,
+                action: ModalAction::InjectorConfirm { allow_takeover, allow_bypass },
+                focus: 0,
+                hover: None,
+                pressed: None,
+            });
+            self.tools_inject_open = None;
+            self.hover = None;
+            self.pressed = None;
+            self.invalidate();
+            return;
+        }
+        self.execute_injector_update(false, false);
+    }
+
+    fn on_inject_restore_all_clicked(&mut self) {
+        if !self.tools_open || self.tools_selected != 1 || self.tools_install.is_some() || self.modal.is_some() {
+            return;
+        }
+        let vm = self.make_tools_vm();
+        let Some(inj) = vm.injector.as_ref() else { return };
+        if !inj.can_restore_all {
+            return;
+        }
+        self.tools_inject_staged = [None, None, None, None];
+        self.tools_inject_open = None;
+        self.tools_inject_error = None;
+        self.tools_inject_notice = None;
+        self.execute_injector_update(false, false);
+    }
+
+    /// Perform the explicit guarded injector transaction, then re-read settings.json.
+    /// Both risk flags are always false here unless the confirmation modal was accepted.
+    fn execute_injector_update(&mut self, allow_takeover: bool, allow_bypass: bool) {
+        if !self.tools_open {
+            return;
+        }
+        let selections: Vec<(InjectorField, Option<String>)> = InjectorField::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(i, f)| (f, self.tools_inject_staged[i].clone()))
+            .collect();
+        let had_owned = self.service.injector_pending()
+            || self.tools_injector.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|i| !i.meta.entries.is_empty());
+        let restoring_all = selections.iter().all(|(_, v)| v.is_none());
+        // Explicitly choosing the value already on disk is a real user action: the backend
+        // records ownership without rewriting bytes. Remember that case for an honest notice.
+        let adopting = self.tools_injector.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|insp| {
+            selections.iter().any(|(field, value)| match value {
+                Some(target) => insp.meta.owned(*field).is_none() && *insp.value(*field) == InjectorValue::Text(target.clone()),
+                None => false,
+            })
+        });
+        match self.service.update_injector(&selections, allow_takeover, allow_bypass) {
+            Ok(changed) => {
+                self.tools_inject_error = None;
+                self.refresh_injector(true);
+                self.tools_inject_notice = Some(injector_success_notice(changed.len(), restoring_all, had_owned, adopting));
+            }
+            Err(err) => {
+                self.tools_inject_error = Some(err);
+                self.tools_inject_open = None;
+                // Live read may have changed if a concurrent edit caused the conflict; keep the
+                // staged choices so the user can review the error, but show fresh on-disk status.
+                self.refresh_injector(false);
+            }
+        }
+        self.hover = None;
+        self.pressed = None;
+        self.invalidate();
+    }
+
+    fn on_inject_viewer_clicked(&mut self) {
+        if !self.tools_open || self.modal.is_some() || self.tools_reader.is_some() {
+            return;
+        }
+        self.tools_inject_open = None;
+        let path = self.service.settings_path().to_path_buf();
+        let result = claude_switch::settings::read_settings_text(&path);
+        let (text, load_error) = match result {
+            Ok(text) => (text, None),
+            Err(err) => (String::new(), Some(err)),
+        };
+        // The production GUI always hosts raw text in the native read-only child; pure
+        // controller tests have no HWND and keep the Canvas fallback VM.
+        let native_text = !self.h_reader.is_null() && load_error.is_none() && !text.is_empty();
+        let line_count = text.lines().count();
+        self.tools_reader = Some(SettingsReaderVm {
+            path: path.display().to_string(),
+            text: Arc::new(text),
+            load_error,
+            copy_error: None,
+            native_text,
+            line_count,
+            scroll: 0.0,
+            copied: false,
+            hover: None,
+            pressed: None,
+        });
+        if native_text {
+            self.load_reader_native_text();
+        }
+        self.hover = None;
+        self.pressed = None;
+        self.sync_children();
+        if native_text && self.reader_shown {
+            // Keyboard focus goes straight to the text: arrows/PageUp/PageDown scroll natively,
+            // drag selects, Ctrl+A selects all and Ctrl+C copies that selection. The global
+            // pre-key handler still sees Esc and closes this overlay.
+            unsafe {
+                SetFocus(self.h_reader);
+            }
+        }
+        self.invalidate();
+    }
+
+    /// Push the raw text into the hidden/visible read-only EDIT as a separate UTF-16 display
+    /// buffer. It is zeroized after the control takes its own copy; the raw `Arc<String>` is
+    /// never altered or persisted. Limit 0 lifts the default 32K editor limit (reader caps 16MiB).
+    fn load_reader_native_text(&mut self) {
+        if self.h_reader.is_null() {
+            return;
+        }
+        let Some(raw) = self.tools_reader.as_ref().map(|r| Arc::clone(&r.text)) else { return };
+        let display = Zeroizing::new(reader_display_utf16(&raw));
+        let mut wide: Vec<u16> = Vec::with_capacity(display.len() + 1);
+        wide.extend_from_slice(&display);
+        wide.push(0);
+        let wide = Zeroizing::new(wide);
+        unsafe {
+            SendMessageW(self.h_reader, WM_SETREDRAW, 0, 0);
+            SendMessageW(self.h_reader, EM_SETLIMITTEXT, 0, 0);
+            SendMessageW(self.h_reader, 0x000C /* WM_SETTEXT */, 0, wide.as_ptr() as isize);
+            SendMessageW(self.h_reader, EM_EMPTYUNDOBUFFER, 0, 0);
+            SendMessageW(self.h_reader, EM_SETSEL, 0, 0);
+            SendMessageW(self.h_reader, EM_SCROLLCARET, 0, 0);
+            SendMessageW(self.h_reader, WM_SETREDRAW, 1, 0);
+            InvalidateRect(self.h_reader, null(), 1);
+        }
+    }
+
+    /// Remove sensitive text from the native EDIT before releasing the raw Arc and hiding it.
+    fn clear_reader_native_text(&mut self) {
+        if !self.h_reader.is_null() {
+            let empty = [0u16];
+            unsafe {
+                SetWindowTextW(self.h_reader, empty.as_ptr());
+                SendMessageW(self.h_reader, EM_EMPTYUNDOBUFFER, 0, 0);
+                SendMessageW(self.h_reader, EM_SETSEL, 0, 0);
+            }
+        }
+        if !self.h_reader.is_null() && self.reader_shown {
+            unsafe {
+                ShowWindow(self.h_reader, SW_HIDE);
+            }
+        }
+        self.reader_shown = false;
+        self.reader_rect = (0, 0, 0, 0);
+    }
+
+    /// Close the raw preview and drop every copy of its text from GUI-owned state.
+    fn release_reader_raw(&mut self) {
+        if self.tools_reader.is_some() || !self.h_reader.is_null() {
+            self.clear_reader_native_text();
+        }
+        self.tools_reader = None;
+    }
+
+    fn close_reader(&mut self) {
+        if self.tools_reader.is_some() {
+            let had_native_focus = !self.h_reader.is_null() && unsafe { GetFocus() } == self.h_reader;
+            self.release_reader_raw();
+            if had_native_focus {
+                unsafe {
+                    SetFocus(self.hwnd);
+                }
+            }
+            self.hover = None;
+            self.pressed = None;
+            self.invalidate();
+        }
+    }
+
+    fn reader_copy_all(&mut self) {
+        let Some(reader) = self.tools_reader.as_ref() else { return };
+        if reader.load_error.is_some() {
+            return;
+        }
+        let text = Arc::clone(&reader.text);
+        let copied = clipboard::copy_secret_text(self.hwnd, &text);
+        if let Some(reader) = self.tools_reader.as_mut() {
+            match copied {
+                Ok(()) => {
+                    reader.copied = true;
+                    reader.copy_error = None;
+                    unsafe {
+                        SetTimer(self.hwnd, TIMER_COPY_ID, COPY_MS as u32, None);
+                    }
+                }
+                Err(_err) => {
+                    reader.copied = false;
+                    reader.copy_error = Some(t("reader.copy_failed").to_string());
+                }
+            }
+        }
+        self.invalidate();
+    }
+
+    fn scroll_reader(&mut self, delta: f32) {
+        let Some(reader) = self.tools_reader.as_mut() else { return };
+        let g = settings_reader_layout(self.client_w, self.client_h, reader);
+        let next = (g.scroll + delta).clamp(0.0, g.max_scroll);
+        if (next - reader.scroll).abs() > 0.01 {
+            reader.scroll = next;
+            self.invalidate();
+        }
+    }
+
+    fn make_injector_vm(&self) -> InjectorVm {
+        let base_message = || t("inject.hint.scope").to_string();
+        let Some(result) = self.tools_injector.as_ref() else {
+            return InjectorVm {
+                summary: t("tools.inject.summary.error").to_string(),
+                summary_tone: Tone::Warning,
+                message: t("tools.error.scan_failed").to_string(),
+                message_tone: Tone::Error,
+                ..Default::default()
+            };
+        };
+        let insp = match result {
+            Ok(insp) => insp,
+            Err(err) => {
+                return InjectorVm {
+                    summary: t("tools.inject.summary.error").to_string(),
+                    summary_tone: Tone::Warning,
+                    message: err.clone(),
+                    message_tone: Tone::Warning,
+                    ..Default::default()
+                };
+            }
+        };
+        let mut rows: Vec<InjectorRowVm> = Vec::new();
+        let mut dirty = false;
+        let mut any_conflict = false;
+        let mut bypass_write = false;
+        let mut takeover = false;
+        for (i, field) in InjectorField::ALL.into_iter().enumerate() {
+            let observed = insp.value(field).clone();
+            let owned = insp.meta.owned(field).cloned();
+            let staged = self.tools_inject_staged[i].clone();
+            let title = match field {
+                InjectorField::AutoCompactWindow => t("inject.field.compact"),
+                InjectorField::DisableArtifact => t("inject.field.artifact"),
+                InjectorField::DefaultMode => t("inject.field.mode"),
+                InjectorField::DisableNonessentialTraffic => t("inject.field.traffic"),
+            }.to_string();
+            let raw_path = field.env_key().map(|k| format!("env.{k}")).unwrap_or_else(|| "permissions.defaultMode".to_string());
+            let quote = |v: &str| serde_json::to_string(v).unwrap_or_else(|_| "\"\"".to_string());
+            // Status lines use the same friendly-plus-raw labels as the controls whenever the
+            // value is a recognized preset (notably bypassPermissions → 全部权限（高风险）).
+            // Arbitrary external strings remain exact quoted JSON so nothing is misrepresented.
+            let display_value = |v: &str| {
+                let friendly = injector_value_label(field, v);
+                if friendly == v { quote(v) } else { friendly }
+            };
+            let (status, tone) = if let Some(entry) = owned.as_ref() {
+                if observed == InjectorValue::Text(entry.written.clone()) {
+                    let s = match entry.original.as_deref() {
+                        None => t("inject.status.injected_absent").to_string(),
+                        Some(orig) if orig == entry.written => tf("inject.status.adopted", &[("value", &display_value(orig))]),
+                        Some(orig) => tf("inject.status.injected_before", &[("value", &display_value(orig))]),
+                    };
+                    (s, Tone::Success)
+                } else {
+                    any_conflict = true;
+                    (tf("inject.status.conflict", &[("value", &display_value(&entry.written))]), Tone::Warning)
+                }
+            } else {
+                match &observed {
+                    InjectorValue::Absent => {
+                        let key = match field {
+                            InjectorField::AutoCompactWindow => "inject.status.absent.compact",
+                            InjectorField::DisableArtifact => "inject.status.absent.artifact",
+                            InjectorField::DefaultMode => "inject.status.absent.mode",
+                            InjectorField::DisableNonessentialTraffic => "inject.status.absent.traffic",
+                        };
+                        (t(key).to_string(), Tone::Neutral)
+                    }
+                    InjectorValue::Text(v) => (tf("inject.status.external", &[("value", &display_value(v))]), Tone::Info),
+                    InjectorValue::Unsupported => (t("inject.status.unsupported").to_string(), Tone::Warning),
+                }
+            };
+            // A staged preset is an explicit action. For an unowned field it is dirty even
+            // when the file already has the same value: Apply then adopts/manages it and
+            // remembers that current value, rather than silently doing nothing.
+            match (&owned, staged.as_deref()) {
+                (Some(entry), Some(target)) => {
+                    if entry.written != target {
+                        dirty = true;
+                        if target == "bypassPermissions" { bypass_write = true; }
+                        if !field.accepts(target) { /* unreachable through UI options */ }
+                    }
+                }
+                (Some(_), None) => dirty = true,
+                (None, Some(target)) => {
+                    dirty = true;
+                    if target == "bypassPermissions" { bypass_write = true; }
+                    if matches!(&observed, InjectorValue::Text(existing) if existing != target) {
+                        takeover = true;
+                    }
+                }
+                (None, None) => {}
+            }
+            rows.push(InjectorRowVm { field, title, raw_path, observed, owned, staged, status, tone });
+        }
+        let owned_count = insp.meta.entries.len();
+        let pending = self.service.pending();
+        let has_owned = owned_count > 0;
+        let (summary, summary_tone) = if owned_count > 0 {
+            (tf("tools.inject.summary.active", &[("count", &owned_count.to_string())]), if any_conflict { Tone::Warning } else { Tone::Success })
+        } else {
+            (t("tools.inject.summary.idle").to_string(), Tone::Neutral)
+        };
+        let (message, message_tone) = if let Some(err) = self.tools_inject_error.clone() {
+            (injector_error_text(&err), Tone::Error)
+        } else if any_conflict {
+            (t("inject.warn.conflict").to_string(), Tone::Warning)
+        } else if pending {
+            (t("inject.warn.pending").to_string(), Tone::Warning)
+        } else if bypass_write {
+            (t("inject.warn.bypass").to_string(), Tone::Error)
+        } else if takeover {
+            (t("inject.warn.takeover").to_string(), Tone::Warning)
+        } else if let Some(note) = self.tools_inject_notice.clone() {
+            (note, Tone::Success)
+        } else {
+            (base_message(), Tone::Neutral)
+        };
+        InjectorVm {
+            rows,
+            open_row: self.tools_inject_open,
+            summary,
+            summary_tone,
+            dirty,
+            can_apply: dirty && !pending,
+            has_owned,
+            can_restore_all: has_owned && !pending,
+            message,
+            message_tone,
+        }
+    }
+
+    fn on_tools_copy_path_clicked(&mut self) {
+        if !self.tools_open || self.tools_install.is_some() {
+            return;
+        }
+        let Some(path) = self.tools_status.as_ref().and_then(|s| s.primary()).filter(|p| p.healthy()).map(|p| p.binary_path.to_string_lossy().into_owned()) else {
+            return;
+        };
+        if clipboard::copy_secret_text(self.hwnd, &path).is_ok() {
+            self.tools_copied = true;
+            unsafe {
+                SetTimer(self.hwnd, TIMER_COPY_ID, COPY_MS as u32, None);
+            }
+            self.invalidate();
+        }
+    }
+
+    fn poll_tools(&mut self) {
+        let mut changed = false;
+
+        // 1) Install result: only a fresh scan may turn this into the green installed state.
+        let install_done = self.tools_install.as_ref().and_then(|job| match job.slot.lock() {
+            Ok(mut g) => g.take(),
+            Err(e) => e.into_inner().take(),
+        });
+        if let Some(result) = install_done {
+            if let Some(job) = self.tools_install.take() {
+                if let Some(join) = job.join {
+                    let _ = join.join();
+                }
+            }
+            match result {
+                Ok(outcome) => {
+                    self.tools_install_error = None;
+                    self.tools_just_installed = !outcome.already_installed || outcome.path_added;
+                    self.tools_path_added = outcome.path_added;
+                    self.tools_status = None;
+                    self.tools_release_result = None;
+                    self.tools_scan_failed = false;
+                    self.tools_focus = 0;
+                    self.start_tools_scan();
+                }
+                Err(err) => {
+                    self.tools_install_error = Some(err);
+                    self.tools_just_installed = false;
+                    self.tools_path_added = false;
+                    self.tools_focus = 0;
+                }
+            }
+            changed = true;
+        }
+
+        // 2) Local detection.
+        let scan_done = self.tools_scan.as_ref().and_then(|job| match job.slot.lock() {
+            Ok(mut g) => g.take(),
+            Err(e) => e.into_inner().take(),
+        });
+        if let Some(result) = scan_done {
+            if let Some(job) = self.tools_scan.take() {
+                if let Some(join) = job.join {
+                    let _ = join.join();
+                }
+            }
+            match result {
+                Ok(status) => {
+                    let version = status.current_version().map(str::to_string);
+                    self.tools_status = Some(status);
+                    self.tools_scan_failed = false;
+                    self.tools_focus = 0;
+                    if self.tools_open && self.tools_install_error.is_none() && self.tools_release.is_none() {
+                        if let Some(version) = version {
+                            if self.tools_release_result.as_ref().is_none_or(|r| r.installed_version != version) {
+                                self.tools_release_result = None;
+                                self.start_tools_release(version);
+                            }
+                        }
+                    }
+                }
+                Err(()) => {
+                    self.tools_status = None;
+                    self.tools_scan_failed = true;
+                }
+            }
+            changed = true;
+        }
+
+        // 3) Default-channel release metadata (never changes the installation).
+        let release_done = self.tools_release.as_ref().and_then(|job| match job.slot.lock() {
+            Ok(mut g) => g.take(),
+            Err(e) => e.into_inner().take(),
+        });
+        if let Some(result) = release_done {
+            if let Some(job) = self.tools_release.take() {
+                if let Some(join) = job.join {
+                    let _ = join.join();
+                }
+            }
+            if self.tools_open {
+                self.tools_release_result = Some(result);
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.update_anim_timer();
+            self.invalidate();
+        }
+        self.stop_tools_timer_if_idle();
+    }
+
+    fn tools_update_unknown_detail(reason: claude_tools::ReleaseFailure) -> String {
+        use claude_tools::ReleaseFailure as R;
+        match reason {
+            R::Timeout => t("tools.update.reason.timeout").to_string(),
+            R::Network | R::Cancelled => t("tools.update.reason.network").to_string(),
+            R::Http(status) => tf("tools.update.reason.http", &[("status", &status.to_string())]),
+            R::InvalidResponse | R::TooLarge => t("tools.update.reason.invalid").to_string(),
+        }
+    }
+
+    fn tools_install_failure_vm(err: &claude_tools::InstallError) -> ToolsFailureVm {
+        use claude_tools::InstallErrorKind as K;
+        let message = match &err.kind {
+            K::UnsupportedPlatform => t("tools.unsupported.body").to_string(),
+            K::ExistingInstallUnusable => t("tools.error.existing_unusable").to_string(),
+            K::PowerShellMissing => t("tools.error.powershell_missing").to_string(),
+            K::LaunchFailed => t("tools.error.launch_failed").to_string(),
+            K::InstallerFailed(Some(code)) => tf("tools.error.installer_failed", &[("code", &code.to_string())]),
+            K::InstallerFailed(None) => t("tools.error.installer_failed_unknown").to_string(),
+            K::PathUpdateFailed => t("tools.error.path_update").to_string(),
+            K::VerificationFailed => t("tools.error.verify").to_string(),
+        };
+        ToolsFailureVm { message, binary_path: None, retryable: err.retryable() }
+    }
+
+    fn make_tools_vm(&self) -> ToolsVm {
+        let phase = if self.tools_install.is_some() {
+            ToolsPhase::Installing
+        } else if self.tools_status.is_none() {
+            if self.tools_scan_failed {
+                ToolsPhase::InstallFailed(ToolsFailureVm { message: t("tools.error.scan_failed").to_string(), binary_path: None, retryable: false })
+            } else {
+                ToolsPhase::Scanning
+            }
+        } else if let Some(err) = self.tools_install_error.as_ref() {
+            ToolsPhase::InstallFailed(Self::tools_install_failure_vm(err))
+        } else {
+            let status = self.tools_status.as_ref().expect("status is Some in this branch");
+            if !status.supported {
+                ToolsPhase::Unsupported
+            } else if let Some(primary) = status.primary() {
+                if primary.healthy() {
+                    let version = primary.version.clone().unwrap_or_default();
+                    let source_label = match primary.source {
+                        claude_tools::InstallSource::Native => t("tools.source.native"),
+                        claude_tools::InstallSource::Npm => t("tools.source.npm"),
+                        claude_tools::InstallSource::Other => t("tools.source.other"),
+                    }.to_string();
+                    let update = match self.tools_release_result.as_ref() {
+                        Some(r) if r.installed_version == version => match &r.state {
+                            claude_tools::ReleaseState::UpToDate => ToolsUpdateVm::UpToDate { latest: r.latest_version.clone().unwrap_or_default() },
+                            claude_tools::ReleaseState::UpdateAvailable { latest } => ToolsUpdateVm::Available { latest: latest.clone() },
+                            claude_tools::ReleaseState::Unknown { reason } => ToolsUpdateVm::Unknown { detail: Self::tools_update_unknown_detail(*reason) },
+                        },
+                        _ => ToolsUpdateVm::Checking,
+                    };
+                    let note = if !primary.on_path {
+                        Some((t("tools.note.path_missing").to_string(), Tone::Warning))
+                    } else if self.tools_just_installed {
+                        let msg = if self.tools_path_added { t("tools.note.install_complete_path") } else { t("tools.note.install_complete") };
+                        Some((msg.to_string(), Tone::Success))
+                    } else if status.installations.len() > 1 {
+                        Some((t("tools.note.multiple").to_string(), Tone::Info))
+                    } else {
+                        None
+                    };
+                    ToolsPhase::Installed(ToolsInstalledVm {
+                        version,
+                        binary_path: primary.binary_path.to_string_lossy().into_owned(),
+                        source_label,
+                        update,
+                        note,
+                        just_installed: self.tools_just_installed,
+                        path_repair: primary.source == claude_tools::InstallSource::Native && !primary.on_path,
+                    })
+                } else {
+                    let repairable = primary.source == claude_tools::InstallSource::Native;
+                    ToolsPhase::Broken(ToolsFailureVm {
+                        message: t(if repairable { "tools.error.broken_native" } else { "tools.error.broken" }).to_string(),
+                        binary_path: Some(primary.binary_path.to_string_lossy().into_owned()),
+                        // Only an incomplete official native install may be repaired by rerunning
+                        // its installer. Broken npm/other installs are reported and left alone.
+                        retryable: repairable,
+                    })
+                }
+            } else {
+                ToolsPhase::NotInstalled
+            }
+        };
+        // Registered tools, in rail order. Future tools append their localized card here and
+        // supply their own detail state; the geometry reveals the rail once this has 2+ entries.
+        let injector_vm = self.make_injector_vm();
+        let catalog = vec![
+            ToolCatalogItemVm {
+                name: t("tools.name").to_string(),
+                tagline: t("tools.tagline").to_string(),
+                summary: tools_summary_label(&phase),
+                tone: tools_phase_tone(&phase),
+            },
+            ToolCatalogItemVm {
+                name: t("tools.inject.name").to_string(),
+                tagline: t("tools.inject.tagline").to_string(),
+                summary: injector_vm.summary.clone(),
+                tone: injector_vm.summary_tone,
+            },
+        ];
+        let selected = self.tools_selected.min(catalog.len().saturating_sub(1));
+        let reader = self.tools_reader.as_ref().map(|r| {
+            let mut copy = r.clone();
+            copy.hover = self.tools_open.then_some(self.hover).flatten();
+            copy.pressed = self.tools_open.then_some(self.pressed).flatten();
+            copy
+        });
+        ToolsVm {
+            catalog,
+            selected,
+            phase,
+            injector: Some(injector_vm),
+            reader,
+            hover: self.tools_open.then_some(self.hover).flatten(),
+            pressed: self.tools_open.then_some(self.pressed).flatten(),
+            focus: (self.tools_open && self.tools_focus_visible).then_some(self.tools_focus),
+            spin_angle: self.spin_angle,
+            copied: self.tools_copied,
+        }
+    }
+
+    fn clamp_tools_focus(&mut self) {
+        if !self.tools_open {
+            return;
+        }
+        let vm = self.make_tools_vm();
+        let g = tools_layout(self.client_w, self.client_h, &vm);
+        let n = g.focus_targets(&vm).len();
+        if n == 0 {
+            self.tools_focus = 0;
+        } else {
+            self.tools_focus = self.tools_focus.min(n - 1);
+        }
+    }
+
+    fn tools_activate_focus(&mut self) {
+        let vm = self.make_tools_vm();
+        let g = tools_layout(self.client_w, self.client_h, &vm);
+        if let Some(hit) = g.focused_hit(&vm) {
+            self.perform_click(hit);
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // 数据刷新
     // -----------------------------------------------------------------------
 
@@ -2081,6 +3332,7 @@ impl UiState {
         let success = self.apply_success_until.is_some();
         let en = EnabledVm {
             settings: !applying,
+            tools: !applying && !checking,
             refresh: !applying,
             add: !checking && !applying,
             edit: has_provider && !checking && !applying,
@@ -2145,6 +3397,7 @@ impl UiState {
         let editing = self.editing_id.is_some();
         let en = EnabledVm {
             settings: false,
+            tools: false,
             refresh: true,
             add: false,
             edit: false,
@@ -2362,6 +3615,43 @@ impl UiState {
             }
         }
 
+        // Raw settings preview: a real read-only multiline EDIT overlays only the painted text
+        // viewport while the reader is open with non-empty, successfully read content. It is
+        // hidden for errors/empty files (Canvas draws those messages) and whenever Tools closes.
+        if !self.h_reader.is_null() {
+            let desired_reader = self.tools_reader.as_ref().and_then(|reader| {
+                (reader.native_text && reader.load_error.is_none() && !reader.text.is_empty())
+                    .then(|| reader_child_device_rect(&settings_reader_layout(self.client_w, self.client_h, reader), self.scale))
+            });
+            match desired_reader {
+                Some(rect) => {
+                    if !self.reader_shown || self.reader_rect != rect {
+                        unsafe {
+                            SetWindowPos(
+                                self.h_reader,
+                                null_mut(),
+                                rect.0,
+                                rect.1,
+                                rect.2,
+                                rect.3,
+                                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                            );
+                        }
+                        self.reader_shown = true;
+                        self.reader_rect = rect;
+                    }
+                }
+                None if self.reader_shown => {
+                    unsafe {
+                        ShowWindow(self.h_reader, SW_HIDE);
+                    }
+                    self.reader_shown = false;
+                    self.reader_rect = (0, 0, 0, 0);
+                }
+                None => {}
+            }
+        }
+
         // 占位符覆盖层仅剩多行模型文本域的示例（Key 的浮动占位已移除）。
         // 与对应 EDIT 同一像素矩形；仅当该 EDIT 文本为空时显示。
         let overlays = [(1usize, self.h_models_ph, self.h_models, 4usize)];
@@ -2535,7 +3825,7 @@ impl UiState {
 
         // Context menu above page content, below modal surfaces and notifications.
         if let Some((ax, ay)) = self.ctx_menu {
-            if self.page == PAGE_MAIN && self.modal.is_none() && !self.settings_open && self.test_result.is_none() {
+            if self.page == PAGE_MAIN && self.modal.is_none() && !self.settings_open && !self.tools_open && self.test_result.is_none() {
                 let mvm = self.make_main_vm();
                 let cg = context_menu_layout(ax, ay, w, h, t("menu.test_model"));
                 view_settings::paint_context_menu(c, &cg, mvm.hover == Some(Hit::ContextTest), mvm.pressed == Some(Hit::ContextTest));
@@ -2560,6 +3850,17 @@ impl UiState {
             let vm = self.make_settings_vm();
             let g = settings_layout(w, h, self.proxy.enabled);
             view_settings::paint_settings(c, &vm, &g, w, h);
+        }
+
+        // Tools panel (Claude Code installer/status), mutually exclusive with Settings.
+        if self.tools_open {
+            let vm = self.make_tools_vm();
+            let g = tools_layout(w, h, &vm);
+            view_tools::paint_tools(c, &vm, &g, w, h);
+            if let Some(reader) = vm.reader.as_ref() {
+                let rg = settings_reader_layout(w, h, reader);
+                view_tools::paint_reader(c, &vm, reader, &rg, w, h);
+            }
         }
 
         // Connection-test result (raw upstream HTTP response). Topmost modal.
@@ -2860,14 +4161,23 @@ impl UiState {
             if self.settings_open && settings_layout(self.client_w, self.client_h, self.proxy.enabled).language_select.contains(x, y) { return Some(Hit::SettingsLanguage); }
             return None;
         }
+        if self.modal.is_some() { return None; }
         if self.test_result.is_some() {
             return self.test_result_button_at(x, y).then_some(Hit::TestResultButton);
+        }
+        if self.tools_open {
+            if let Some(reader) = self.tools_reader.as_ref() {
+                let rg = settings_reader_layout(self.client_w, self.client_h, reader);
+                return rg.hit(x, y, reader);
+            }
+            let vm = self.make_tools_vm();
+            let g = tools_layout(self.client_w, self.client_h, &vm);
+            return g.hit(x, y, &vm);
         }
         if self.settings_open {
             let g = settings_layout(self.client_w, self.client_h, self.proxy.enabled);
             return g.hit_with_state(x, y, self.update_in_flight.is_some(), self.proxy.enabled, self.proxy_test_in_flight.is_some(), self.autostart_on);
         }
-        if self.modal.is_some() { return None; }
         if let Some((ax, ay)) = self.ctx_menu {
             let g = context_menu_layout(ax, ay, self.client_w, self.client_h, t("menu.test_model"));
             return g.item.contains(x, y).then_some(Hit::ContextTest);
@@ -2902,6 +4212,7 @@ impl UiState {
         if self.page != PAGE_EDIT
             || self.modal.is_some()
             || self.settings_open
+            || self.tools_open
             || self.test_result.is_some()
             || self.ctx_menu.is_some()
             || self.tpl_menu_open
@@ -2990,6 +4301,19 @@ impl UiState {
             if self.hover != next { self.hover = next; self.invalidate(); }
             return;
         }
+        if self.tools_open {
+            // Route through hit_at: when the read-only reader is topmost it owns the hit map
+            // (its X and Copy all buttons), never the installer/injector underneath.
+            let next = self.hit_at(x, y);
+            let old = self.hover;
+            let pointer_changed = old != next || self.toast_hover_close;
+            self.hover = next;
+            self.toast_hover_close = false;
+            if pointer_changed {
+                self.invalidate_hover_move(old);
+            }
+            return;
+        }
         if self.settings_open {
             let g = settings_layout(self.client_w, self.client_h, self.proxy.enabled);
             let next = g.hit_with_state(x, y, self.update_in_flight.is_some(), self.proxy.enabled, self.proxy_test_in_flight.is_some(), self.autostart_on);
@@ -3044,7 +4368,7 @@ impl UiState {
     /// Right-clicking a model row selects it (single selection only) and anchors the one-action
     /// connection-test menu at the pointer. No multi-select mode exists.
     fn on_rbutton_up(&mut self, x: f32, y: f32) {
-        if self.page != PAGE_MAIN || self.modal.is_some() || self.settings_open || self.test_result.is_some() || self.tpl_menu_open || self.lang_menu_open {
+        if self.page != PAGE_MAIN || self.modal.is_some() || self.settings_open || self.tools_open || self.test_result.is_some() || self.tpl_menu_open || self.lang_menu_open {
             return;
         }
         if let Some((tr, _)) = self.current_toast_rects() { if tr.contains(x, y) { return; } }
@@ -3088,6 +4412,36 @@ impl UiState {
             self.hover = hit.then_some(Hit::TestResultButton);
             if hit { unsafe { SetCapture(self.hwnd); } }
             self.invalidate();
+            return;
+        }
+        if self.tools_open {
+            // Same topmost reader routing as movement/release; without this the reader X and
+            // Copy all never received pressed state and clicks fell through the overlay.
+            let h = self.hit_at(x, y);
+            let old_hover = self.hover;
+            let old_pressed = self.pressed;
+            let local = self.tools_pointer_local_ready();
+            // A pointer press switches to pointer modality: remove any keyboard focus ring,
+            // wherever it was, with one full repaint rather than stale local damage.
+            let had_keyboard_ring = self.tools_focus_visible;
+            self.tools_focus_visible = false;
+            self.pressed = h;
+            self.hover = h;
+            if h.is_some() { unsafe { SetCapture(self.hwnd); } }
+            if local && !had_keyboard_ring {
+                for hit in [old_pressed, old_hover, h] {
+                    if let Some(r) = self.tools_hover_damage(hit) {
+                        if !self.pending_damage.contains(&r) {
+                            self.pending_damage.push(r);
+                        }
+                    }
+                }
+                if !self.pending_damage.is_empty() {
+                    unsafe { InvalidateRect(self.hwnd, null(), 0); }
+                }
+            } else {
+                self.invalidate();
+            }
             return;
         }
         if self.settings_open {
@@ -3346,6 +4700,7 @@ impl UiState {
         }
         let pressed = self.pressed.take();
         let settings_local = self.settings_pointer_local_ready();
+        let tools_local = self.tools_pointer_local_ready();
         let old_hover = self.hover;
         let ours = unsafe { GetCapture() } == self.hwnd;
         if ours {
@@ -3373,11 +4728,54 @@ impl UiState {
             }
             return;
         }
+        if tools_local && self.tools_retained_active() && self.tools_retained && !self.repaint_full {
+            for hit in [pressed, old_hover, cur] {
+                if let Some(r) = self.tools_hover_damage(hit) {
+                    if !self.pending_damage.contains(&r) {
+                        self.pending_damage.push(r);
+                    }
+                }
+            }
+            if !self.pending_damage.is_empty() {
+                unsafe { InvalidateRect(self.hwnd, null(), 0); }
+            }
+            return;
+        }
         self.invalidate();
     }
 
     fn on_wheel(&mut self, x: f32, y: f32, delta: i16) {
         if self.modal.is_some() || self.lang_menu_open || self.settings_open { return; }
+        if self.tools_open {
+            // Only the read-only settings viewer scrolls; the injector workspace itself is fixed.
+            let steps = delta as f32 / 120.0;
+            let Some(reader) = self.tools_reader.as_ref() else { return; };
+            let rg = settings_reader_layout(self.client_w, self.client_h, reader);
+            if reader.native_text {
+                // The EDIT receives wheel input directly over the text. If the pointer is over
+                // the surrounding painted panel, forward line scrolling; the parent Canvas is
+                // neither invalidated nor asked to re-wrap the file.
+                if rg.panel.contains(x, y) && steps != 0.0 && self.reader_shown && !self.h_reader.is_null() {
+                    let lines = -(steps * 3.0).round() as isize;
+                    if lines != 0 {
+                        unsafe {
+                            SendMessageW(self.h_reader, EM_LINESCROLL, 0, lines);
+                        }
+                    }
+                }
+                return;
+            }
+            if rg.panel.contains(x, y) && steps != 0.0 && rg.max_scroll > 0.0 {
+                let next = (rg.scroll - steps * rg.line_h * 3.0).clamp(0.0, rg.max_scroll);
+                if (next - rg.scroll).abs() > 0.01 {
+                    if let Some(reader) = self.tools_reader.as_mut() {
+                        reader.scroll = next;
+                    }
+                    self.invalidate();
+                }
+            }
+            return;
+        }
         let steps = delta as f32 / 120.0;
         if steps == 0.0 { return; }
         if self.ctx_menu.is_some() { self.ctx_menu = None; self.hover = None; self.invalidate(); return; }
@@ -3559,6 +4957,21 @@ impl UiState {
                 }
             }
             Hit::Settings => self.open_settings(),
+            Hit::Tools => self.open_tools(),
+            Hit::ToolsClose | Hit::ToolsDone => self.close_tools(),
+            Hit::ToolsItem(i) => self.on_tools_item_clicked(i),
+            Hit::ToolsPrimary => self.on_tools_install_clicked(),
+            Hit::ToolsRefresh => self.on_tools_refresh_clicked(),
+            Hit::ToolsCopyPath => self.on_tools_copy_path_clicked(),
+            Hit::ToolsInjectOpen(i) => self.on_inject_open_clicked(i),
+            Hit::ToolsInjectOption(row, option) => self.on_inject_option_clicked(row, option),
+            Hit::ToolsInjectDismiss => self.close_inject_dropdown(),
+            Hit::ToolsInjectApply => self.on_inject_apply_clicked(),
+            Hit::ToolsInjectRestoreAll => self.on_inject_restore_all_clicked(),
+            Hit::ToolsInjectViewer => self.on_inject_viewer_clicked(),
+            Hit::ToolsInjectInfo(_) => {}
+            Hit::ReaderCopyAll => self.reader_copy_all(),
+            Hit::ReaderClose => self.close_reader(),
             Hit::CopyBaseUrl => self.on_copy_hero_base(),
             Hit::CopyAuthKey => self.on_copy_hero_auth(),
             Hit::ContextTest => { self.ctx_menu = None; self.hover = None; self.pressed = None; self.on_test_clicked(); }
@@ -4933,6 +6346,12 @@ impl UiState {
                     self.apply_template(idx);
                 }
             }
+            ModalAction::InjectorConfirm { allow_takeover, allow_bypass } => {
+                // 0 = cancel. Only an explicit confirmation arms the risk flags.
+                if index == 1 {
+                    self.execute_injector_update(allow_takeover, allow_bypass);
+                }
+            }
             ModalAction::Error => {}
         }
         self.sync_children();
@@ -5021,6 +6440,12 @@ impl UiState {
             return true;
         }
         if self.settings_open { self.close_settings(); return true; }
+        if self.tools_open {
+            if self.tools_install.is_none() {
+                self.close_tools();
+            }
+            return true;
+        }
         if self.tpl_menu_open {
             self.close_template_menu();
             return true;
@@ -5064,6 +6489,9 @@ impl UiState {
         }
         if vm.enabled.settings {
             list.push(Focus::Settings);
+        }
+        if vm.enabled.tools {
+            list.push(Focus::Tools);
         }
         if vm.enabled.add {
             list.push(Focus::AddProvider);
@@ -5262,6 +6690,13 @@ impl UiState {
             Focus::Undo => self.on_undo_clicked(),
             Focus::Apply => self.on_apply_clicked(),
             Focus::Settings => self.open_settings(),
+            Focus::Tools => {
+                self.open_tools();
+                if self.tools_open {
+                    self.tools_focus_visible = true;
+                    self.invalidate();
+                }
+            }
             Focus::Test => {},
             Focus::CopyBaseUrl => self.on_copy_hero_base(),
             Focus::CopyAuthKey => self.on_copy_hero_auth(),
@@ -5426,6 +6861,57 @@ impl UiState {
             }
             return true;
         }
+        // The read-only reader is topmost. When its native EDIT has focus, let the EDIT handle
+        // arrows, Home/End/PgUp/PgDn, Ctrl+A and Ctrl+C (selection copy); intercept only Esc.
+        if self.tools_reader.is_some() {
+            let native_focused = self.tools_reader.as_ref().is_some_and(|r| r.native_text)
+                && !self.h_reader.is_null()
+                && unsafe { GetFocus() } == self.h_reader;
+            if native_focused {
+                if vk == VK_ESCAPE {
+                    self.close_reader();
+                    return true;
+                }
+                return false;
+            }
+            let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+            match vk {
+                VK_ESCAPE => self.close_reader(),
+                VK_RETURN | VK_SPACE => self.reader_copy_all(),
+                0x43 if ctrl => self.reader_copy_all(), // Canvas/fallback focus: Copy all (native EDIT handles selection copy itself)
+                VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_HOME | VK_END => {
+                    let delta = self.tools_reader.as_ref().map(|reader| {
+                        let g = settings_reader_layout(self.client_w, self.client_h, reader);
+                        match vk {
+                            VK_UP => -g.line_h,
+                            VK_DOWN => g.line_h,
+                            VK_PRIOR => -g.view.h,
+                            VK_NEXT => g.view.h,
+                            VK_HOME => -g.max_scroll,
+                            _ => g.max_scroll,
+                        }
+                    }).unwrap_or(0.0);
+                    self.scroll_reader(delta);
+                }
+                _ => {}
+            }
+            return true;
+        }
+        // Confirmation dialogs can sit above the Tools overlay; they own keys until dismissed.
+        if self.modal.is_some() {
+            match vk {
+                VK_ESCAPE => self.close_modal(),
+                VK_TAB => self.cycle_modal_focus(if shift { -1 } else { 1 }),
+                VK_LEFT | VK_UP => self.cycle_modal_focus(-1),
+                VK_RIGHT | VK_DOWN => self.cycle_modal_focus(1),
+                VK_RETURN | VK_SPACE => {
+                    let i = self.modal.as_ref().map(|m| m.focus).unwrap_or(0);
+                    self.activate_modal(i);
+                }
+                _ => {}
+            }
+            return true;
+        }
         if self.test_result.is_some() {
             match vk {
                 VK_ESCAPE => { if self.check.is_some() { self.on_cancel_check_clicked(); } else { self.close_test_result(); } }
@@ -5438,6 +6924,52 @@ impl UiState {
                         if (next - self.test_raw_scroll).abs() > 0.01 { self.test_raw_scroll = next; self.invalidate(); }
                     }
                 }
+                _ => {}
+            }
+            return true;
+        }
+        if self.tools_open {
+            // Tab/arrows/Enter/Space are keyboard navigation: show the focus ring again even
+            // if the dialog was opened or last used with the mouse.
+            if matches!(vk, VK_TAB | VK_DOWN | VK_RIGHT | VK_UP | VK_LEFT | VK_RETURN | VK_SPACE) && !self.tools_focus_visible {
+                self.tools_focus_visible = true;
+                self.invalidate();
+            }
+            let vm = self.make_tools_vm();
+            let g = tools_layout(self.client_w, self.client_h, &vm);
+            let n = g.focus_targets(&vm).len();
+            let dropdown_open = vm.injector.as_ref().is_some_and(|i| i.open_row.is_some()) && g.injector.is_some();
+            match vk {
+                VK_ESCAPE if dropdown_open => self.close_inject_dropdown(),
+                VK_ESCAPE => {
+                    if self.tools_install.is_none() {
+                        self.close_tools();
+                    }
+                }
+                VK_TAB if shift => {
+                    if n > 0 {
+                        self.tools_focus = (self.tools_focus.min(n - 1) + n - 1) % n;
+                        self.hover = None;
+                        self.invalidate();
+                    }
+                }
+                VK_TAB | VK_DOWN | VK_RIGHT => {
+                    if n > 0 {
+                        self.tools_focus = (self.tools_focus.min(n - 1) + 1) % n;
+                        self.hover = None;
+                        self.invalidate();
+                    }
+                }
+                VK_UP | VK_LEFT => {
+                    if n > 0 {
+                        self.tools_focus = (self.tools_focus.min(n - 1) + n - 1) % n;
+                        self.hover = None;
+                        self.invalidate();
+                    }
+                }
+                // Only live focus targets exist here: a disabled Recheck is never activated,
+                // while Copy path and Done/Close stay usable during a background update check.
+                VK_RETURN | VK_SPACE => self.tools_activate_focus(),
                 _ => {}
             }
             return true;
@@ -5481,22 +7013,6 @@ impl UiState {
         }
         if self.tpl_menu_open {
             return self.handle_template_menu_key(vk);
-        }
-        if self.modal.is_some() {
-            match vk {
-                VK_ESCAPE => {
-                    self.close_modal();
-                }
-                VK_TAB => self.cycle_modal_focus(if shift { -1 } else { 1 }),
-                VK_LEFT | VK_UP => self.cycle_modal_focus(-1),
-                VK_RIGHT | VK_DOWN => self.cycle_modal_focus(1),
-                VK_RETURN | VK_SPACE => {
-                    let i = self.modal.as_ref().map(|m| m.focus).unwrap_or(0);
-                    self.activate_modal(i);
-                }
-                _ => {}
-            }
-            return true;
         }
         if vk == VK_ESCAPE {
             if self.page == PAGE_EDIT && self.focus == Some(Focus::CatalogSearch) {
@@ -5600,12 +7116,17 @@ impl UiState {
             TIMER_FETCH_ID => self.poll_fetch(),
             TIMER_UPDATE_ID => self.poll_update(),
             TIMER_PROXY_ID => self.poll_proxy_test(),
+            TIMER_TOOLS_ID => self.poll_tools(),
             TIMER_COPY_ID => {
                 unsafe {
                     KillTimer(self.hwnd, TIMER_COPY_ID);
                 }
                 self.copied = false;
                 self.hero_copied = None;
+                self.tools_copied = false;
+                if let Some(reader) = self.tools_reader.as_mut() {
+                    reader.copied = false;
+                }
                 self.invalidate();
             }
             TIMER_TOAST_ID => {
@@ -5683,6 +7204,87 @@ impl UiState {
     fn paint_settings_retained(&mut self, hdc: HDC, cw: i32, ch: i32) {
         let now = Instant::now();
         self.paint_settings_retained_at(hdc, cw, ch, now);
+    }
+
+    /// Tools dialog above an already dimmed main page (no scrim/page).
+    fn paint_tools_overlay(&mut self, c: &mut Canvas) {
+        let (w, h) = c.logical_size();
+        let vm = self.make_tools_vm();
+        let g = tools_layout(w, h, &vm);
+        view_tools::paint_tools_surface(c, &vm, &g);
+        if let Some(reader) = vm.reader.as_ref() {
+            let rg = settings_reader_layout(w, h, reader);
+            view_tools::paint_reader(c, &vm, reader, &rg, w, h);
+        }
+    }
+
+    /// Retained compositor for the Tools panel: rebuild the dimmed page only when dirty,
+    /// keep a neutral pointer baseline, and repaint only old/new hover rectangles locally.
+    fn paint_tools_retained(&mut self, hdc: HDC, cw: i32, ch: i32) {
+        let scale = self.scale;
+        let mut frame = match self.frame_surface.take() {
+            Some(c) if Self::canvas_matches(&c, cw, ch, scale) => c,
+            _ => Canvas::new(cw, ch, scale),
+        };
+        if self.tools_backdrop.as_ref().is_some_and(|c| !Self::canvas_matches(c, cw, ch, scale)) {
+            self.tools_backdrop = None;
+            self.page_backdrop_dirty = true;
+        }
+        if self.tools_baseline.as_ref().is_some_and(|c| !Self::canvas_matches(c, cw, ch, scale)) {
+            self.tools_baseline = None;
+            self.tools_retained = false;
+        }
+        let rebuild = self.repaint_full || !self.tools_retained || self.tools_baseline.is_none();
+        if rebuild {
+            if self.page_backdrop_dirty || self.tools_backdrop.is_none() {
+                let mut backdrop = self.tools_backdrop.take().unwrap_or_else(|| Canvas::new(cw, ch, scale));
+                self.render_dimmed_page(&mut backdrop);
+                self.tools_backdrop = Some(backdrop);
+                self.page_backdrop_dirty = false;
+            }
+            if let Some(backdrop) = self.tools_backdrop.as_ref() {
+                frame.copy_all_from(backdrop);
+            }
+            let actual_hover = self.hover.take();
+            let actual_pressed = self.pressed.take();
+            self.paint_tools_overlay(&mut frame);
+            self.hover = actual_hover;
+            self.pressed = actual_pressed;
+            match self.tools_baseline.as_mut() {
+                Some(base) => base.copy_all_from(&frame),
+                None => {
+                    let mut base = Canvas::new(cw, ch, scale);
+                    base.copy_all_from(&frame);
+                    self.tools_baseline = Some(base);
+                }
+            }
+            self.tools_retained = true;
+            self.repaint_full = false;
+            self.pending_damage.clear();
+            for hit in [self.hover, self.pressed] {
+                if let Some(r) = self.tools_hover_damage(hit) {
+                    if !self.pending_damage.contains(&r) {
+                        self.pending_damage.push(r);
+                    }
+                }
+            }
+        }
+        if !self.pending_damage.is_empty() {
+            let damage = std::mem::take(&mut self.pending_damage);
+            if let Some(base) = self.tools_baseline.as_ref() {
+                for &r in &damage {
+                    frame.copy_rect_from(base, r);
+                }
+            }
+            for &r in &damage {
+                frame.push_clip(r);
+                self.paint_tools_overlay(&mut frame);
+                frame.pop_clip();
+            }
+        }
+        self.sync_children();
+        frame.present(hdc);
+        self.frame_surface = Some(frame);
     }
 
     /// Clock-injected form of the retained compositor, so tests can sample exact wall-clock
@@ -5854,6 +7456,10 @@ impl UiState {
             self.paint_settings_retained(hdc, cw, ch);
             return;
         }
+        if self.tools_retained_active() {
+            self.paint_tools_retained(hdc, cw, ch);
+            return;
+        }
         let mut c = match self.frame_surface.take() {
             Some(c) if Self::canvas_matches(&c, cw, ch, self.scale) => c,
             _ => Canvas::new(cw, ch, self.scale),
@@ -5867,6 +7473,11 @@ impl UiState {
         if !self.settings_open {
             self.settings_backdrop = None;
             self.settings_baseline = None;
+        }
+        self.tools_retained = false;
+        if !self.tools_open {
+            self.tools_backdrop = None;
+            self.tools_baseline = None;
         }
     }
 
@@ -5944,6 +7555,17 @@ impl Drop for UiState {
             inf.cancel.store(true, Ordering::SeqCst);
             if let Some(j) = inf.join { let _ = j.join(); }
         }
+        if let Some(job) = self.tools_release.take() {
+            job.cancel.store(true, Ordering::SeqCst);
+            if let Some(j) = job.join { let _ = j.join(); }
+        }
+        if let Some(job) = self.tools_scan.take() {
+            if let Some(j) = job.join { let _ = j.join(); }
+        }
+        // Installation is committed once spawned; wait for the official child and verification.
+        if let Some(job) = self.tools_install.take() {
+            if let Some(j) = job.join { let _ = j.join(); }
+        }
         // 应用一旦开始就不可安全取消（可能正在原子写入配置）：退出时等后台线程完成，
         // 确保设置文件/写前日志的收尾结束再结束进程；已经 join 过的成功态这里为空操作。
         if let Some(inf) = self.apply_in_flight.take() {
@@ -5957,6 +7579,9 @@ impl Drop for UiState {
             }
             if !self.input_brush.is_null() {
                 DeleteObject(self.input_brush as HGDIOBJ);
+            }
+            if !self.reader_brush.is_null() {
+                DeleteObject(self.reader_brush as HGDIOBJ);
             }
         }
     }
@@ -6251,7 +7876,10 @@ fn guard_status_line(rep: &guard::GuardReport) -> (String, Tone) {
             )
         }
         SessionActivity::Unknown => {
-            let detail = if rep.warnings.is_empty() {
+            // Guard diagnostics are currently Chinese strings naming internal probe commands.
+            // Chinese UI keeps the detailed reason; English/fallback locales use a fully
+            // localized summary instead of leaking that diagnostic into the status line.
+            let detail = if rep.warnings.is_empty() || i18n::current_lang() != Lang::ZhCn {
                 t("status.guard_unknown_process").to_string()
             } else {
                 rep.warnings.join(t("list.semicolon_separator"))
@@ -6418,6 +8046,7 @@ impl UiState {
                 (self.h_proxy_port, new_edit),
                 (self.h_proxy_user, new_edit),
                 (self.h_proxy_pass, new_edit),
+                (self.h_reader, new_mono),
             ] {
                 if !h.is_null() {
                     SendMessageW(h, 0x0030 /* WM_SETFONT */, f as usize, 1);
@@ -6464,6 +8093,7 @@ impl UiState {
             // YaHei 14px / Consolas 13px 的原生 EDIT 字体按当前有效缩放创建。
             self.apply_ui_fonts();
             self.input_brush = CreateSolidBrush(colorref(view_editor::INPUT_BG));
+            self.reader_brush = CreateSolidBrush(colorref(reader_view_bg()));
             let make = |hinst: HINSTANCE,
                             parent: HWND,
                             style: u32,
@@ -6581,6 +8211,22 @@ impl UiState {
                 h
             };
             self.h_models_ph = mk_static(t("ph.models"), self.hfont_mono_ph, 0);
+
+            // ---- Raw settings read-only viewer (overlay, initially hidden) -----------------
+            // A genuine read-only multiline EDIT supplies native drag selection, Ctrl+C,
+            // keyboard navigation and an efficient scrollbar. It only overlays the painted
+            // viewport while open; its text is cleared on close and never logged or saved.
+            let reader_style = WS_CHILD
+                | WS_VSCROLL
+                | (ES_LEFT | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL | ES_WANTRETURN) as u32;
+            self.h_reader = make(hinst, self.hwnd, reader_style, ID_READER_EDIT, self.hfont_mono_ph);
+            if !self.h_reader.is_null() {
+                SendMessageW(self.h_reader, EM_SETLIMITTEXT, 0, 0);
+                let m = (12.0 * self.scale).round() as usize;
+                let margins = (m & 0xFFFF) | ((m & 0xFFFF) << 16);
+                SendMessageW(self.h_reader, EM_SETMARGINS, (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize, margins as isize);
+                ShowWindow(self.h_reader, SW_HIDE);
+            }
             self.apply_ui_texts();
         }
     }
@@ -6695,6 +8341,11 @@ unsafe extern "system" fn wnd_proc(
             EndPaint(hwnd, &ps);
             0
         }
+        WM_CLOSE if state.tools_install.is_some() => {
+            // Installation cannot be cancelled safely after the official installer is spawned.
+            // Keep the window alive; ignore user/system close requests until verification ends.
+            0
+        }
         WM_TIMER => {
             state.on_timer(wparam);
             0
@@ -6741,7 +8392,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_RBUTTONDOWN => {
             // Menu opens on button release; swallow the default non-client context beep.
-            if state.page == PAGE_MAIN && state.test_result.is_none() && !state.settings_open { state.ctx_menu = None; state.hover = None; state.invalidate(); }
+            if state.page == PAGE_MAIN && state.test_result.is_none() && !state.settings_open && !state.tools_open { state.ctx_menu = None; state.hover = None; state.invalidate(); }
             0
         }
         WM_RBUTTONUP => {
@@ -6859,6 +8510,11 @@ unsafe extern "system" fn wnd_proc(
         WM_CTLCOLOREDIT => {
             let hdc = wparam as HDC;
             let target = lparam as HWND;
+            if target == state.h_reader {
+                SetBkColor(hdc, colorref(reader_view_bg()));
+                SetTextColor(hdc, colorref(FG));
+                return state.reader_brush as LRESULT;
+            }
             let enabled = IsWindowEnabled(target) != 0;
             let (fg, bg) = if enabled {
                 (FG, view_editor::INPUT_BG)
@@ -6872,7 +8528,12 @@ unsafe extern "system" fn wnd_proc(
         WM_CTLCOLORSTATIC => {
             let hdc = wparam as HDC;
             let target = lparam as HWND;
-            if target == state.h_models_ph {
+            if target == state.h_reader {
+                // Read-only EDIT controls request WM_CTLCOLORSTATIC, not WM_CTLCOLOREDIT.
+                SetBkColor(hdc, colorref(reader_view_bg()));
+                SetTextColor(hdc, colorref(FG));
+                state.reader_brush as LRESULT
+            } else if target == state.h_models_ph {
                 SetBkMode(hdc, 1 /* TRANSPARENT */);
                 SetTextColor(hdc, colorref(MUTED));
                 state.input_brush as LRESULT
@@ -6888,6 +8549,7 @@ unsafe extern "system" fn wnd_proc(
                     TIMER_CHECK_ID,
                     TIMER_FETCH_ID,
                     TIMER_COPY_ID,
+                    TIMER_TOOLS_ID,
                     TIMER_TOAST_ID,
                     TIMER_ANIM_ID,
                     TIMER_APPLY_ID,
@@ -7303,9 +8965,17 @@ mod tests {
         let (line, tone) = guard_status_line(&guard_report(Busy, 1, vec![(1000, Busy)], vec![]));
         assert!(line.contains("1000"));
         assert_eq!(tone, Tone::Error);
-        let (line, tone) = guard_status_line(&guard_report(Unknown, 0, vec![], vec!["读不到进程"]));
-        assert!(line.contains("读不到进程"));
-        assert_eq!(tone, Tone::Warning);
+        i18n::with_lang(Lang::ZhCn, || {
+            let (line, tone) = guard_status_line(&guard_report(Unknown, 0, vec![], vec!["读不到进程"]));
+            assert!(line.contains("读不到进程"), "Chinese UI keeps the detailed guard diagnostic");
+            assert_eq!(tone, Tone::Warning);
+        });
+        i18n::with_lang(Lang::En, || {
+            let (line, tone) = guard_status_line(&guard_report(Unknown, 0, vec![], vec!["claude agents --json 未返回 PID 7048 的会话状态"]));
+            assert!(!line.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)), "English status must not mix in Chinese guard diagnostics: {line}");
+            assert!(line.contains(&t("status.guard_unknown_process")));
+            assert_eq!(tone, Tone::Warning);
+        });
     }
 
     #[test]
@@ -8730,6 +10400,7 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         st.settings_retained = false;
         // Deterministic animation-enabled fixture, independent of the host Windows setting
         // (the toast composition test below already uses the same convention).
+        // Wall-clock travel is asserted explicitly here; do not depend on the host's animation preference.
         st.motion.reduced = false;
         let t0 = Instant::now();
         // Start on the "on" pixel position even though the real target value is already off:
@@ -8922,4 +10593,668 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn tools_test_installation(source: claude_tools::InstallSource, version: Option<&str>, binary: &str, on_path: bool, issue: Option<claude_tools::ProbeIssue>) -> claude_tools::ClaudeInstallation {
+        claude_tools::ClaudeInstallation {
+            source,
+            version: version.map(str::to_string),
+            binary_path: PathBuf::from(binary),
+            launcher_path: None,
+            on_path,
+            issue,
+        }
     }
+
+    fn tools_test_status(installations: Vec<claude_tools::ClaudeInstallation>, active: Option<usize>) -> claude_tools::ClaudeStatus {
+        claude_tools::ClaudeStatus { supported: true, installations, active }
+    }
+
+    #[test]
+    fn tools_keyboard_cycles_live_targets_and_done_stays_usable_during_a_recheck() {
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        st.tools_open = true;
+        st.tools_status = Some(tools_test_status(vec![tools_test_installation(claude_tools::InstallSource::Native, Some("2.1.353"), r"C:\Users\alice\.local\bin\claude.exe", true, None)], Some(0)));
+        st.tools_release_result = Some(claude_tools::ReleaseCheckResult {
+            channel: claude_tools::CHANNEL,
+            installed_version: "2.1.353".into(),
+            latest_version: Some("2.1.353".into()),
+            state: claude_tools::ReleaseState::UpToDate,
+            http_status: Some(200),
+            elapsed_ms: 5,
+        });
+        assert_eq!(st.make_tools_vm().focus, None, "opening by pointer shows no ring until a key is pressed");
+        assert!(st.handle_pre_key(VK_TAB, false));
+        assert!(st.tools_focus_visible);
+        assert_eq!(st.make_tools_vm().focus, Some(1), "the first keyboard action reveals the ring on the reached target");
+        assert_eq!(st.tools_focus, 1, "Tab -> second rail card (injector)");
+        assert!(st.handle_pre_key(VK_TAB, true));
+        assert_eq!(st.tools_focus, 0, "Shift+Tab reverses to the installer card");
+        assert!(st.handle_pre_key(VK_LEFT, false));
+        assert_eq!(st.tools_focus, 4, "Left wraps to Done past rail, Copy path and Recheck");
+        assert!(st.handle_pre_key(VK_DOWN, false));
+        assert_eq!(st.tools_focus, 0, "Down wraps to the first rail card");
+        assert!(st.handle_pre_key(VK_RIGHT, false));
+        assert_eq!(st.tools_focus, 1);
+        assert!(st.handle_pre_key(VK_UP, false));
+        assert_eq!(st.tools_focus, 0);
+
+        // A background recheck removes Recheck from the live targets. With focus on Done, Enter
+        // must still close the panel; a blocked key handler used to strand keyboard users here.
+        st.tools_release_result = None;
+        st.tools_focus = 3;
+        st.tools_release = Some(ToolsReleaseJob { cancel: Arc::new(AtomicBool::new(false)), slot: Arc::new(Mutex::new(None)), join: None });
+        assert!(st.handle_pre_key(VK_RETURN, false));
+        assert!(!st.tools_open, "Done activates during update check");
+        assert!(st.tools_release.is_none(), "closing releases the in-flight check job");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tools_vm_distinguishes_absent_installed_path_repair_broken_and_install_failures() {
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        st.tools_open = true;
+        let native_bin = r"C:\Users\alice\.local\bin\claude.exe";
+        let good_native = tools_test_installation(claude_tools::InstallSource::Native, Some("2.1.353"), native_bin, true, None);
+
+        st.tools_status = Some(tools_test_status(vec![], None));
+        assert!(matches!(st.make_tools_vm().phase, ToolsPhase::NotInstalled));
+        let vm = st.make_tools_vm();
+        assert_eq!(vm.catalog.len(), 2, "installer and settings injector are registered");
+        assert_eq!(vm.catalog[1].name, t("tools.inject.name"));
+        assert_eq!(vm.catalog[1].summary, t("tools.inject.summary.error"), "missing sandbox settings is reported honestly");
+        let card = vm.active_tool().expect("the registry exposes the active card");
+        assert_eq!(card.name, t("tools.name"));
+        assert_eq!(card.tagline, t("tools.tagline"));
+        assert_eq!(card.summary, t("tools.status.not_installed"));
+        assert_eq!(card.tone, Tone::Neutral);
+        assert_eq!(tools_layout(1252.0, 920.0, &vm).rail_items.len(), 2, "two registered tools reveal the rail");
+        st.tools_selected = 7;
+        assert_eq!(st.make_tools_vm().active_index(), 1, "a stale selection clamps to the last registered tool");
+        st.tools_selected = 0;
+
+        st.tools_status = Some(tools_test_status(vec![good_native.clone()], Some(0)));
+        let vm = st.make_tools_vm();
+        assert!(matches!(&vm.phase, ToolsPhase::Installed(i) if matches!(i.update, ToolsUpdateVm::Checking) && !i.path_repair), "no update metadata yet means checking, not up to date");
+        assert_eq!(vm.active_tool().map(|c| c.summary.as_str()), Some(tf("tools.item.installed", &[("version", "2.1.353")]).as_str()));
+        assert_eq!(vm.active_tool().map(|c| c.tone), Some(Tone::Success));
+        st.tools_selected = 0;
+        let release = |installed: &str, state: claude_tools::ReleaseState, latest: Option<&str>| Some(claude_tools::ReleaseCheckResult {
+            channel: claude_tools::CHANNEL,
+            installed_version: installed.to_string(),
+            latest_version: latest.map(str::to_string),
+            state,
+            http_status: Some(200),
+            elapsed_ms: 12,
+        });
+        st.tools_release_result = release("2.1.353", claude_tools::ReleaseState::UpToDate, Some("2.1.353"));
+        assert!(matches!(&st.make_tools_vm().phase, ToolsPhase::Installed(i) if matches!(&i.update, ToolsUpdateVm::UpToDate { latest } if latest == "2.1.353")));
+        st.tools_release_result = release("2.1.353", claude_tools::ReleaseState::UpdateAvailable { latest: "2.2.0".into() }, Some("2.2.0"));
+        assert!(matches!(&st.make_tools_vm().phase, ToolsPhase::Installed(i) if matches!(&i.update, ToolsUpdateVm::Available { latest } if latest == "2.2.0")));
+        st.tools_release_result = release("2.1.353", claude_tools::ReleaseState::Unknown { reason: claude_tools::ReleaseFailure::Http(503) }, None);
+        assert!(matches!(&st.make_tools_vm().phase, ToolsPhase::Installed(i) if matches!(&i.update, ToolsUpdateVm::Unknown { detail } if detail == &tf("tools.update.reason.http", &[("status", "503")]))), "HTTP failures remain explicitly unknown");
+        st.tools_release_result = release("2.0.0", claude_tools::ReleaseState::UpdateAvailable { latest: "3.0.0".into() }, Some("3.0.0"));
+        assert!(matches!(&st.make_tools_vm().phase, ToolsPhase::Installed(i) if matches!(i.update, ToolsUpdateVm::Checking)), "metadata for a different installed version is never shown");
+        st.tools_release_result = None;
+
+        // Newly verified native install without a persistent PATH entry: warning plus explicit repair action.
+        let off_path = tools_test_status(vec![tools_test_installation(claude_tools::InstallSource::Native, Some("2.1.353"), native_bin, false, None)], None);
+        st.tools_status = Some(off_path);
+        assert!(matches!(&st.make_tools_vm().phase, ToolsPhase::Installed(i) if i.path_repair && i.note.as_ref().is_some_and(|(_, tone)| *tone == Tone::Warning)));
+        st.tools_just_installed = true;
+        st.tools_path_added = true;
+        st.tools_status = Some(tools_test_status(vec![good_native.clone()], Some(0)));
+        let vm = st.make_tools_vm();
+        assert!(matches!(&vm.phase, ToolsPhase::Installed(i) if i.just_installed && !i.path_repair && i.note.as_ref().is_some_and(|(_, tone)| *tone == Tone::Success)), "fresh install shows green success");
+        assert!(tools_layout(1252.0, 920.0, &vm).primary_btn.is_none() && tools_layout(1252.0, 920.0, &vm).done_btn.is_some());
+        st.tools_just_installed = false;
+        st.tools_path_added = false;
+
+        // Broken official native install can be explicitly repaired; npm/other installs are only reported.
+        st.tools_status = Some(tools_test_status(vec![tools_test_installation(claude_tools::InstallSource::Native, None, native_bin, true, Some(claude_tools::ProbeIssue::NotFound))], Some(0)));
+        let vm = st.make_tools_vm();
+        assert!(matches!(&vm.phase, ToolsPhase::Broken(f) if f.retryable && f.message == t("tools.error.broken_native") && f.binary_path.as_deref() == Some(native_bin)));
+        let g = tools_layout(1252.0, 920.0, &vm);
+        assert!(g.primary_btn.is_some() && g.secondary_btn.is_some() && g.done_btn.is_none());
+        st.tools_status = Some(tools_test_status(vec![tools_test_installation(claude_tools::InstallSource::Npm, None, r"C:\Users\alice\AppData\Roaming\npm\claude.cmd", true, Some(claude_tools::ProbeIssue::TimedOut))], Some(0)));
+        let vm = st.make_tools_vm();
+        assert!(matches!(&vm.phase, ToolsPhase::Broken(f) if !f.retryable && f.message == t("tools.error.broken")));
+        let g = tools_layout(1252.0, 920.0, &vm);
+        assert!(g.primary_btn.is_none() && g.secondary_btn.is_none() && g.done_btn.is_some());
+
+        // Installer errors stay classified/localized and never leak raw installer output.
+        st.tools_status = Some(tools_test_status(vec![], None));
+        st.tools_install_error = Some(claude_tools::InstallError { kind: claude_tools::InstallErrorKind::InstallerFailed(Some(23)) });
+        let vm = st.make_tools_vm();
+        assert!(matches!(&vm.phase, ToolsPhase::InstallFailed(f) if f.retryable && f.binary_path.is_none() && f.message.contains("23")));
+        let g = tools_layout(1252.0, 920.0, &vm);
+        assert!(g.primary_btn.is_some() && g.secondary_btn.is_some());
+        st.tools_install_error = Some(claude_tools::InstallError { kind: claude_tools::InstallErrorKind::ExistingInstallUnusable });
+        assert!(matches!(&st.make_tools_vm().phase, ToolsPhase::InstallFailed(f) if !f.retryable && f.binary_path.is_none()));
+        st.tools_install_error = None;
+
+        // Committed installation cannot be dismissed while the worker is running.
+        st.tools_install = Some(ToolsSlotJob { slot: Arc::new(Mutex::new(None)), join: None });
+        assert!(matches!(st.make_tools_vm().phase, ToolsPhase::Installing));
+        st.close_tools();
+        assert!(st.tools_open, "closing is refused while install is in flight");
+        st.tools_install = None;
+        st.close_tools();
+        assert!(!st.tools_open && st.tools_backdrop.is_none() && st.tools_baseline.is_none());
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retained_tools_compositing_matches_full_repaint_for_snapshot_and_local_pointer_states() {
+        let (mut st, dir) = settings_test_state(1.25);
+        let (cw, ch) = (1565, 1150);
+        st.settings_open = false;
+        st.tools_open = true;
+        st.tools_status = Some(tools_test_status(vec![tools_test_installation(claude_tools::InstallSource::Native, Some("2.1.353"), r"C:\Users\alice\.local\bin\claude.exe", true, None)], Some(0)));
+        st.tools_release_result = Some(claude_tools::ReleaseCheckResult {
+            channel: claude_tools::CHANNEL,
+            installed_version: "2.1.353".to_string(),
+            latest_version: Some("2.1.353".to_string()),
+            state: claude_tools::ReleaseState::UpToDate,
+            http_status: Some(200),
+            elapsed_ms: 12,
+        });
+        st.tools_retained = false;
+        st.invalidate();
+        let check = |st: &mut UiState, label: &str| {
+            let mut reference = Canvas::new(cw, ch, st.scale);
+            st.render_frame(&mut reference);
+            unsafe { windows_sys::Win32::Graphics::Gdi::GdiFlush(); }
+            let actual = st.frame_surface.as_ref().expect("retained tools frame").pixels();
+            let expected = reference.pixels();
+            let first = actual.iter().zip(expected).enumerate().find(|(_, (a, b))| a != b).map(|(i, _)| (i % cw as usize, i / cw as usize));
+            assert_eq!(first, None, "{label}: retained Tools pixels differ from full repaint");
+        };
+        st.paint_tools_retained(null_mut(), cw, ch);
+        assert!(st.tools_retained && !st.repaint_full && !st.page_backdrop_dirty);
+        check(&mut st, "installed neutral");
+        let backdrop_ptr = st.tools_backdrop.as_ref().unwrap().pixels().as_ptr() as usize;
+        let vm = st.make_tools_vm();
+        let g = tools_layout(1252.0, 920.0, &vm);
+        let copy = g.copy_btn.unwrap();
+        let refresh = g.refresh_btn.unwrap();
+        st.on_mouse_move(copy.cx(), copy.cy());
+        assert_eq!(st.hover, Some(Hit::ToolsCopyPath));
+        assert!(!st.repaint_full && st.pending_damage.iter().all(|r| r.w < 240.0 && r.h < 80.0));
+        st.paint_tools_retained(null_mut(), cw, ch);
+        check(&mut st, "copy hover");
+        st.on_mouse_move(refresh.cx(), refresh.cy());
+        assert_eq!(st.hover, Some(Hit::ToolsRefresh));
+        st.paint_tools_retained(null_mut(), cw, ch);
+        check(&mut st, "refresh hover");
+        st.on_lbutton_down(copy.cx(), copy.cy());
+        assert_eq!(st.pressed, Some(Hit::ToolsCopyPath));
+        st.paint_tools_retained(null_mut(), cw, ch);
+        check(&mut st, "copy pressed");
+        st.on_mouse_move(2.0, 2.0);
+        st.paint_tools_retained(null_mut(), cw, ch);
+        check(&mut st, "outside with pressed cleared or retained");
+        assert_eq!(st.tools_backdrop.as_ref().unwrap().pixels().as_ptr() as usize, backdrop_ptr, "local hover/press repaints reuse the dimmed page cache");
+        st.on_lbutton_up(2.0, 2.0);
+        st.close_tools();
+        assert!(st.tools_backdrop.is_none() && st.tools_baseline.is_none() && !st.tools_retained, "closing releases both extra full-frame surfaces");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retained_injector_tooltip_matches_full_repaint_and_vanishes_on_leave() {
+        use claude_switch::inject::{InjectorField as F, InjectorInspection, InjectorMeta, InjectorValue};
+        let (mut st, dir) = settings_test_state(1.25);
+        let (cw, ch) = (1565, 1150);
+        st.settings_open = false;
+        st.tools_open = true;
+        st.tools_selected = 1;
+        st.tools_status = Some(tools_test_status(vec![], None));
+        st.tools_injector = Some(Ok(InjectorInspection {
+            values: vec![
+                (F::AutoCompactWindow, InjectorValue::Text("400000".into())),
+                (F::DisableArtifact, InjectorValue::Text("1".into())),
+                (F::DefaultMode, InjectorValue::Text("bypassPermissions".into())),
+                (F::DisableNonessentialTraffic, InjectorValue::Absent),
+            ],
+            meta: InjectorMeta::default(),
+        }));
+        st.tools_retained = false;
+        st.invalidate();
+        let check = |st: &mut UiState, label: &str| {
+            let mut reference = Canvas::new(cw, ch, st.scale);
+            st.render_frame(&mut reference);
+            unsafe { windows_sys::Win32::Graphics::Gdi::GdiFlush(); }
+            let actual = st.frame_surface.as_ref().expect("retained tools frame").pixels();
+            let expected = reference.pixels();
+            let first = actual.iter().zip(expected).enumerate().find(|(_, (a, b))| a != b).map(|(i, _)| (i % cw as usize, i / cw as usize));
+            assert_eq!(first, None, "{label}: retained pixels differ from full repaint");
+        };
+        st.paint_tools_retained(null_mut(), cw, ch);
+        assert!(st.tools_retained && !st.repaint_full);
+        check(&mut st, "injector neutral");
+        let neutral = st.frame_surface.as_ref().unwrap().pixels().to_vec();
+        let backdrop_ptr = st.tools_backdrop.as_ref().unwrap().pixels().as_ptr() as usize;
+
+        let vm = st.make_tools_vm();
+        let g = tools_layout(1252.0, 920.0, &vm);
+        let status = g.injector.as_ref().unwrap().rows[2].status;
+        st.on_mouse_move(status.cx(), status.cy());
+        assert_eq!(st.hover, Some(Hit::ToolsInjectInfo(2)));
+        assert!(!st.repaint_full, "showing a status tooltip stays on the local overlay path");
+        assert!(!st.pending_damage.is_empty());
+        assert_eq!(st.tools_backdrop.as_ref().unwrap().pixels().as_ptr() as usize, backdrop_ptr, "the dimmed page cache is reused");
+        st.paint_tools_retained(null_mut(), cw, ch);
+        check(&mut st, "injector status tooltip hover");
+        let hovered = st.frame_surface.as_ref().unwrap().pixels();
+        let changed = hovered.iter().zip(&neutral).filter(|(a, b)| a != b).count();
+        assert!(changed > 500, "the full explanation is visibly painted over the neutral baseline");
+
+        // Pressing the informative text is inert; the bubble remains and matches a full paint.
+        st.on_lbutton_down(status.cx(), status.cy());
+        st.paint_tools_retained(null_mut(), cw, ch);
+        check(&mut st, "status pressed without action");
+        st.on_lbutton_up(status.cx(), status.cy());
+        assert!(st.tools_open && st.tools_reader.is_none() && st.modal.is_none());
+        assert_eq!(st.tools_inject_staged, [None, None, None, None]);
+
+        // Leaving restores every pixel from the retained neutral baseline (no ghost bubble).
+        st.on_mouse_move(2.0, 2.0);
+        assert_eq!(st.hover, None);
+        assert!(!st.repaint_full);
+        st.paint_tools_retained(null_mut(), cw, ch);
+        check(&mut st, "injector tooltip dismissed");
+        assert_eq!(st.frame_surface.as_ref().unwrap().pixels(), neutral.as_slice());
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tools_pointer_click_clears_keyboard_ring_from_unselected_tool_and_keyboard_restores_it() {
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        st.tools_open = true;
+        st.tools_status = Some(tools_test_status(vec![], None));
+        st.tools_selected = 0;
+        st.tools_focus = 0;
+        st.refresh_injector(true);
+        // Keyboard modality initially puts the visible focus ring on the selected installer.
+        st.tools_focus_visible = true;
+        st.invalidate();
+        let vm = st.make_tools_vm();
+        let g = tools_layout(st.client_w, st.client_h, &vm);
+        assert_eq!(vm.active_index(), 0);
+        assert_eq!(g.focused_hit(&vm), Some(Hit::ToolsItem(0)));
+        assert_eq!(g.rail_items.len(), 2);
+
+        // Pointer click the lower, unselected injector rail card through real mouse events.
+        let target = g.rail_items[1];
+        st.on_mouse_move(target.cx(), target.cy());
+        st.on_lbutton_down(target.cx(), target.cy());
+        assert!(!st.tools_focus_visible, "a pointer press switches away from keyboard focus-visible mode");
+        st.on_lbutton_up(target.cx(), target.cy());
+        assert_eq!(st.tools_selected, 1);
+        let vm = st.make_tools_vm();
+        let g = tools_layout(st.client_w, st.client_h, &vm);
+        assert_eq!(vm.active_index(), 1);
+        assert_eq!(vm.focus, None, "no focus ring is projected while using the pointer");
+        assert_eq!(g.focused_hit(&vm), None, "the unselected installer cannot retain an outline");
+        assert_eq!(st.tools_focus, 1, "logical focus follows the active injector card for later keyboard use");
+
+        // Keyboard activation restores focus-visible on the selected card, not the old installer.
+        assert!(st.handle_pre_key(VK_SPACE, false));
+        assert!(st.tools_focus_visible);
+        let vm = st.make_tools_vm();
+        let g = tools_layout(st.client_w, st.client_h, &vm);
+        assert_eq!(vm.focus, Some(1));
+        assert_eq!(g.focused_hit(&vm), Some(Hit::ToolsItem(1)));
+        assert_ne!(g.focused_hit(&vm), Some(Hit::ToolsItem(0)), "ring must never jump back to the unselected tool");
+        // Tab advances from the selected rail card to the first injector control, still not installer.
+        assert!(st.handle_pre_key(VK_TAB, false));
+        let vm = st.make_tools_vm();
+        let g = tools_layout(st.client_w, st.client_h, &vm);
+        assert_eq!(g.focused_hit(&vm), Some(Hit::ToolsInjectOpen(0)));
+        // A later pointer press hides the keyboard ring again; releasing on blank space is inert.
+        st.on_lbutton_down(2.0, 2.0);
+        st.on_lbutton_up(2.0, 2.0);
+        let vm = st.make_tools_vm();
+        assert!(!st.tools_focus_visible && st.make_tools_vm().focus.is_none());
+        assert_eq!(tools_layout(st.client_w, st.client_h, &vm).focused_hit(&vm), None);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn injector_controller_stages_only_closed_presets_and_never_writes_without_confirmation() {
+        use claude_switch::inject::InjectorField as F;
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        st.tools_open = true;
+        st.tools_status = Some(tools_test_status(vec![], None));
+        st.refresh_injector(true);
+        let vm = st.make_tools_vm();
+        assert_eq!(vm.catalog.len(), 2);
+        assert_eq!(vm.catalog[1].name, t("tools.inject.name"));
+        assert_eq!(vm.catalog[1].summary, t("tools.inject.summary.idle"));
+        assert_eq!(vm.catalog[1].tone, Tone::Neutral);
+        assert_eq!(vm.active_index(), 0);
+        let g = tools_layout(1252.0, 920.0, &vm);
+        assert_eq!(g.rail_items.len(), 2, "second real tool reveals the rail");
+
+        // Switch to the injector through its rail card. Fresh state is all "do not inject".
+        st.perform_click(Hit::ToolsItem(1));
+        assert_eq!(st.tools_selected, 1);
+        let vm = st.make_tools_vm();
+        let inj = vm.injector.as_ref().unwrap();
+        assert_eq!(st.tools_inject_staged, [None, None, None, None]);
+        assert_eq!(inj.rows.len(), 4);
+        assert!(inj.rows.iter().all(|r| r.staged.is_none() && r.owned.is_none() && r.observed.is_absent()));
+        assert!(!inj.dirty && !inj.can_apply && !inj.can_restore_all && inj.summary_tone == Tone::Neutral);
+        assert_eq!(inj.message, t("inject.hint.scope"));
+        for (i, key) in ["inject.field.compact", "inject.field.artifact", "inject.field.mode", "inject.field.traffic"].iter().enumerate() {
+            assert_eq!(inj.rows[i].title, t(key));
+        }
+        assert_eq!(inj.rows[0].raw_path, "env.CLAUDE_CODE_AUTO_COMPACT_WINDOW");
+        assert_eq!(inj.rows[1].raw_path, "env.CLAUDE_CODE_DISABLE_ARTIFACT");
+        assert_eq!(inj.rows[2].raw_path, "permissions.defaultMode");
+        assert_eq!(inj.rows[3].raw_path, "env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
+
+        // Open defaultMode: seven options, focus starts on "do not inject", bypass is opt-in.
+        st.perform_click(Hit::ToolsInjectOpen(2));
+        assert_eq!(st.tools_inject_open, Some(2));
+        assert_eq!(st.tools_focus, 0);
+        let vm = st.make_tools_vm();
+        let g = tools_layout(1252.0, 920.0, &vm);
+        assert_eq!(g.focus_targets(&vm).len(), 7);
+        let bypass_option = 1 + F::DefaultMode.allowed().iter().position(|v| *v == "bypassPermissions").unwrap();
+        st.perform_click(Hit::ToolsInjectOption(2, bypass_option));
+        assert_eq!(st.tools_inject_staged[2].as_deref(), Some("bypassPermissions"));
+        assert!(st.tools_inject_open.is_none());
+        let vm = st.make_tools_vm();
+        let inj = vm.injector.as_ref().unwrap();
+        assert!(inj.dirty && inj.can_apply && !inj.can_restore_all);
+        assert_eq!(inj.message, t("inject.warn.bypass"));
+        assert_eq!(inj.message_tone, Tone::Error);
+        // Nothing has touched settings.json yet.
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), r#"{"env":{}}"#);
+
+        // Apply with bypass staged opens a high-risk confirmation, defaulting focus to Cancel.
+        st.perform_click(Hit::ToolsInjectApply);
+        let m = st.modal.as_ref().expect("bypass confirmation");
+        assert_eq!(m.action, ModalAction::InjectorConfirm { allow_takeover: false, allow_bypass: true });
+        assert_eq!(m.focus, 0);
+        assert!(m.vm.danger && m.vm.title == t("inject.confirm.title"));
+        st.activate_modal(0);
+        assert!(st.modal.is_none());
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), r#"{"env":{}}"#, "cancel never writes");
+        assert_eq!(st.tools_inject_staged[2].as_deref(), Some("bypassPermissions"), "cancel keeps the staged choice for review");
+
+        // Choosing safe canonical "default" removes the bypass warning; it is still opt-in.
+        st.perform_click(Hit::ToolsInjectOpen(2));
+        st.perform_click(Hit::ToolsInjectOption(2, 1));
+        assert_eq!(st.tools_inject_staged[2].as_deref(), Some("default"));
+        let vm = st.make_tools_vm();
+        assert_eq!(vm.injector.as_ref().unwrap().message, t("inject.hint.scope"));
+        assert!(vm.injector.as_ref().unwrap().can_apply);
+
+        // A stage that would overwrite an existing external value also needs confirmation.
+        st.perform_click(Hit::ToolsInjectOpen(3));
+        st.perform_click(Hit::ToolsInjectOption(3, 1));
+        // Test-only: pretend the live value is external "0" to verify the takeover gate.
+        let mut synthetic = st.service.inspect_injector().unwrap();
+        for (field, value) in synthetic.values.iter_mut() {
+            if *field == F::DisableNonessentialTraffic { *value = InjectorValue::Text("0".into()); }
+        }
+        st.tools_injector = Some(Ok(synthetic));
+        let vm = st.make_tools_vm();
+        assert_eq!(vm.injector.as_ref().unwrap().message, t("inject.warn.takeover"));
+        st.perform_click(Hit::ToolsInjectApply);
+        assert_eq!(st.modal.as_ref().unwrap().action, ModalAction::InjectorConfirm { allow_takeover: true, allow_bypass: false });
+        st.activate_modal(0);
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), r#"{"env":{}}"#);
+
+        // Dropdown dismissal/Escape never changes or applies a staged value.
+        st.perform_click(Hit::ToolsInjectOpen(0));
+        assert!(st.handle_pre_key(VK_ESCAPE, false));
+        assert!(st.tools_open && st.tools_inject_open.is_none(), "Esc closes only the selector first");
+        assert_eq!(st.tools_inject_staged[0], None);
+        // Switching away clears transient selector/error/notice state; inspection stays available for the rail.
+        st.perform_click(Hit::ToolsItem(0));
+        assert_eq!(st.tools_selected, 0);
+        assert!(st.tools_inject_open.is_none() && st.tools_inject_error.is_none() && st.tools_inject_notice.is_none());
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn injector_session_guard_errors_follow_the_active_language() {
+        let busy_raw = "检测到 Claude 会话正在回复或执行任务（PID 27724, 3001），请等当前回复结束后再切换或撤销";
+        let unknown_raw = "无法确认 Claude 会话是否空闲，已取消写入：claude agents --json 超时（1500 毫秒）";
+        let pending_raw = "存在未完成的切换记录，请先检查 Claude 配置";
+        i18n::with_lang(Lang::En, || {
+            let busy = injector_error_text(busy_raw);
+            assert_eq!(busy, tf("inject.error.session_busy", &[("pids", "27724, 3001")]));
+            assert!(busy.contains("PID 27724, 3001") && busy.contains("Nothing was written") && busy.contains("apply or restore again"));
+            assert!(busy.is_ascii(), "English workspace must not receive the Chinese backend sentence: {busy}");
+            let unknown = injector_error_text(unknown_raw);
+            assert_eq!(unknown, t("inject.error.session_unknown"));
+            assert!(unknown.is_ascii() && unknown.contains("nothing was written"));
+            assert_eq!(injector_error_text(pending_raw), t("inject.warn.pending"));
+            // Unknown rare diagnostics are not mislabelled as a session problem.
+            let other = "保存注入记录失败：磁盘已满";
+            assert_eq!(injector_error_text(other), other);
+        });
+        i18n::with_lang(Lang::ZhCn, || {
+            assert_eq!(injector_error_text(busy_raw), tf("inject.error.session_busy", &[("pids", "27724, 3001")]));
+            assert!(injector_error_text(busy_raw).contains("本次未写入"));
+            assert_eq!(injector_error_text(unknown_raw), t("inject.error.session_unknown"));
+            assert!(injector_error_text(unknown_raw).contains("本次未写入"));
+            assert_eq!(injector_error_text(pending_raw), t("inject.warn.pending"));
+        });
+    }
+
+    #[test]
+    fn injector_success_notices_distinguish_file_edits_from_ownership_only_changes() {
+        i18n::with_lang(Lang::ZhCn, || {
+            // Explicit same-value adoption: managed, but no file byte changed.
+            assert_eq!(injector_success_notice(0, false, false, true), t("inject.notice.adopted"));
+            // Restoring only adopted/equal records releases ownership; do not claim a restore write.
+            assert_eq!(injector_success_notice(0, true, true, false), t("inject.notice.released"));
+            // A real restore still uses the restored wording and new-session hint.
+            assert_eq!(injector_success_notice(1, true, true, false), t("inject.notice.restored"));
+            // One modified field plus one adopted equal field reports exactly the one real edit.
+            assert_eq!(injector_success_notice(1, false, false, true), tf("inject.notice.applied", &[("count", "1")]));
+            // Defensive metadata-only fallback for non-adoption record changes.
+            assert_eq!(injector_success_notice(0, false, false, false), t("inject.notice.recorded"));
+            assert!(t("inject.notice.released").contains("无需改写"));
+        });
+    }
+
+    #[test]
+    fn injector_controller_enables_apply_for_one_existing_value_and_keeps_bypass_guarded() {
+        use claude_switch::inject::InjectorField as F;
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        st.tools_open = true;
+        st.tools_status = Some(tools_test_status(vec![], None));
+        // The real-world shape from the feedback: several fields already exist on disk, but
+        // none belongs to the injector yet. Compact is deliberately present and not selected.
+        let original = "{\n  \"env\": {\n    \"CLAUDE_CODE_AUTO_COMPACT_WINDOW\": \"400000\",\n    \"CLAUDE_CODE_DISABLE_ARTIFACT\": \"1\"\n  },\n  \"permissions\": {\"defaultMode\": \"bypassPermissions\"}\n}\n";
+        std::fs::write(dir.join("settings.json"), original).unwrap();
+        st.refresh_injector(true);
+        st.perform_click(Hit::ToolsItem(1));
+        assert_eq!(st.tools_selected, 1);
+        let vm = st.make_tools_vm();
+        let inj = vm.injector.as_ref().unwrap();
+        assert_eq!(inj.rows[0].observed, InjectorValue::Text("400000".into()));
+        assert_eq!(inj.rows[1].observed, InjectorValue::Text("1".into()));
+        assert_eq!(inj.rows[2].observed, InjectorValue::Text("bypassPermissions".into()));
+        assert!(inj.rows.iter().all(|r| r.owned.is_none() && r.staged.is_none()));
+        assert!(!inj.dirty && !inj.can_apply && !inj.has_owned && !inj.can_restore_all);
+        // The raw value still appears, now next to its plain-language risk label.
+        assert!(inj.rows[2].status.contains("\"bypassPermissions\""));
+        assert!(inj.rows[2].status.contains(&injector_value_label(F::DefaultMode, "bypassPermissions")));
+
+        // Select ONLY Disable Artifacts, whose existing value is already "1". This is an
+        // explicit adoption: Apply lights up although no file byte will need to change.
+        let artifact = 1 + F::DisableArtifact.allowed().iter().position(|v| *v == "1").unwrap();
+        st.perform_click(Hit::ToolsInjectOpen(1));
+        st.perform_click(Hit::ToolsInjectOption(1, artifact));
+        assert_eq!(st.tools_inject_staged, [None, Some("1".into()), None, None]);
+        let vm = st.make_tools_vm();
+        let inj = vm.injector.as_ref().unwrap();
+        assert!(inj.dirty && inj.can_apply && !inj.has_owned && !inj.can_restore_all);
+        assert_eq!(inj.message, t("inject.hint.scope"), "adopting with the idle guard is not a destructive takeover warning");
+        assert_eq!(inj.message_tone, Tone::Neutral);
+        let g = tools_layout(1252.0, 920.0, &vm);
+        let ig = g.injector.as_ref().unwrap();
+        let apply = ig.apply_btn.unwrap();
+        assert!(apply.y > ig.hint.unwrap().bottom() && apply.bottom() <= g.card.bottom(), "the enabled Apply is clearly inside the injector card");
+        assert_eq!(g.hit(apply.cx(), apply.cy(), &vm), Some(Hit::ToolsInjectApply));
+        assert_eq!(g.hit(ig.rows[2].status.cx(), ig.rows[2].status.cy(), &vm), Some(Hit::ToolsInjectInfo(2)));
+        assert!(ig.restore_btn.is_none(), "nothing is managed yet, so no restore action is offered");
+        // No application happened merely by staging or through the controller test.
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), original);
+        assert!(st.service.inspect_injector().unwrap().meta.entries.is_empty());
+
+        // Explicitly choosing the already-present bypassPermissions is also a valid single
+        // selection, but adopting it still opens the separate high-risk confirmation.
+        let bypass = 1 + F::DefaultMode.allowed().iter().position(|v| *v == "bypassPermissions").unwrap();
+        st.perform_click(Hit::ToolsInjectOpen(2));
+        st.perform_click(Hit::ToolsInjectOption(2, bypass));
+        let vm = st.make_tools_vm();
+        let inj = vm.injector.as_ref().unwrap();
+        assert!(inj.dirty && inj.can_apply);
+        assert_eq!(inj.message, t("inject.warn.bypass"));
+        assert_eq!(inj.message_tone, Tone::Error);
+        st.perform_click(Hit::ToolsInjectApply);
+        let m = st.modal.as_ref().expect("existing bypassPermissions still needs explicit confirmation");
+        assert_eq!(m.action, ModalAction::InjectorConfirm { allow_takeover: false, allow_bypass: true });
+        st.activate_modal(0);
+        assert!(st.modal.is_none());
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), original);
+        assert!(st.service.inspect_injector().unwrap().meta.entries.is_empty(), "cancel records no ownership");
+
+        // Removing bypass from the staged set leaves only the one safe adoption staged; its
+        // Apply stays enabled and requires no confirmation modal.
+        st.perform_click(Hit::ToolsInjectOpen(2));
+        st.perform_click(Hit::ToolsInjectOption(2, 0));
+        assert_eq!(st.tools_inject_staged, [None, Some("1".into()), None, None]);
+        let vm = st.make_tools_vm();
+        let inj = vm.injector.as_ref().unwrap();
+        assert!(inj.dirty && inj.can_apply && inj.message_tone == Tone::Neutral);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_reader_encoding_geometry_and_native_fast_path_are_bounded() {
+        // Windows EDIT expects CRLF; lone CR/LF are normalised only for display, and a NUL
+        // cannot terminate the native string early. Raw Arc text remains byte-exact.
+        let encoded = reader_display_utf16("A\n中\r\n😀\r\0Z");
+        assert_eq!(String::from_utf16(&encoded).unwrap(), "A\r\n中\r\n😀\r\n␀Z");
+
+        // Native layout must be O(1): no Canvas wrapping/line count over a large raw body.
+        let huge = "{\"x\":\"".to_string() + &"abcdefghij".repeat(500_000) + "\"}";
+        assert!(huge.len() > 5_000_000);
+        let native_vm = SettingsReaderVm {
+            path: r"C:\sandbox\settings.json".into(),
+            text: Arc::new(huge),
+            line_count: 1,
+            native_text: true,
+            ..Default::default()
+        };
+        for (w, h, scale) in [(1000.0f32, 720.0f32, 1.0f32), (1252.0, 920.0, 1.25), (1600.0, 1000.0, 2.0)] {
+            let rg = settings_reader_layout(w, h, &native_vm);
+            assert_eq!((rg.content_h, rg.max_scroll), (0.0, 0.0), "native EDIT owns layout; parent never wraps {w}x{h}");
+            let (x, y, cw, ch) = reader_child_device_rect(&rg, scale);
+            let left = rg.view.x * scale;
+            let top = rg.view.y * scale;
+            let right = rg.view.right() * scale;
+            let bottom = rg.view.bottom() * scale;
+            assert!(x as f32 > left && y as f32 > top && (x + cw) as f32 <= right && (y + ch) as f32 <= bottom, "child stays inside rounded painted viewport at {scale}x");
+            assert!(cw >= 400 && ch >= 200);
+            assert!(rg.close_btn.contains(rg.close_btn.cx(), rg.close_btn.cy()));
+            assert!(rg.copy_btn.bottom() > rg.view.bottom(), "Copy all stays on the parent, outside native text hit area");
+        }
+        // Fallback still computes scrollable Canvas geometry when no native child exists.
+        let fallback = SettingsReaderVm {
+            text: Arc::new("line\n".repeat(200)),
+            native_text: false,
+            ..Default::default()
+        };
+        let fg = settings_reader_layout(1252.0, 920.0, &fallback);
+        assert!(fg.max_scroll > 0.0 && fg.content_h > fg.view.h);
+    }
+
+    #[test]
+    fn reader_controller_opens_exact_raw_text_read_only_and_releases_it_on_close() {
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        st.tools_open = true;
+        st.tools_status = Some(tools_test_status(vec![], None));
+        st.tools_selected = 1;
+        st.refresh_injector(true);
+        let raw = format!("{{\r\n  \"env\": {{ \"ANTHROPIC_AUTH_TOKEN\": \"test-not-real-0123456789\" }},\r\n  \"padding\": \"{}\"\r\n}}\r\n", "x".repeat(9000));
+        std::fs::write(dir.join("settings.json"), &raw).unwrap();
+        st.perform_click(Hit::ToolsInjectViewer);
+        let vm = st.make_tools_vm();
+        let reader = vm.reader.as_ref().expect("reader open above tools");
+        assert_eq!(reader.text.as_str(), raw.as_str(), "exact raw text, no masking or reserialisation");
+        assert!(reader.load_error.is_none() && !reader.copied);
+        let rg = settings_reader_layout(st.client_w, st.client_h, reader);
+        assert!(rg.max_scroll > 0.0);
+        assert_eq!(rg.focus_targets(reader), vec![Hit::ReaderCopyAll, Hit::ReaderClose]);
+        assert_eq!(st.hit_at(rg.copy_btn.cx(), rg.copy_btn.cy()), Some(Hit::ReaderCopyAll));
+        assert_eq!(st.hit_at(rg.close_btn.cx(), rg.close_btn.cy()), Some(Hit::ReaderClose));
+        assert_eq!(st.hit_at(rg.view.cx(), rg.view.cy()), None, "text cannot be edited/activated");
+        // Underlying Tools controls are unreachable while the reader is topmost.
+        let tg = tools_layout(st.client_w, st.client_h, &vm);
+        assert_eq!(st.hit_at(tg.close_btn.cx(), tg.close_btn.cy()), None);
+
+        // Wheel and keyboard scroll only; no file mutation.
+        let before = std::fs::read(dir.join("settings.json")).unwrap();
+        st.on_wheel(rg.view.cx(), rg.view.cy(), -120);
+        let after_wheel = st.tools_reader.as_ref().unwrap().scroll;
+        assert!(after_wheel > 0.0);
+        assert!(st.handle_pre_key(VK_HOME, false));
+        assert_eq!(st.tools_reader.as_ref().unwrap().scroll, 0.0);
+        assert!(st.handle_pre_key(VK_NEXT, false));
+        assert!(st.tools_reader.as_ref().unwrap().scroll > 0.0);
+        assert_eq!(std::fs::read(dir.join("settings.json")).unwrap(), before);
+
+        // Real parent pointer events must address the topmost reader, not the Tools geometry
+        // underneath. Hover/press Copy all without releasing outside; nothing is written yet.
+        st.on_mouse_move(rg.copy_btn.cx(), rg.copy_btn.cy());
+        assert_eq!(st.hover, Some(Hit::ReaderCopyAll));
+        st.on_lbutton_down(rg.copy_btn.cx(), rg.copy_btn.cy());
+        assert_eq!(st.pressed, Some(Hit::ReaderCopyAll));
+        st.on_lbutton_up(2.0, 2.0);
+        assert!(st.tools_reader.is_some() && st.hover.is_none(), "releasing outside cancels a button without closing or copying");
+        assert!(!st.tools_reader.as_ref().unwrap().copied);
+        // X receives hover and pressed states and closes on release; this is the exact path
+        // that previously queried tools_layout and therefore never saw ReaderClose.
+        st.on_mouse_move(rg.close_btn.cx(), rg.close_btn.cy());
+        assert_eq!(st.hover, Some(Hit::ReaderClose));
+        st.on_lbutton_down(rg.close_btn.cx(), rg.close_btn.cy());
+        assert_eq!(st.pressed, Some(Hit::ReaderClose));
+        st.on_lbutton_up(rg.close_btn.cx(), rg.close_btn.cy());
+        assert!(st.tools_reader.is_none() && st.tools_open && st.tools_selected == 1);
+        assert!(st.make_tools_vm().reader.is_none());
+        // Missing file still opens a factual reader error state; Copy is disabled and closed via Esc.
+        std::fs::remove_file(dir.join("settings.json")).unwrap();
+        st.perform_click(Hit::ToolsInjectViewer);
+        let vm = st.make_tools_vm();
+        let reader = vm.reader.as_ref().unwrap();
+        assert!(reader.text.is_empty() && reader.load_error.as_deref().is_some_and(|e| e.contains("未找到 Claude 配置文件")));
+        let rg = settings_reader_layout(st.client_w, st.client_h, reader);
+        assert!(!rg.copy_enabled && rg.focus_targets(reader) == vec![Hit::ReaderClose]);
+        assert!(st.handle_pre_key(VK_ESCAPE, false));
+        assert!(st.tools_reader.is_none() && st.tools_open, "Esc closes reader, not Tools");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1153,7 +1153,7 @@ hero / editor-hero 深色底上的暖白 surface 透明度一览：
 
 ### J.1 范围与默认值
 
-- 归属：代理只作用于 ClaudeSwitch 自身发起的在线请求（GUI 的 Key 检测、模型列表拉取、更新检查、测试代理，以及 CLI 的 `models` / `check`）。不配置 Claude Code，不向 `settings.json` 写代理环境变量，不改变系统代理或其他程序。
+- 归属：代理只作用于 ClaudeSwitch 自身发起的在线请求（GUI 的 Key 检测、模型列表拉取、更新检查、测试代理、合并进来的「工具」面板 `latest` 版本元数据查询，以及 CLI 的 `models` / `check` 和需要查询更新的 `tools status`）。官方 Claude Code 安装器是用户显式点击后另行启动的 Anthropic PowerShell 进程，它自行联网，不经应用内代理也不获得保存的代理凭据。不配置 Claude Code，不向 `settings.json` 写代理环境变量，不改变系统代理或其他程序。
 - 默认值：`enabled = true`、`ProxyScheme::Http`、`127.0.0.1:7897`、用户名和密码均为空。7897 是本机常见的本地混合端口；选择 HTTP 默认值是因为 Clash/Mihomo 等本地混合端口同时接受 HTTP 与 SOCKS5。GUI 首次启动且没有 `proxy.dat` 时立即保存这份默认值。
 - 两种协议：SOCKS5（RFC 1928，可选 RFC 1929 用户名/密码）与 HTTP 代理（明文 `http://` 目标走前向代理，`https://` 目标走 CONNECT 隧道，可选 Basic 认证）。WinHTTP 不支持 SOCKS5，因此显式代理在 Windows 也统一使用 `ureq 2.12` + `rustls` + `socks`；无代理/旧接口的 WinHTTP 路径保持不变。
 - 开启即显式：只走用户填写的代理，包含本地目标在内不回退环境变量或 Windows 系统代理；关闭即直连，不验证残留字段。不支持 IPv6 字面量代理地址、到代理本身的 TLS（`https://` 代理协议）、GSSAPI、Negotiate/NTLM。
@@ -1232,3 +1232,86 @@ hero / editor-hero 深色底上的暖白 surface 透明度一览：
   - **D 无参数手动启动、`minimize_to_tray:false`、英文界面**：启动即可见并带托盘；真实右键弹出英文菜单（217×59px）→点「Exit」退出码 0。
 - 真实环境边界：探针运行在共享桌面，其他程序的窗口/托盘图标会同时进出；最终这一轮探针有两次注入点击落在图标重排/焦点切换的间隙，按新取得的稳定图标矩形重试后同一点击路径成功（A 的右键菜单第 2 次尝试、B 的首个隐藏窗口左键第 2 次尝试），其余全部首次命中。应用侧不依赖重试逻辑：最终多轮真实左键/右键/菜单点击均实际进入 legacy 回调并成功。真实 `HKCU\...\Run\ClaudeSwitch` 在修复前是用户原有的无标记值；第一次启动新版 release 时由产品自身的 `sync_current_exe()` 正常校准为 `"H:\Project\claude-switch\target\release\ClaudeSwitch.exe" --autostart`，探针前后均为该值，`StartupApproved` 同名值保持不存在。除这次产品自身的正常校准外，没有为了测试改写、停用或删除真实启动项；`autostart_on=false`（含任务管理器停用）下的启动/关闭行为由纯函数真值表与合成快照单测覆盖，没有在真实注册表上伪造停用。未实际模拟 Explorer 崩溃重启与 `NIM_ADD` 失败；对应 `TaskbarCreated` 重登记和安装失败回退分支由实现审阅/纯函数覆盖，真实右键菜单选择、前台激活、关闭隐藏、第二实例恢复和退出已由上面最终进程验证。探针脚本、日志、沙箱与 PNG 全部位于被忽略的 `tmp/`，收尾已删除；本机最终没有运行中的 ClaudeSwitch 进程。
 - 交付：最终 `cargo build --release --locked` 退出码 **0**（2026-12-21 12:17 完成）。`target/release/ClaudeSwitch.exe` **2,361,856** 字节，最后写入 2026-12-21 12:17:01，SHA-256 `06DFD31D6E6A69A2863BA2452494B46B391DD89FFD8D885522EB1291A6056ED6`；`target/release/ClaudeSwitchCli.exe` **1,972,224** 字节，最后写入 2026-12-21 12:16:56，SHA-256 `57BF2A2B33EFE1601E3683693AAD60CA345378D2FBBC9DA8011E614F2FDAF5E1`。`Cargo.toml`/`Cargo.lock` 未改版本（1.1.1），`Cargo.lock` 未变；`README.md`、`README.zh-CN.md` 与本附录已同步登录标记、日常托盘、关闭/退出、prefs、注册表值与限制。未执行 `git add`/`commit`/`push`，未生成新 zip（本次未发版或提交，`dist/` 保持原样）；所有改动留在工作区。
+## 附录 L：工具按钮与 Claude Code 工具面板（2026-12-21 增量，优先于前文）
+
+### L.1 入口与面板
+
+- 主界面工作台标题行按 `[标题] [设置] [工具] … [新增供应商]` 排列。`工具`（英文 `Tools`）是紧贴「设置」右侧的 Soft 胶囊，与设置共用 18px 图标、14px/18px 间距、16px 圆角、相同高度和禁用/悬停/按下/焦点态；新增 `Icon::Tools` 工具箱矢量字形。几何由 `MainGeometry::new` 统一计算并写入 `tools_btn`，最小宽度仍按 1000×720 验证；主界面 Tab 顺序在 Settings 后增加 Tools，Enter/Space 打开，Esc 不参与。
+- 工具面板是加宽的居中 Surface 圆角弹窗（半径 24 与设置一致，暖白卡片 + 连续曲率轮廓，不新增颜色/字体 token）。只注册一个工具时收起左列，工作区占满 800 逻辑像素宽；从第二个工具起面板宽 920，左列 240 + 间距 20，右侧工作区宽 612。外框高度固定 540（仅受更小视口约束），检测、安装、已安装、失败之间只重排内部内容，不让整窗上下跳。标题区为工具箱图标、标题、右侧幽灵关闭按钮；右侧工作区是一张暖白卡片：头部为 48px 工具图标块、17.5px 半粗工具名、说明、右侧语义状态胶囊；下方用细分隔线分隔内容，页脚在主按钮/次按钮区。所有尺寸在 `tools_layout` 以逻辑像素计算，绘制和命中共用。
+- 工具身份是「Claude Code 安装器」（英文 `Claude Code Installer`），面板标题仍是容器「工具 / Tools」，副标题说明安装、检测并定位本机 Claude Code CLI。「工具」是容器，卡片才代表一个具体工具；不把整个面板改名为安装器。
+- 左侧导航不是下拉菜单：`ToolsVm::catalog` 按展示顺序登记工具，每项渲染成独立圆角小卡片（240×68，间隔 8，顶部标题「本机工具 / Local tools」）：36px 图标块、工具名、带语义色小圆点的一行状态摘要（已安装时带版本，例如「已安装 · 2.1.353」；其余复用状态短标签）。选中卡片用暖米底 + 强调色描边和强调色图标块（白色工具箱字形）；未选中为浅暖底，悬停/按下只加深底色。焦点环采用输入模态感知（`UiState.tools_focus_visible`）：键盘打开工具、Tab/方向键或 Enter/Space 操作时显示强调色焦点环；指针按下即退出该模态，未选中的工具卡不再残留旧焦点外框。点击工具时逻辑焦点同步到该工具，后续 Tab 从当前选中卡进入其工作区，而不是跳回上方未选中的安装器。固定高度内从上往下最多完整显示 5 张卡片；当前只登记 Claude Code 一项，因此真实界面只显示收起左列的单工具形态。未来新增工具只需在目录里追加一项并提供其详情状态，左列自动出现；第六项起需要为左列补滚动，当前规格不伪造占位工具。
+- 图标块在扫描/安装中显示与全局时钟同步的旋转环；刚安装完为成功色浅底 + 勾选；日常已安装与其余状态为暖米底 + 强调色工具箱（已安装由绿色状态胶囊和更新结论表达，不再叠加第三处绿色）。状态胶囊随阶段变化：正在检测/正在安装（信息色）、未安装/不支持（中性）、已安装/安装完成（绿色）、未完成/不可用（警告色）。`src/ui/view_tools.rs` 只读取 VM/几何并绘制，不管理状态、不 present。
+
+### L.2 状态、交互与文案
+
+- **正在检测**：简短查找说明与旋转环；不发更新请求。检测完成前无按钮；Esc 可放弃等待，迟到的扫描结果被忽略。
+- **未安装**：说明官方原生版、仅当前用户、无需 Node.js 或管理员权限；浅底信息盒两行分别写明来源（Anthropic 官方安装程序 · `latest`）与位置/用户 PATH；页脚 Soft「关闭」+ Accent「安装 Claude Code」。
+- **正在安装**：标题显示正在运行官方安装器，正文提示可能数分钟无输出、保持窗口打开、开始后不能取消；图标与状态胶囊同时旋转。没有取消或关闭目标，WM_CLOSE/Esc 在官方安装线程运行期间不关闭窗口；安装线程结束后以新扫描结果的绿色已安装态收尾，不能把旧状态当作完成。
+- **已安装**：工作区首个信息行把「当前版本」标签、本地 `claude.exe --version` 返回的版本值（19px 等宽半粗，仍是这行主角）与右对齐的来源说明（官方原生/npm/其他，12px 弱文字，不做胶囊）放在同一基线上：`当前版本 2.1.353 … 来源：npm 安装`。标签与版本间留 12px，版本列与来源至少留 16px 并按可用宽度省略，二者不重叠。下方是二进制路径标签和等宽浅底盒：最多三行；换行优先落在 `\`、`/`（或空格）之后，不把 `claude-code` 这类目录/包名从中间劈开，只有单个片段本身宽过整列时才按字符硬折；完整路径始终保留，布局与绘制共用 `tools_path_wrap`。盒右侧为带图标的「复制路径」Outline 按钮；点击写系统剪贴板的是完整真实二进制路径，不是 npm 启动器外壳，也不受打码偏好影响。按钮 1.5 秒内原地显示对勾「已复制」，宽度不随文案变化，路径不回流；失败不显示成功。
+- **版本更新区**：作为工作区下部的状态带贴近卡片底部（与底边保留 22px 呼吸空间），与上方路径/提示之间以细分隔线区隔；上方是图标+结论与右侧「重新检查」Outline 按钮，下方是较弱的说明。检查中为旋转环 +「正在检查更新…」，按钮禁用且不进入焦点；已是最新用成功色勾；发现新版本用 Accent 上箭头 +「发现新版本 vX」并注明「仅提示，不会执行更新」；失败/离线/非法响应用警告色 +「无法确认是否有更新」和本地化原因（超时/网络/HTTP 状态码/无效响应）。检查线程只在有健康版本时由打开面板或点击重新检查触发，关闭面板取消并等待；不会下载、安装或调用 `claude update`。
+- **已安装但原生不在用户 PATH**：路径下方增加警告色图标 + 提示，新终端的 `claude` 可能找不到；页脚变为 Soft「关闭」+ Accent「添加到 PATH」，点击调用同一后端幂等补登记当前用户 PATH，不重跑安装器。成功后绿色提示打开新终端使用。
+- **刚完成安装**：绿色状态「安装完成」、图标勾选、成功提示；若本次确实追加了 PATH，提示打开新终端。更新结果仍须等新版本的实际复查，不能用旧安装的元数据冒充。
+- **安装失败**：正常字号错误说明不显示安装器原始输出，状态「未完成」；可重试错误（启动失败、安装器非零退出、PATH 登记失败、复核失败）为 Soft「关闭」+ Accent「重新安装/重试安装」。PATH 登记失败后重试若已复核到健康原生二进制，只补 PATH。扫描线程失败为不可重试的「完成」。不支持的平台只显示说明与「完成」。
+- **不可用安装**：显示原因与已发现的实际二进制路径（等宽浅盒），同样不展示原始探测输出。官方原生残留可显式点「修复安装」重跑官方安装器；npm/其他来源只报告，绝不并排安装或覆盖，只提供「完成」。
+- 未安装、检测、安装中、失败、不可用等非已安装状态的内容块在分隔线以下的可用区域内垂直居中，已安装则按「元数据 → 路径 → 可选提示 → 底部更新状态带」组织。焦点顺序仅包含当前可用目标：左列可见工具卡（仅多工具时）→ 已安装的复制路径 → 重新检查（非检查中）→ 页脚主操作；有主/次按钮时先主操作后关闭；仅完成时只有完成。Tab/Right/Down 与 Shift+Tab/Left/Up 循环，Enter/Space 激活当前焦点；鼠标点击/悬停/按下使用相同几何。`tools_focus` 随状态转换复位并经 `clamp_tools_focus` 防止越过隐藏目标。焦点环与悬停只画目标本身；已安装中的原生 EDIT 等背景控件仍不可达。
+- 工具目录切换由 `Hit::ToolsItem(index)` 表示，卡片整块可点；`UiState::tools_selected` 记住选中索引（当前只有一项，打开时归零），安装线程提交后不可切换离开其工作区。悬停/按下工具卡也只重绘旧、新卡片的局部矩形。
+- 新增文案全部同时加入 `i18n.rs` 的英文与简体中文表，其余语言按现有规则回退；版本号、路径、来源名不进入翻译硬编码。没有登录按钮或自动登录行为。
+
+### L.3 合成与资源
+
+- `render_frame` 仍为唯一完整画面来源；工具面板打开时互斥设置、右键菜单、原生编辑层与测试结果；工具打开期间主界面编辑/删除/新增等键鼠快捷入口仍按原 enabled 规则禁用。模态期间滚轮、右键不会落到背后的工作台。
+- 工具面板复用设置弹窗确立的保留式合成：`tools_backdrop` 仅存压暗的主页面（开关悬停/按下已中和），`tools_baseline` 存无悬停/按下的中性弹窗合成，`frame_surface` 仍为可复用的呈现帧。指针移动从 baseline 恢复旧/新高亮矩形再只裁剪重绘工具 overlay；不调用另一套控件绘制。关闭面板立即释放前两份额外整帧缓存；不引入位图资源或常驻服务。
+- 轮询用独立 80ms `TIMER_TOOLS_ID` 回收后台结果，动画沿用共享 `TIMER_ANIM_ID`；只有真实安装/扫描/查询线程或指针局部动效存在时才运行。忙碌旋转时若仅工具 overlay 需要更新，走 `invalidate_overlay_only` 复用 `tools_backdrop`，只重建上层，不整页重画。状态真正变化才重建缓存。后台线程使用 catch_unwind 防止 panic 留下永久安装态；Drop 取消并回收版本查询，等待已提交安装线程，不 detached 泄漏句柄。
+- 验证：`ui::view::tests::tools_*` 覆盖两种语言、1000×720/1252×920/1920×1040 的单/双列面板尺寸、固定高度、版本与来源同排不碰撞、各阶段内容矩形都在工作区内、长路径按目录边界折行、目录卡片向下堆叠与整卡命中/焦点顺序；`ui::view_tools::tests::paints_every_tools_state_in_both_languages` 与 `paints_catalog_rail_cards_and_interaction_states_in_both_languages` 用真实 GDI 绘制所有阶段、选中/悬停/按下/焦点与五张合成目录卡（仅测试夹具，不进入产品界面）；`ui::tests::tools_vm_distinguishes_*` 覆盖目录卡片名称/状态摘要/语义色、状态/更新真相/PATH 修复/损坏分类/不可关闭安装中；`ui::tests::retained_tools_compositing_*` 逐像素对照全量重绘并证明局部悬停/按下不重建压暗页缓存；`ui::icons::tests::*` 覆盖新图标。真实 Windows 11 干净 VM 的控制台验收（非自动化测试）验证了未安装→官方安装→复核→已安装、复制路径剪贴板与重新检查旋转状态，并独立核对注册表原值保留 `REG_EXPAND_SZ` 变量。
+
+## 附录 M：Claude 配置注入器与只读 settings.json 查看窗（2026-12-21 增量，优先于前文与附录 L）
+
+### M.1 工具目录与共享外壳
+
+- `ToolsVm::catalog` 现在真实登记两项：索引 0「Claude Code 安装器 / Claude Code Installer」，索引 1「Claude 配置注入器 / Claude Config Injector」。`make_tools_vm` 始终生成两项；左栏因此真实显示，不再依赖测试占位卡。旧的 `ToolsVm { injector: None, .. }` 合成夹具仍走单工具 800 宽布局，便于继续回归安装器；真实双击程序永远看到双卡。
+- 工具外框逻辑高度由 540 增至 **680**，多工具宽 920→**968**；1000×720 最小支持窗口下外框仍有 16px 水平边距、20px 上下边距。左栏 240、间距 20，右侧暖白工作区 660 宽（内容 `cw=612`）。固定高度让两个工具及安装器的安装中/已安装态共用稳定外壳；注入器的工作区卡片延伸至面板底部，拥有自己的卡片内操作栏，不使用安装器的外置页脚。最多完整显示五张 68px 工具卡的上限保持不变；当前两项均完整可见。
+- 注入器卡选中时图标块为强调色底 + 白色 `Icon::Sliders`，未选中为暖底 + 强调色滑杆；状态摘要由加密库归属**与实时读盘结果**共同决定：读盘失败为「读取失败」警告色，有托管项为「已托管 · N 项 / Managed · N」（若某些托管项被外部修改则警告色），无托管项为「未注入 / Not injected」中性色。安装线程进行中仍禁止切换工具。
+
+### M.2 封闭预设（`src/inject.rs` + `src/ui/view.rs`）
+
+| 行 | 标题（中 / 英） | 精确位置 | 下拉可选项（友好名称旁始终显示实际写入串） |
+|---|---|---|---|
+| 0 | 自动压缩窗口 / Auto-compact window | `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW` | 不注入；`200K · "200000"`、`400K · "400000"`、`600K · "600000"`、`800K · "800000"`、`1M · "1000000"` |
+| 1 | Artifacts 发布 / Artifacts publishing | `env.CLAUDE_CODE_DISABLE_ARTIFACT` | 不注入；`禁用 Artifacts · "1"` / `Disable Artifacts · "1"` |
+| 2 | 默认权限模式 / Default permission mode | `permissions.defaultMode` | 不注入（跟随 Claude）；`"default"`、`"acceptEdits"`、`"plan"`、`"auto"`、`"dontAsk"`；`"bypassPermissions"` 显示为 `"bypassPermissions" · 全部权限（高风险）` / `"bypassPermissions" · Full access (high risk)` |
+| 3 | 非必要流量 / Nonessential traffic | `env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` | 不注入；`禁用非必要流量 · "1"` / `Disable nonessential traffic · "1"` |
+
+- 只有上表，没有其它预设、自动探测出的建议或自由输入框。`InjectorField::accepts` 是唯一白名单；GUI 只能从 `allowed()` 选值，服务与计划层再校验一遍，模型完整性校验拒绝被篡改的 `written`。自动压缩写纯数字字符串（不是 `400k` 后缀），只是压缩阈值；Artifacts 与非必要流量只提供写入 `"1"` 或完全不注入，没有 `false/true`/`"0"` 选项，因为这两个变量非空即生效，只有取消设置才恢复。
+- **默认与未托管**：首次打开或字段无归属记录时一律显示「不注入」，不因为打开面板或切换工具而写入。默认模式的默认档是「不注入（跟随 Claude）」；若用户要显式选择安全预设，选 `"default"`（标准确认），不会自动选中 `"default"` 或 `"bypassPermissions"`。已有外部值（例如文件里本来就是 `"acceptEdits"`）不会自动认领；状态写「文件现值：… · 外部写入，未接管」。用户显式选择与现值相同的预设时不是无操作：该字段可单独接管，记录归属与 `original=Some(existing)`，不重写文件；若同值的是 `bypassPermissions`，接管仍需单独的高风险确认。只有选择不同值才需要接管替换确认。
+- 行底状态与两列内容分离：状态点 + 文案独占控件下一行、接近整行可用宽度（`cw-24`），不再挤在右侧下拉控件下方。托管且磁盘值等于上次写入、原值不同 → 绿色 `已注入 · 注入前：…`；已托管且原值本就等于当前值（含显式接管已有同值）→ 绿色 `已托管 · 当前值与注入前相同：…`；托管但磁盘不同 → 警告 `已被外部修改 · 上次注入：…`；未托管缺失 → 各类中性「未设置 · …」；未托管非字符串 → 警告不可接管。可识别的预设值在状态里同样经过 `injector_value_label`，同时给出友好名称和准确的原始 JSON 串（如 `"bypassPermissions" · 全部权限（高风险）`）；任意外部字符串仍用准确转义引号。状态行仍以 `text_ellipsis` 防溢出，但悬停任意状态行会绘制自绘悬浮提示，完整显示该行解释；提示按真实 GDI 宽度折行，深色气泡 + 阴影位于卡片内最上层、不进入键盘焦点也不是点击动作，离开时从保留基线恢复。常规固定状态一至两行，极端超长外部值达到卡片可用行数上限时末行以省略号收尾，完整原文可在只读窗核对。
+
+### M.3 交互、风险确认与消息
+
+- 每行是 72px 高浅色圆角块：左侧 13.5px 半粗标题、下一行 10.5px 等宽精确 JSON 路径（最长 `env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 在 100%/125%/150%/175%/200% 缩放下均完整）；右侧 300×32 自绘下拉控件（当前选择 + 向下箭头图标，打开时强调色描边）。控件和左侧信息下方留给全宽状态行。英文/中文最长闭集标签 `"bypassPermissions" · Full access (high risk)` / `"bypassPermissions" · 全部权限（高风险）` 在控件和弹出列表里都完整；选中项用强调色、暖底与对勾，文字保持 Medium 而非更宽的 Semibold，避免最长标签被裁切。没有通用下拉框架复写：命中、焦点与绘制共用 `InjectorGeometry`。
+- 下拉列表是浮层，选中当前值打勾。普通预设 25px 行高、上下 3px 内边距；权限菜单七项总高 181px，可在控件下方完整落在工作区卡片及卡片内操作栏之上，不覆盖头部或操作按钮；其它行同理，空间不足时才向上翻转，始终夹在卡片内。打开时仅该行选项进入焦点序列，Tab/Shift+Tab/方向键循环、Enter/Space 选择、Esc 只关列表；点击面板其它位置为 `ToolsInjectDismiss`，只关列表不改值。鼠标离开列表的局部重绘按选项矩形恢复基线。
+- 任何暂存选择只改 `tools_inject_staged`，直到点 Accent「应用更改 / Apply changes」。只要暂存了可执行动作按钮就启用，支持只选一项：包括无归属字段选了与磁盘相同的值（显式接管）、已托管字段选不同预设，或已托管字段选了恢复。只有全是未托管的不注入、或所选值已与当前托管写入完全相同而无事可做时禁用。卡片内上下文文案优先级：后端错误（红）→ 外部修改冲突（警告）→ pending 阻塞（警告）→ 暂存 `bypassPermissions` 高风险（危险色）→ 暂存接管不同外部值（警告）→ 最近成功提示（绿）→ 常驻范围说明（弱）。后端仍以稳定中文诊断供 CLI/测试；GUI 在展示前用 `injector_error_text` 本地化常规的会话 guard 拦截：忙时把提取出的 PID 列表填入 `inject.error.session_busy`，无法确认空闲时用 `inject.error.session_unknown`，pending 阻塞复用 `inject.warn.pending`，中英各用对应文案；其他罕见 I/O/配置错误保留原文以便诊断。主界面 guard 状态同样不在英文界面混入中文诊断：英文/回退语言在 Unknown 时用本地化概述，中文保留详细原因。成功后按实际结果给出「已应用 N 项更改」「已恢复注入前的值」「已接管并记住当前值…无需改写」「已解除托管。文件本来就是注入前的值，settings.json 无需改写」或「已更新注入记录；settings.json 无需改写」；只有真正改过文件的恢复才提示新会话生效。只写四项、其它不动、新开 Claude 会话生效在常驻说明里直接写明。
+- 点击应用且暂存包含需确认的 `bypassPermissions` 和/或替换外部不同值时，不立即写盘：弹出现有确认模态，标题「确认应用这些注入设置？ / Apply these injector settings?」，说明跳过权限确认的风险和/或接管会先记住原值；默认焦点 0 是取消，Esc/取消绝不写。确认按钮在含 bypass 时为 Danger 样式并传 `allow_bypass=true`；接管不同值传 `allow_takeover=true`。尚无归属的 `bypassPermissions` 即使已等于磁盘值也传 `allow_bypass=true`，不能借同值接管绕过高风险确认；安全值的同值接管不需要危险弹窗。两个标志由 UI 按实时观测与归属计算，后端还会再次拒绝未带标志的请求。
+- 每项「恢复注入前的值」就是该行 `None` 选项：已托管时控件显示该文案，应用即只还原这一项。注入器操作栏在卡片内部底端、提示文案下方，由细分隔线隔开：左侧「查看 settings.json」为 Outline + 锁图标；右侧「全部恢复 / Restore all」与 Accent「应用更改 / Apply changes」。三者都只属于注入器卡片，`ToolsGeometry` 的安装器外部 `primary_btn/secondary_btn/done_btn` 在注入器态为空。全部恢复仅当至少一个托管项且无 pending 时可用，一键把全部暂存置 `None` 并执行同一事务；原值等于当前写入时（包括显式接管已有同值后恢复），只解除归属、更新加密元数据，不写 settings。查看按钮始终可打开只读窗（即使文件缺失也在窗内显示读取错误）。
+
+### M.4 写入、归属与恢复（后端）
+
+- `InjectorMeta`（`entries: Vec<InjectorOwnership>{field,written,original}`, `created_env`, `created_permissions`）以 `#[serde(default)]` 存在加密 `AppData.injector`，旧库无缝加载。`written` 仅允许白名单值；`original` 是本工具第一次接管/写入该字段之前，磁盘上的原字符串或 `None`（当时缺失），包括用户手动设置的外部值；它不是 Claude 出厂或内置默认。显式接管一个尚无归属、但已有同值的字段时记录 `written=target`、`original=Some(existing)`，两者相等且无需写文件；恢复该字段即删除这条归属记录，值原样留在磁盘。更新预设只改 `written`，保留最初的 `original`。非字符串外部值从不接管，也没有 original 非字符串的恢复路径。
+- `settings::inspect_injector` 每次读盘解析，返回四个 `InjectorValue::{Absent,Text,Unsupported}`；`settings::plan_injector` 先验证选择、归属，再读盘逐项比对。任何托管项磁盘值不等于 `written` 即整体冲突错误，不产生任何编辑；尚无归属的外部不同值只有在 `allow_takeover` 才能替换并记录 `original=Some(existing)`；尚无归属但已等于目标值时可直接接管，只新增归属、不产生字节编辑；尚无归属的 `bypassPermissions` 无论同值或替换均须 `allow_bypass`（已是本工具写入的同值不重复要求）。计划返回完整替换字节、`InjectorChange{before,after}` 与新的 `next_meta`，最后重新解析、验证结构并逐项断言最终值。
+- 字节编辑只针对四个字段：env 已有字符串只替换值 token，缺失则向现有 env 对象末尾插入 `"KEY":"value"`（无 env 对象则向根末尾插入新对象并记 `created_env`）；`permissions.defaultMode` 同理，缺失的权限对象才记 `created_permissions`。恢复为 `None` 时删对应成员；若容器仅剩这一项、由本工具创建且本工具不再拥有其中任何字段，则删除整个根成员，否则保留已有空容器/其它 allow、deny、hooks 等。原文件已有 env/permissions 且其它成员未动时，注入后全部恢复能回到原始字节。
+- `AppService::update_injector`：先拒绝 provider/injector 任何 pending → 第一次真实会话 guard → `plan_injector` → `original == replacement`（显式接管同值、恢复从未改值的归属等）时在 idle 检查后只保存加密库的新元数据并返回空变更列表，不写 settings、不建 pending、不需要第二次 guard；否则把 `PendingOperation::InjectorApply{record,next_meta}`（全为 None 的恢复用 `InjectorRestore`，恢复语义相同）连同原元数据写入 DPAPI 库 → 第二次 guard → `apply_injector_plan`（重读校验原字节、拒绝符号链接/重解析点、临时文件写入同步、再次核对后原子重命名）→ 成功才把 `next_meta` 与清 pending 保存到库。实际写字节的事务仍需两次 guard、加密 pending 与原子替换；任一步失败按现有 `clear_pending_and_save`/`join_cleanup_error` 语义报告，不打印选择值或原文；成功日志只记字段 id。供应商历史与上次供应商撤销记录完全不动；provider 与 injector 互相被对方 pending 阻塞。
+- 启动 `recover_pending` 对两个注入 pending 变体用 `settings::locate_injector` 逐项对照实际值：全为 After 才安装 `next_meta` 并清 pending；全为 Before 清 pending、保留旧元；Mixed/读失败保留 pending 阻止以后写入并在 notices 警告。绝不靠旧快照猜磁盘状态。后端注入器新路径只提供 GUI；CLI 既有命令契约不变，但会通过共享 vault/pending 安全地尊重注入待完成事务。
+
+### M.5 独立只读 settings.json 窗口
+
+- 点击「查看 settings.json」时调用 `settings::read_settings_text(path)`：最多 16 MiB，读取原始字节，仅剥离 UTF-8 BOM 以便显示，保留 CRLF、缩进、未知字段及所有秘密原文；不做 JSON 重排、不打码。缺失/非 UTF-8/过大作为事实错误显示在窗内，复制禁用。原文以 `Arc<String>` 存在 `UiState.tools_reader`；打开时缓存原始行数 `line_count`（复制反馈重绘不再逐次扫描整份文本），仅绘制期间短借克隆 `Arc`。不缓存到其它状态、不写日志/库；关闭即释放这份原文引用。
+- 这是工具页上方第二层独立弹窗：先保留绘制工具页，再整窗压暗并绘制 840×640（受视口约束）的暖白圆角 Surface；头部 44px 图标块、20px 半粗 `settings.json`、其下等宽弱色完整文件路径；右上角幽灵 ×。警告条写明「只读全览，原始内容不打码 · 拖选文字后按 Ctrl+C 复制所选 · 可能含 API Key 等敏感信息；不能修改文件。」（英文表同步），中英在 100%–200% DPI 实测宽度均完整。左下角只显示缓存行数/字节数/原样显示的元信息。空文件或读取错误仍由 Canvas 绘制对应提示，复制按钮禁用且不进入焦点；成功复制只把完整原始文本写入剪贴板并原地显示对勾「已复制 / Copied」1.5 秒，由既有 `TIMER_COPY_ID` 复位；失败在警告条显示通用本地化错误。
+- **正文是真正的原生只读多行 EDIT。** 程序启动时创建 `h_reader`（`ID_READER_EDIT`，初始隐藏），样式 `WS_CHILD | WS_VSCROLL | ES_LEFT | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL | ES_WANTRETURN`，复用缩放后的 Consolas 13px 字体、12px 左右边距、`EM_SETLIMITTEXT(0)` 解除 32K 默认限制；`WM_CTLCOLOREDIT/STATIC` 对它与自绘视区使用同一暖底与前景色。成功读取且非空的 `SettingsReaderVm.native_text=true` 时，`sync_children` 按 `reader_child_device_rect`（`view` 内缩 8 逻辑 px，按当前 DPI floor/ceil）把控件放到圆角视区内部并显示；空/错误/关窗则隐藏。窗口尺寸和 `WM_DPICHANGED` 更新其位置和字体；`Drop` 释放专用画刷。
+- 原生控件负责光标、鼠标拖选（系统蓝色真实选区高亮）、Ctrl+A、Ctrl+C 复制选区、方向键/Home/End/PgUp/PgDn、滚轮和右侧滚动条，滚动与选择不再经过 Canvas。`handle_pre_key` 仅在原生文本获得焦点时截获 Esc 关闭，其余按键（尤其 Ctrl+C）交回 EDIT；滚轮若落在文字外侧但仍在面板内，父层只转发 `EM_LINESCROLL`，不失效重绘父画布。`native_text=true` 时 `settings_reader_layout` 不再调用 `raw_visual_lines`，`paint_reader_surface` 不再调用会遍历全文的 `paragraph`；父层重绘只有外框/提示/按钮的轻量操作。旧的 Canvas 折行绘制仅在无原生窗口的纯单测或原生控件不可用的回退中运行，此时保持原自绘滚动/键盘语义。
+- 显示缓冲单独构造并 `Zeroizing`：只为显示把孤立 CR/LF 规范成 Windows EDIT 所需 CRLF，把字面 NUL 显示为 `␀` 防止原生字符串提前截断；非 BMP 字符按 UTF-16 代理对写入。通过 `WM_SETTEXT` 交给控件后清空撤销缓冲并回到开头；关闭时先 `SetWindowTextW(h_reader, "")`、清撤销/选区、隐藏并恢复父窗口焦点，再丢弃 `Arc<String>`。**复制全部**始终复制未经规范化的完整原始字符串；鼠标选区的 Ctrl+C 得到屏幕上显示的所选文字（Windows 剪贴板文本用 CRLF）。
+- 命中修复：父窗口 `on_mouse_move`、`on_lbutton_down` 与 `on_lbutton_up` 统一走 `hit_at`，只读窗存在时由 `settings_reader_layout` 最优先返回顶部 ×（`ReaderClose`）与页脚「复制全部 / Copy all」。旧实现移动/按下误用下层 `tools_layout`，导致 × 收不到悬停/按下/松开而无法关闭、按钮只能靠键盘；现由真实指针事件测试固定。原生正文区接收自己的鼠标事件，以 EDIT 选区响应；窗口绘制的按钮仍严格只有 × 与复制全部，不新增编辑/保存/外部打开入口，`ES_READONLY` 阻止一切修改。只读窗打开时下层工具页、安装器、侧栏和注入器按钮都不可达；关闭只回注入器，不关闭 Tools。
+
+### M.6 验证覆盖
+
+- 后端（库测试）：`inject::tests::*` 覆盖固定白名单/拒绝自由值/重复缺失/篡改元数据；`service::tests::injector_*` 用系统临时目录与注入 guard 验证精确原始字符串、更新保原值、全量恢复回原始字节、只裁剪自建且空的容器、接管需确认、bypass 需确认、外部冲突整笔拒绝、provider pending 阻塞，以及 InjectorApply 的 Before/After 恢复与 Mixed 保持阻塞。`injector_explicit_existing_values_are_adopted_without_rewriting_and_restore_relinquishes` 专门覆盖单项已有同值显式接管：只新增所选字段归属、原文件字节不变、无 pending、恢复仅解除归属；未确认的同值 bypass 拒绝、带 `allow_bypass` 才接管。
+- 前端（GUI 单元测试）：`ui::view_tools::tests::injector_workspace_paints_rows_and_floating_closed_presets_in_both_languages` 对中英、所有打开行、最小窗口与 HiDPI 用真实 GDI 绘制并核对列表不越出卡片/页脚；`read_only_settings_reader_geometry_and_paint_expose_only_copy_and_close` 覆盖原文/空/读取失败/已复制与滚动几何；`ui::tests::injector_controller_stages_only_closed_presets_and_never_writes_without_confirmation` 验证真实双卡目录、默认不注入、选项暂存、取消确认不写、高风险/接管分流和 Esc 只关列表；`injector_controller_enables_apply_for_one_existing_value_and_keeps_bypass_guarded` 用「多个字段已存在外部值、只选一个已有同值」的真实形态验证启用 Apply、按钮位于卡片内、暂存不写盘、同值 bypass 仍弹高风险确认且取消不留归属；`injector_success_notices_distinguish_file_edits_from_ownership_only_changes` 区分真实写盘、同值接管与只解除托管的成功文案；`reader_controller_*` 验证精确原文、只读命中、滚动、关窗释放与缺文件错误态。`injector_labels_fit_and_status_hover_paints_a_full_tooltip_inside_the_card` 在 100%/125%/150%/175%/200% DPI 下用真实 GDI 宽度核对所有选项（Regular/Medium）、原始路径与按钮含图标的内容，并逐像素验证状态悬停绘出完整气泡；`retained_injector_tooltip_matches_full_repaint_and_vanishes_on_leave` 验证保留式合成：悬停只在安全内部区域局部重绘、按下状态文字无动作、离开逐像素恢复中性基线且不产生幽灵提示。`tools_pointer_click_clears_keyboard_ring_from_unselected_tool_and_keyboard_restores_it` 以真实鼠标移动/按下/松开切到下方注入器，核对未选中安装器不再有焦点外框、逻辑焦点随选中卡更新，空格/Tab 等键盘操作再恢复焦点环且不会跳回旧卡；`injector_session_guard_errors_follow_the_active_language` 核对中英文忙/未知/PID 列表/ pending 及未知错误透传，`guard_status_line_distinguishes_empty_idle_busy_and_unknown` 核对主界面英文 Unknown 不含中文诊断而中文保留细节。真实 GDI 离屏快照（临时文件已清理，不入库）按 125% 缩放人工检查了中英空闲、单项暂存接管、已托管冲突（含恢复按钮）与浮动权限菜单；据此修复了中文查看按钮、125% 下最长原始路径及选中项字重导致的裁切，并确认操作栏位于注入器卡片内、状态悬浮提示完整。
+- 只读预览的回归：`reader_controller_opens_exact_raw_text_read_only_and_releases_it_on_close` 现在通过真实 `on_mouse_move`/`on_lbutton_down`/`on_lbutton_up` 指针事件验证复制全部可悬停/按下、拖出取消不会复制，× 可按下并在松开时关闭回到注入器；`native_reader_encoding_geometry_and_native_fast_path_are_bounded` 覆盖 CRLF/NUL/代理对的显示编码、原生布局对 5MB 单行文本不做折行测量且 `content_h=max_scroll=0`、原生子矩形在各 DPI 下位于圆角视区内、回退路径仍可滚动。`reader_warning_hint_and_copy_all_label_fit_real_gdi_widths` 在 100%/125%/150%/175%/200% DPI、中英两语言量真实 GDI 宽度确保拖选/Ctrl+C 提示和按钮不截断。真实 Windows GUI 隔离沙箱（debug 构建，假配置全在 `tmp/gui-sandbox`，已删除，不读真实用户配置）实测：打开 23,831 字节/251 行预览可显示原生正文与滚动条，连续投递 40 个 WM_MOUSEWHEEL 后 `EM_GETFIRSTVISIBLELINE` 到 160 且画面滚到 LINE_152 附近；鼠标拖选出现蓝色真实选区，对控件执行复制得到所选片段（非全文），随后按哈希校验已还原原系统剪贴板；点击右上 × 回到注入器，子控件文本长度归零且隐藏；重新打开后 Esc 也能关闭。

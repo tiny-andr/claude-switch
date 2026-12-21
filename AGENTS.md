@@ -92,24 +92,27 @@ Linux 只构建 CLI：`cargo build --release --locked --bin ClaudeSwitchCli`，�
 | `src/main.rs` | GUI 入口：初始化语言、获取单实例锁、`ui::run_ui()`；非 Windows 仅打印提示。release 使用 `windows` 子系统，无控制台窗口。 |
 | `src/bin/ClaudeSwitchCli.rs` | CLI 薄壳，所有行为在 `claude_switch::cli`。 |
 | `src/lib.rs` | 库模块导出；`autostart`、`ui` 仅在 Windows 编译。 |
-| `src/model.rs` | 领域模型：`Provider`、`ProviderDraft`、`AuthMode`、`AppData`、切换记录、校验、URL 规范化、Key 打码。 |
-| `src/settings.rs` | Claude Code `settings.json` 的严格只读检测，以及只改白名单字段的字节级修改计划/回滚计划。 |
+| `src/model.rs` | 领域模型：`Provider`、`ProviderDraft`、`AuthMode`、`AppData`（含加密的注入归属元数据、注入器待完成事务）、切换记录、校验、URL 规范化、Key 打码。 |
+| `src/settings.rs` | Claude Code `settings.json` 的严格只读检测；供应商切换的白名单字节级计划/回滚；配置注入器的只读检查、四项封闭预设的字节级计划、嵌套 `permissions.defaultMode` 恢复与只读原文读取。 |
 | `src/vault.rs` | 供应商库 `state.dat`：Windows 为 DPAPI（CurrentUser）密文；Linux 为 0600 明文 JSON；完整性校验与原子替换。 |
-| `src/service.rs` | `AppService` 集成层：供应商 CRUD、apply/undo、写前日志 `pending`、历史、崩溃恢复、Key 信任登记。GUI 与 CLI 共用。 |
+| `src/service.rs` | `AppService` 集成层：供应商 CRUD、apply/undo、写前日志 `pending`、历史、崩溃恢复、Key 信任登记；`inspect_injector`/`update_injector` 复用会话 guard、加密 pending、原子替换与恢复，不动供应商历史。GUI 与 CLI 共用供应商路径。 |
+| `src/inject.rs` | 配置注入器的封闭预设、原值/归属元数据、待完成注入记录；不接受自由输入，不保存秘密到 settings。 |
 | `src/guard.rs` | 写入前检测运行中的 Claude Code 会话；只有全部明确 `idle` 才放行。 |
 | `src/netcheck.rs` | 用户触发的 Key 检测（最小 `POST /v1/messages`）与模型列表拉取；无代理旧接口走 WinHTTP（Windows）/ ureq 环境代理（其他平台），`*_with_proxy` 读取保存的偏好：启用时统一经 `proxy::configure_agent` 的 ureq+rustls 显式代理（WinHTTP 无 SOCKS5），关闭时直连。`KeyCheckResult.raw_http` 保留上游真实状态/正文（含非 200，受 1 MiB 上限约束），只供 GUI 原始响应弹窗；CLI/日志/摘要契约不变。仅对官方 `opencode.ai` 的 `/inference/go/v1/messages` 和 `/inference/go/anthropic/v1/messages`（模板/已有库的 Base URL 为 `.../inference/go/anthropic`）追加 `x-opencode-session`（每次 OS 随机 UUIDv4，非凭据、不持久化/不记录）；其他主机/路径不加，模型列表 GET 不加。不要缩成只认短前缀，否则真实 Go 配置仍会 `MissingSessionID`。 |
 | `src/update.rs` | 依赖为零的手动 GitHub 最新 Release 检查（公开 API、HTTPS、15 秒、1 MiB、不跟随重定向、无凭据）；仅在设置里点击后调用，不下载安装。`check_latest_with_proxy` 经保存的代理，认证/配置错误分别映射 `ProxyAuth` / `ProxyInvalid`。 |
-| `src/proxy.rs` | 设置里的出站代理后端：默认开启的本地 `127.0.0.1:7897` HTTP 代理，可选 SOCKS5、主机/IPv4、端口、可选成对用户名密码；校验、`ureq` 显式路由、Key/模型/更新共用的传输配置、认证/超时/不可达分类、测试代理（固定匿名 HTTPS GET `api.github.com/zen`，15 秒）。`proxy.dat` 与 `state.dat` 同目录，Windows 整份载荷 CurrentUser DPAPI（独立附加熵）/Linux 0600 明文，密码不写 `prefs.json`、日志、结果或错误。CLI `models`/`check` 只读沿用已保存文件；不存在时保留旧系统/环境代理行为。代理只作用于 ClaudeSwitch 自身请求，不写 Claude Code 的配置或环境变量。 |
-| `tests/proxy_transport.rs` | 只用回环 socket 与假凭据的代理端到端测试：SOCKS5 RFC 1929、HTTP 前向 Basic/无认证、密码特殊字符、407/SOCKS 认证失败映射、代理头不泄露到源站、拒绝与静默代理分类、禁用/非法配置。 |
+| `src/proxy.rs` | 设置里的出站代理后端：默认开启的本地 `127.0.0.1:7897` HTTP 代理，可选 SOCKS5、主机/IPv4、端口、可选成对用户名密码；校验、`ureq` 显式路由、Key/模型/更新/Tools 版本元数据共用的传输配置、认证/超时/不可达分类、测试代理（固定匿名 HTTPS GET `api.github.com/zen`，15 秒）。`proxy.dat` 与 `state.dat` 同目录，Windows 整份载荷 CurrentUser DPAPI（独立附加熵）/Linux 0600 明文，密码不写 `prefs.json`、日志、结果或错误。CLI `models`/`check` 与需要查询更新的 `tools status` 只读沿用已保存文件；不存在时保留旧系统/环境代理行为。代理只作用于 ClaudeSwitch 自身请求，不写 Claude Code 的配置或环境变量；官方安装器的 PowerShell 进程自行联网，不经应用内代理。 |
+| `tests/proxy_transport.rs` | 只用回环 socket 与假凭据的代理端到端测试：SOCKS5 RFC 1929、HTTP 前向 Basic/无认证、密码特殊字符、407/SOCKS 认证失败映射、代理头不泄露到源站、拒绝与静默代理分类、禁用/非法配置，以及 `tools::check_latest_for_at_with_proxy` 的版本元数据查询同样遵守显式代理/直连。 |
 | `src/instance.rs` | 单写者运行锁：Windows `Local\` 命名互斥体，Linux `flock`；被占用时 CLI 返回 `APP_BUSY`（退出码 3）。 |
 | `src/autostart.rs` | Windows 每用户开机自启开关（`HKCU\...\Run`），注册表是唯一实时状态来源。GUI 首次运行的默认开启决策在 `ui.rs::init_autostart/default_autostart_action`：尊重已启用或 Windows 明确停用的状态，只启用一次并记标记。 |
 | `src/i18n.rs` | 界面文案表、语言选择、`prefs.json`（语言、`mask_keys` 默认 true、`autostart_default_applied` 一次性标记；不存实时自启状态）、按语言估算文本宽度与旧工具行菜单布局（工具行现仅历史/测试）。 |
 | `src/clipboard.rs` | 仅 Windows：用户显式点击 Hero 的 Base URL / Auth Key 复制或编辑页复制已保存 Key 时写剪贴板；复制源始终是完整原值，不受屏幕打码影响。 |
 | `src/templates.rs` | 内嵌的 Anthropic Messages 兼容供应商模板（编译期静态数据、运行时零网络）；含拉取过滤与推荐模型兜底清单。 |
+| `src/tools.rs` | GUI 与 CLI 共用的 Claude Code 工具后端：扫描真实 `claude.exe`（含 npm 外壳解析）、官方 `latest` 更新提示、受控的官方原生安装与当前用户 PATH 补登记。测试注入探测/路径闭包，只走回环 mock；真实安装仅限已授权的测试 VM。`check_latest_for`/`check_latest_for_at` 保留旧的系统/环境代理行为供兼容与单测；GUI 与 CLI 必须用 `check_latest_for_with_proxy`/`check_latest_for_at_with_proxy`：启用时显式走所选 SOCKS5/HTTP 代理，关闭时直连，无效配置不发请求。官方安装器进程本身不经应用内代理。 |
+| `src/ui/view_tools.rs` | 「工具」面板纯绘制：安装器各状态、左侧真实工具卡、四行配置注入器（卡片内操作栏、浮动封闭下拉、长状态悬浮完整说明）、上层只读 settings.json 查看窗外壳（正文为原生只读 EDIT，支持拖选/Ctrl+C/原生滚动；绘制按钮只有复制全部/关闭）。几何与 VM 在 `view.rs`，状态与控制器在 `ui.rs`。 |
 | `src/log.rs` | 脱敏业务日志，写入应用数据目录，超 1 MiB 轮转。 |
 | `src/ui.rs` | GUI 控制器：状态机、命中测试、交互、后台线程回收、消息循环；顶层为标准 `WS_OVERLAPPEDWINDOW`，标题栏/边框/阴影/圆角及跨屏 DPI 建议由 Windows/DWM 管理，客户区由应用自绘。文件很大，改动前先定位对应 `impl UiState` 方法。设置弹窗走保留式合成：`frame_surface`/`settings_backdrop`/`settings_baseline`；仅鼠标悬停变化用 `invalidate_hover_move` 恢复并裁剪重绘旧/新高亮矩形，状态变化才用 `invalidate()` 重建整帧；纯弹层动画可用 `invalidate_overlay_only()` 保留压暗页面缓存。 |
 | `src/ui/paint.rs`、`icons.rs`、`theme.rs` | 自绘引擎 `Canvas`（逻辑像素；GDI ClearType 文本、CPU 解析覆盖率光栅化几何/圆角裁剪、BitBlt 提交）、矢量图标、设计 token。圆角毛刺必须在光栅化层修，不要逐控件打补丁。`Canvas` 为持久帧复用提供同尺寸 `copy_all_from`/`copy_rect_from`（GDI flush 后原始像素拷贝），不得用于绕过裁剪/命中或另画一套控件。 |
-| `src/ui/view.rs` | 纯数据的视图模型 `MainVm`/`EditorVm`/`SettingsVm`/`TestResultVm`/`CatalogVm`、`MainGeometry`/`EditorGeometry`/`SettingsGeometry`/`TestResultGeometry`/`ContextMenuGeometry`/`CatalogGeometry`、`Hit`/`Focus` 命中；不调用 Win32，适合单测。 |
+| `src/ui/view.rs` | 纯数据的视图模型 `MainVm`/`EditorVm`/`SettingsVm`/`TestResultVm`/`CatalogVm`/`ToolsVm`（含 `InjectorVm` 与只读 `SettingsReaderVm`）、对应 Geometry（含 `ToolsGeometry` 的注入器/只读窗几何）、`Hit`/`Focus` 命中；不调用 Win32，适合单测。 |
 | `src/ui/view_main.rs`、`view_editor.rs`、`view_settings.rs`、`view_overlay.rs`、`view_caption.rs`、`view_common.rs` | 各区域绘制（`view_settings.rs` 画设置弹窗、右键检测菜单、原始响应/检测弹窗；`view_caption.rs` 的语言菜单仍复用，旧工具行绘制已不由主界面调用）。只读视图模型与几何并绘制，不管理状态、不 `present`。 |
 | `tests/cli_acceptance.rs` | 启动真实 `ClaudeSwitchCli` 子进程，在临时沙箱里做黑盒验收（含回环 mock HTTP）。 |
 | `tests/lead_acceptance.rs` | 只用公开 API 与临时夹具的黑盒验收。 |
@@ -121,6 +124,8 @@ Linux 只构建 CLI：`cargo build --release --locked --bin ClaudeSwitchCli`，�
 ## 4. 必须保持的架构约束与安全不变量
 
 ### 写 Claude 配置
+
+- 供应商切换仍只改上述 env 白名单。第二工具配置注入器是独立、显式触发的受限写入路径：只接受 `src/inject.rs` 的四个预设（三个 env 键和 `permissions.defaultMode`），调用 `settings::plan_injector`/`apply_injector_plan` 与 `AppService::update_injector`，写文件事务同样两次 guard、加密 pending、原子替换与恢复；无字节变化的显式同值接管/解除归属经第一次会话 guard 后只更新加密元数据或记录，不写 settings 或 pending。`original` 是本工具第一次接管该字段前文件里的当前字符串（含用户手改值）或缺失，不是 Claude 出厂默认；后续更新不改原始快照。用户显式选择无归属字段的已有同值是可应用的单项接管，不改写文件但记录归属与原值；有归属且被外部修改时整笔拒绝。接管不同值须确认，`bypassPermissions` 无论新写或接管已有同值都须单独高风险确认；不得扩成任意键值编辑器。只读查看窗原文只留在 GUI 内存，无打码；运行中由隐藏创建的原生只读多行 EDIT 显示和负责拖选/Ctrl+C/滚动，父层重绘不得再对原生正文做全文折行光栅化；关闭必须先清空并隐藏该控件再释放原文引用。`Copy all` 只复制未经规范化的完整原文；选区复制只复制所选文本。原文与任何复制内容绝不写日志/本地库/错误输出。
 
 - 对 `%USERPROFILE%\.claude\settings.json`（或 `CLAUDE_CONFIG_DIR` 相关路径）的写入必须走 `settings::plan_*` + `apply_plan` 和 `AppService` 的流程；只改白名单 env 字段：`ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY`（二选一）、`ANTHROPIC_MODEL` 以及可选模型槽位 `ANTHROPIC_DEFAULT_OPUS_MODEL`、`ANTHROPIC_DEFAULT_SONNET_MODEL`、`ANTHROPIC_DEFAULT_HAIKU_MODEL`、`CLAUDE_CODE_SUBAGENT_MODEL`。保留用户文件里其他所有内容与格式，不要改成“解析整个 JSON 再整体重写”。
 - 应用/撤销前必须过会话 guard，且状态不明按忙处理；写前日志 `pending`、历史、崩溃恢复、幂等 apply、只恢复上次改过字段的 undo 是核心安全语义，不要为方便绕过或放宽。GUI 与 CLI 必须继续共用 `AppService`/`model` 的校验逻辑，不要在 CLI 另写一套规则。

@@ -455,6 +455,11 @@ impl std::fmt::Display for Version {
     }
 }
 
+/// 比较两个 SemVer 文本，供其他版本检查复用同一套比较规则（不改变本模块的更新语义）。
+pub fn compare_semver(left: &str, right: &str) -> Option<CmpOrdering> {
+    Some(compare_versions(&parse_version(left)?, &parse_version(right)?))
+}
+
 /// 解析 `[v|V]MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]`。不接受前后空白、控制字符或非 ASCII。
 fn parse_version(input: &str) -> Option<Version> {
     if input.is_empty() || input.len() > MAX_VERSION_TAG_BYTES || !input.is_ascii() {

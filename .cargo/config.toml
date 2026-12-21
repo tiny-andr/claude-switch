@@ -1,0 +1,4 @@
+# Ship a self-contained x64 Windows executable: a clean Windows install has no
+# Visual C++ redistributable, so both release binaries link the CRT statically.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -8,7 +8,7 @@
 
 use super::icons::Icon;
 use super::theme::*;
-use claude_switch::i18n::{self, t};
+use claude_switch::i18n::{self, t, tf};
 use claude_switch::proxy::ProxyScheme;
 
 /// 右侧拉取卡片底部说明的默认文案；`EditorVm::fetch_caption` 为空时布局按它回退。
@@ -127,6 +127,30 @@ pub enum Hit {
     SettingsProxyTest,
     SettingsUpdate,
     SettingsDone,
+    /// Workbench header button immediately to the right of Settings.
+    Tools,
+    // Tool panel controls. `ToolsItem(i)` indexes the visible left-hand tool cards; the
+    // rail is hidden while only one tool is registered.
+    ToolsItem(usize),
+    ToolsClose,
+    ToolsCopyPath,
+    ToolsRefresh,
+    ToolsPrimary,
+    ToolsDone,
+    /// Injector: open/close the closed-preset selector of a field row.
+    ToolsInjectOpen(usize),
+    /// Injector: choose an option (row, option index where 0 = do not inject/restore).
+    ToolsInjectOption(usize, usize),
+    /// Injector: dismiss an open selector by clicking elsewhere.
+    ToolsInjectDismiss,
+    ToolsInjectApply,
+    ToolsInjectRestoreAll,
+    ToolsInjectViewer,
+    /// Injector: hover-only target over a row's status text for its full explanation.
+    ToolsInjectInfo(usize),
+    /// Read-only settings.json reader: its only two controls.
+    ReaderCopyAll,
+    ReaderClose,
     /// Primary action of the connection-test dialog (cancel while running, close when done).
     TestResultButton,
     CatalogSearch,
@@ -178,6 +202,7 @@ pub enum Focus {
     CopyBaseUrl,
     CopyAuthKey,
     Settings,
+    Tools,
     CatalogSearch,
     CatalogToggleText,
     CatalogDeselectAll,
@@ -265,6 +290,7 @@ pub struct DetailsVm {
 #[derive(Clone, Debug, Default)]
 pub struct EnabledVm {
     pub settings: bool,
+    pub tools: bool,
     pub refresh: bool,
     pub add: bool,
     pub edit: bool,
@@ -284,6 +310,7 @@ impl EnabledVm {
     pub fn all_enabled() -> Self {
         Self {
             settings: true,
+            tools: true,
             refresh: true,
             add: true,
             edit: true,
@@ -695,6 +722,8 @@ pub struct MainGeometry {
     pub workbench: Rect,
     pub wb_head: Rect,
     pub settings_btn: Rect,
+    /// Tools button sits immediately to the right of Settings with the same Soft capsule.
+    pub tools_btn: Rect,
     pub add_btn: Rect,
     pub wb_grid: Rect,
     pub providers_col: Rect,
@@ -908,9 +937,13 @@ impl MainGeometry {
             + 0.095 * title_n
             + 1.0;
         let settings_w = btn_width(t("btn.settings"), Some(18.0), 16.0, 14.0, 8.0);
+        let tools_w = btn_width(t("btn.tools"), Some(18.0), 16.0, 14.0, 8.0);
         let hx = wb_head.x + control::WORKBENCH_INSET;
-        let settings_x = (hx + title_reserved + space::S8).round().min(g.add_btn.x - space::S8 - settings_w);
+        // Reserve both capsules before "Add provider": [title] [Settings] [Tools] ... [Add].
+        let max_settings_x = g.add_btn.x - space::S8 - tools_w - space::S8 - settings_w;
+        let settings_x = (hx + title_reserved + space::S8).round().min(max_settings_x);
         g.settings_btn = Rect::new(settings_x, wb_head.cy() - add_h / 2.0, settings_w, add_h);
+        g.tools_btn = Rect::new(settings_x + settings_w + space::S8, wb_head.cy() - add_h / 2.0, tools_w, add_h);
         let grid_top_y = wb_head.bottom();
         let grid_x0 = wb_x + 1.0;
         let grid_w0 = wb_w - 2.0;
@@ -1061,6 +1094,7 @@ impl MainGeometry {
             &mut self.apply_btn,
             &mut self.refresh_btn,
             &mut self.settings_btn,
+            &mut self.tools_btn,
             &mut self.hero_base_value,
             &mut self.hero_auth_value,
             &mut self.hero_copy_base,
@@ -1138,6 +1172,9 @@ impl MainGeometry {
         if self.settings_btn.contains(x, y) && en.settings {
             return Some(Hit::Settings);
         }
+        if self.tools_btn.contains(x, y) && en.tools {
+            return Some(Hit::Tools);
+        }
         if self.hero_copy_base.contains(x, y) && vm.hero.can_copy_base {
             return Some(Hit::CopyBaseUrl);
         }
@@ -1169,6 +1206,7 @@ impl MainGeometry {
             Focus::Undo => self.undo_btn,
             Focus::Apply => self.apply_btn,
             Focus::Settings => self.settings_btn,
+            Focus::Tools => self.tools_btn,
             Focus::CopyBaseUrl => self.hero_copy_base,
             Focus::CopyAuthKey => self.hero_copy_auth,
             Focus::ProviderList => {
@@ -2198,6 +2236,933 @@ impl SettingsGeometry {
             SETTINGS_FOCUS_DONE => Some(self.done_btn),
             _ => None,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tools panel: Claude Code install / local status / latest-channel update hint
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+pub enum ToolsUpdateVm {
+    #[default]
+    Checking,
+    UpToDate { latest: String },
+    Available { latest: String },
+    /// Localized explanation of why no trustworthy answer was obtained.
+    Unknown { detail: String },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ToolsInstalledVm {
+    pub version: String,
+    pub binary_path: String,
+    /// Localized source label, e.g. "npm installation".
+    pub source_label: String,
+    pub update: ToolsUpdateVm,
+    /// Optional success/path/multiple-install note and its semantic tone.
+    pub note: Option<(String, Tone)>,
+    pub just_installed: bool,
+    /// Official native install exists and runs, but its bin directory is missing from user PATH.
+    pub path_repair: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ToolsFailureVm {
+    /// Localized, already-classified message; never raw installer output.
+    pub message: String,
+    pub binary_path: Option<String>,
+    pub retryable: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub enum ToolsPhase {
+    #[default]
+    Scanning,
+    Unsupported,
+    NotInstalled,
+    Installing,
+    Installed(ToolsInstalledVm),
+    /// A new installation attempt failed before a runnable binary was verified.
+    InstallFailed(ToolsFailureVm),
+    /// An existing installation was found but is not usable. Never overwritten.
+    Broken(ToolsFailureVm),
+}
+
+impl ToolsPhase {
+    pub fn busy(&self) -> bool {
+        matches!(self, Self::Scanning | Self::Installing)
+    }
+}
+
+/// One card in the Tools rail. Registering another tool appends one entry here and one
+/// matching detail branch; order is the top-to-bottom display order.
+#[derive(Clone, Debug, Default)]
+pub struct ToolCatalogItemVm {
+    pub name: String,
+    pub tagline: String,
+    /// Short one-line status for the rail card, e.g. "Installed · 2.1.353".
+    pub summary: String,
+    pub tone: Tone,
+}
+
+#[derive(Clone, Debug)]
+pub struct InjectorRowVm {
+    pub field: claude_switch::inject::InjectorField,
+    pub title: String,
+    /// Exact JSON location, e.g. `env.CLAUDE_CODE_DISABLE_ARTIFACT` or `permissions.defaultMode`.
+    pub raw_path: String,
+    pub observed: claude_switch::inject::InjectorValue,
+    pub owned: Option<claude_switch::inject::InjectorOwnership>,
+    /// Staged selection: `None` means do not inject / restore the captured original.
+    pub staged: Option<String>,
+    pub status: String,
+    pub tone: Tone,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct InjectorVm {
+    pub rows: Vec<InjectorRowVm>,
+    pub open_row: Option<usize>,
+    pub summary: String,
+    pub summary_tone: Tone,
+    pub dirty: bool,
+    pub can_apply: bool,
+    pub has_owned: bool,
+    pub can_restore_all: bool,
+    /// Contextual scope hint, warning, error or success notice under the rows.
+    pub message: String,
+    pub message_tone: Tone,
+}
+
+#[derive(Clone, Debug)]
+pub struct InjectorRowGeometry {
+    pub row: Rect,
+    pub title: Rect,
+    pub raw_path: Rect,
+    pub select: Rect,
+    pub status: Rect,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct InjectorGeometry {
+    pub rows: Vec<InjectorRowGeometry>,
+    pub options_panel: Option<Rect>,
+    pub options: Vec<Rect>,
+    /// Option indices shown in `options` (parallel); used for labels and focus.
+    pub option_indices: Vec<usize>,
+    pub hint: Option<Rect>,
+    pub hint_lines: usize,
+    pub viewer_btn: Option<Rect>,
+    pub restore_btn: Option<Rect>,
+    pub apply_btn: Option<Rect>,
+}
+
+/// Raw settings reader. `text` is an Arc so repainting does not duplicate a possibly large
+/// sensitive file; the controller drops it as soon as the window closes.
+#[derive(Clone, Debug, Default)]
+pub struct SettingsReaderVm {
+    pub path: String,
+    pub text: std::sync::Arc<String>,
+    pub load_error: Option<String>,
+    /// Copy feedback failure for this open reader only; never contains file contents.
+    pub copy_error: Option<String>,
+    /// Native read-only multiline EDIT is showing this text in the running GUI. The Canvas
+    /// then leaves the text body blank and skips wrapping/line layout entirely; the native
+    /// control owns selection, Ctrl+C, the caret and scrolling. False in pure view tests and
+    /// as a fallback when no child window can be created.
+    pub native_text: bool,
+    /// Raw line count cached when opened, so repainting copy feedback never rescans a large file.
+    pub line_count: usize,
+    pub scroll: f32,
+    pub copied: bool,
+    pub hover: Option<Hit>,
+    pub pressed: Option<Hit>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SettingsReaderGeometry {
+    pub panel: Rect,
+    pub tile: Rect,
+    pub title_y: f32,
+    pub path_y: f32,
+    pub warning_box: Rect,
+    pub warning_y: f32,
+    pub view: Rect,
+    pub line_h: f32,
+    pub content_h: f32,
+    pub max_scroll: f32,
+    pub scroll: f32,
+    pub copy_btn: Rect,
+    pub copy_enabled: bool,
+    pub close_btn: Rect,
+    pub meta_y: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ToolsVm {
+    /// Registered tools. A single entry hides the rail and lets the detail use the whole surface.
+    pub catalog: Vec<ToolCatalogItemVm>,
+    /// Selected catalog index, clamped when a partially built VM carries a stale index.
+    pub selected: usize,
+    /// Detail state of the Claude Code installer.
+    pub phase: ToolsPhase,
+    /// Present in the production VM as the second registered tool. Old synthetic fixtures
+    /// that only exercise the installer leave this `None` and keep the full-width surface.
+    pub injector: Option<InjectorVm>,
+    /// Topmost read-only raw settings window, if open.
+    pub reader: Option<SettingsReaderVm>,
+    pub hover: Option<Hit>,
+    pub pressed: Option<Hit>,
+    /// Index into `ToolsGeometry::focus_targets`.
+    pub focus: Option<usize>,
+    pub spin_angle: f32,
+    pub copied: bool,
+}
+
+impl ToolsVm {
+    pub fn active_index(&self) -> usize {
+        if self.catalog.is_empty() { 0 } else { self.selected.min(self.catalog.len() - 1) }
+    }
+
+    pub fn active_tool(&self) -> Option<&ToolCatalogItemVm> {
+        self.catalog.get(self.active_index())
+    }
+}
+
+pub fn tools_status_label(phase: &ToolsPhase) -> &'static str {
+    match phase {
+        ToolsPhase::Scanning => t("tools.status.scanning"),
+        ToolsPhase::Unsupported => t("tools.status.unsupported"),
+        ToolsPhase::NotInstalled => t("tools.status.not_installed"),
+        ToolsPhase::Installing => t("tools.status.installing"),
+        ToolsPhase::Installed(v) if v.just_installed => t("tools.status.just_installed"),
+        ToolsPhase::Installed(_) => t("tools.status.installed"),
+        ToolsPhase::InstallFailed(_) => t("tools.status.failed"),
+        ToolsPhase::Broken(_) => t("tools.status.broken"),
+    }
+}
+
+/// Semantic tone shared by the header pill and the rail card's status dot.
+pub fn tools_phase_tone(phase: &ToolsPhase) -> Tone {
+    match phase {
+        ToolsPhase::Scanning | ToolsPhase::Installing => Tone::Info,
+        ToolsPhase::Installed(_) => Tone::Success,
+        ToolsPhase::InstallFailed(_) | ToolsPhase::Broken(_) => Tone::Warning,
+        ToolsPhase::NotInstalled | ToolsPhase::Unsupported => Tone::Neutral,
+    }
+}
+
+/// Rail summary: healthy installations add the detected version; every other state uses
+/// the same short label as the header pill.
+pub fn tools_summary_label(phase: &ToolsPhase) -> String {
+    if let ToolsPhase::Installed(inst) = phase {
+        let version = inst.version.trim();
+        if !version.is_empty() {
+            return tf("tools.item.installed", &[("version", version)]);
+        }
+    }
+    tools_status_label(phase).to_string()
+}
+
+fn tools_path_char_width(ch: char) -> f32 {
+    if ch == '\t' { 4.0 * 7.3 } else if (ch as u32) >= 0x2E80 { 12.2 } else if ch.is_control() { 0.0 } else { 7.3 }
+}
+
+/// Wrap a filesystem path for the mono 12 px path box. Separators stay attached to the
+/// segment before them, so a wrap lands after `\` or `/` instead of splitting a folder or
+/// package name (`claude-code`) mid-word. Segments longer than a whole line still hard-wrap
+/// by character. Pure and shared by layout and painting so the measured line count is exact.
+pub fn tools_path_wrap(path: &str, width: f32) -> Vec<String> {
+    let width = width.max(48.0);
+    let mut lines: Vec<String> = Vec::new();
+    for paragraph in path.split('\n') {
+        if paragraph.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        // Break opportunities follow a path separator (or whitespace); each token carries
+        // its own conservative width.
+        let mut tokens: Vec<(String, f32)> = Vec::new();
+        let mut token = String::new();
+        let mut token_w = 0.0f32;
+        for ch in paragraph.chars() {
+            token.push(ch);
+            token_w += tools_path_char_width(ch);
+            if matches!(ch, '\\' | '/' | ' ') {
+                tokens.push((std::mem::take(&mut token), token_w));
+                token_w = 0.0;
+            }
+        }
+        if !token.is_empty() {
+            tokens.push((token, token_w));
+        }
+        let mut line = String::new();
+        let mut line_w = 0.0f32;
+        for (token, token_w) in tokens {
+            if line_w + token_w <= width {
+                line.push_str(&token);
+                line_w += token_w;
+                continue;
+            }
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+                line_w = 0.0;
+            }
+            if token_w <= width {
+                line = token;
+                line_w = token_w;
+                continue;
+            }
+            // A single folder/package segment wider than the text column: fall back to
+            // character wrapping for that segment only.
+            for ch in token.chars() {
+                let cw = tools_path_char_width(ch);
+                if line_w + cw > width && !line.is_empty() {
+                    lines.push(std::mem::take(&mut line));
+                    line_w = 0.0;
+                }
+                line.push(ch);
+                line_w += cw;
+            }
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+    }
+    if lines.is_empty() { lines.push(String::new()); }
+    lines
+}
+
+/// Conservative wrapped-line count for a filesystem path drawn with the mono font at 12 px.
+pub fn tools_path_lines(path: &str, width: f32) -> usize {
+    tools_path_wrap(path, width).len()
+}
+
+/// Single-tool surface: wide enough to give the workspace room while leaving clear margins
+/// at the smallest supported window. The catalog rail only appears from the second tool on.
+pub const TOOLS_W: f32 = 800.0;
+pub const TOOLS_CATALOG_W: f32 = 968.0;
+/// Stable outer height; content settles inside the fixed workspace instead of resizing the
+/// dialog when the installer moves between scanning, installing and installed.
+pub const TOOLS_H: f32 = 680.0;
+/// Wide enough for the full English "Claude Code Installer" name at rail weight/size.
+pub const TOOLS_RAIL_W: f32 = 240.0;
+pub const TOOLS_RAIL_GAP: f32 = 20.0;
+pub const TOOLS_RAIL_ITEM_H: f32 = 68.0;
+pub const TOOLS_RAIL_ITEM_GAP: f32 = 8.0;
+pub const TOOLS_PATH_MAX_LINES: usize = 3;
+
+#[derive(Clone, Debug, Default)]
+pub struct ToolsGeometry {
+    pub panel: Rect,
+    pub icon: Rect,
+    pub title_y: f32,
+    pub close_btn: Rect,
+    pub close_enabled: bool,
+    /// Left-hand tool cards, present only when at least two tools are registered.
+    pub rail_title: Option<Rect>,
+    pub rail_items: Vec<Rect>,
+    /// Right-hand workspace (or the full surface while only one tool exists).
+    pub card: Rect,
+    pub tile: Rect,
+    pub name_y: f32,
+    pub tagline_y: f32,
+    pub status_pill: Rect,
+    pub divider_y: f32,
+
+    pub body: Option<Rect>,
+    pub detail: Option<Rect>,
+    pub info_box: Option<Rect>,
+    pub info_line1: Option<Rect>,
+    pub info_line2: Option<Rect>,
+
+    /// Installed metadata shares one baseline row: label, version value, right-aligned source.
+    pub version_label: Option<Rect>,
+    pub version_value: Option<Rect>,
+    pub source_label: Option<Rect>,
+    pub path_label: Option<Rect>,
+    pub path_box: Option<Rect>,
+    pub path_text: Option<Rect>,
+    pub copy_btn: Option<Rect>,
+    pub note: Option<Rect>,
+    pub note_lines: usize,
+
+    pub update_sep: Option<Rect>,
+    pub update_row: Option<Rect>,
+    pub update_detail: Option<Rect>,
+    pub update_detail_lines: usize,
+    pub refresh_btn: Option<Rect>,
+    /// Whether the refresh button can be clicked (false while a check is in flight).
+    pub refresh_enabled: bool,
+
+    pub primary_btn: Option<Rect>,
+    pub secondary_btn: Option<Rect>,
+    pub done_btn: Option<Rect>,
+    /// Present when the second tool (settings injector) is the active workspace.
+    pub injector: Option<InjectorGeometry>,
+}
+
+/// Closed, localized label for one preset value. The raw JSON string is always shown next
+/// to the friendly name so the user can verify exactly what will be written.
+pub fn injector_value_label(field: claude_switch::inject::InjectorField, value: &str) -> String {
+    use claude_switch::inject::InjectorField as F;
+    let key = match (field, value) {
+        (F::AutoCompactWindow, "200000") => "inject.value.200000",
+        (F::AutoCompactWindow, "400000") => "inject.value.400000",
+        (F::AutoCompactWindow, "600000") => "inject.value.600000",
+        (F::AutoCompactWindow, "800000") => "inject.value.800000",
+        (F::AutoCompactWindow, "1000000") => "inject.value.1000000",
+        (F::DisableArtifact, "1") => "inject.value.artifact1",
+        (F::DisableNonessentialTraffic, "1") => "inject.value.traffic1",
+        (F::DefaultMode, "default") => "inject.value.default",
+        (F::DefaultMode, "acceptEdits") => "inject.value.acceptedits",
+        (F::DefaultMode, "plan") => "inject.value.plan",
+        (F::DefaultMode, "auto") => "inject.value.auto",
+        (F::DefaultMode, "dontAsk") => "inject.value.dontask",
+        (F::DefaultMode, "bypassPermissions") => "inject.value.bypasspermissions",
+        _ => return value.to_string(),
+    };
+    t(key).to_string()
+}
+
+/// Label for the staged/current choice. Option 0 is always None: for an unowned field it
+/// means leave the file untouched; for an owned field it stages restoration of the saved
+/// original (which may itself be absence).
+pub fn injector_option_label(field: claude_switch::inject::InjectorField, option: Option<&str>, owned: bool) -> String {
+    match option {
+        Some(value) => injector_value_label(field, value),
+        None if owned => t("inject.option.restore").to_string(),
+        None if field == claude_switch::inject::InjectorField::DefaultMode => t("inject.option.none_mode").to_string(),
+        None => t("inject.option.none").to_string(),
+    }
+}
+
+fn tools_button_width(label: &str, icon: Option<f32>, pad: f32, font: f32, gap: f32, min: f32) -> f32 {
+    btn_width(label, icon, pad, font, gap).max(min)
+}
+
+impl ToolsGeometry {
+    /// Enabled controls in keyboard focus order. Disabled/hidden controls never appear.
+    pub fn focus_targets(&self, vm: &ToolsVm) -> Vec<(Hit, Rect)> {
+        let mut out = Vec::new();
+        // Rail cards lead the focus order so keyboard users can switch tools before acting.
+        if let Some(inj) = &self.injector {
+            // An open selector traps keyboard focus inside its option list.
+            if let (Some(row), Some(_panel)) = (vm.injector.as_ref().and_then(|i| i.open_row), inj.options_panel) {
+                if row < inj.rows.len() && !vm.reader.is_some() {
+                    for (k, option_index) in inj.option_indices.iter().enumerate() {
+                        if let Some(r) = inj.options.get(k) {
+                            out.push((Hit::ToolsInjectOption(row, *option_index), *r));
+                        }
+                    }
+                    return out;
+                }
+            }
+        }
+        for (i, r) in self.rail_items.iter().enumerate() {
+            out.push((Hit::ToolsItem(i), *r));
+        }
+        if let Some(inj) = &self.injector {
+            if vm.reader.is_none() {
+                for (i, r) in inj.rows.iter().enumerate() {
+                    out.push((Hit::ToolsInjectOpen(i), r.select));
+                }
+                if let Some(r) = inj.apply_btn {
+                    if vm.injector.as_ref().is_some_and(|v| v.can_apply) {
+                        out.push((Hit::ToolsInjectApply, r));
+                    }
+                }
+                if let Some(r) = inj.restore_btn {
+                    if vm.injector.as_ref().is_some_and(|v| v.can_restore_all) {
+                        out.push((Hit::ToolsInjectRestoreAll, r));
+                    }
+                }
+                if let Some(r) = inj.viewer_btn {
+                    out.push((Hit::ToolsInjectViewer, r));
+                }
+            }
+            return out;
+        }
+        if matches!(vm.phase, ToolsPhase::Installed(_)) {
+            if let Some(r) = self.copy_btn { out.push((Hit::ToolsCopyPath, r)); }
+            if self.refresh_enabled {
+                if let Some(r) = self.refresh_btn { out.push((Hit::ToolsRefresh, r)); }
+            }
+        }
+        if let Some(r) = self.primary_btn { out.push((Hit::ToolsPrimary, r)); }
+        if let Some(r) = self.secondary_btn { out.push((Hit::ToolsDone, r)); }
+        if let Some(r) = self.done_btn { out.push((Hit::ToolsDone, r)); }
+        out
+    }
+
+    pub fn focused_hit(&self, vm: &ToolsVm) -> Option<Hit> {
+        let targets = self.focus_targets(vm);
+        let i = vm.focus?.min(targets.len().saturating_sub(1));
+        targets.get(i).map(|(h, _)| *h)
+    }
+
+    pub fn hit(&self, x: f32, y: f32, vm: &ToolsVm) -> Option<Hit> {
+        if let Some(inj) = &self.injector {
+            if vm.reader.is_some() {
+                return None;
+            }
+            if vm.injector.as_ref().and_then(|i| i.open_row).is_some() {
+                if let Some((hit, _)) = self.focus_targets(vm).into_iter().find(|(_, r)| r.contains(x, y)) {
+                    return Some(hit);
+                }
+                return self.panel.contains(x, y).then_some(Hit::ToolsInjectDismiss);
+            }
+            if let Some((hit, _)) = self.focus_targets(vm).into_iter().find(|(_, r)| r.contains(x, y)) {
+                return Some(hit);
+            }
+            // The full status explanation is available on hover; it is not an action or a
+            // keyboard focus stop. Only the visible rows of this active injector qualify.
+            if self.panel.contains(x, y) {
+                if let Some(i) = inj.rows.iter().position(|r| r.status.contains(x, y)) {
+                    if i < vm.injector.as_ref().map_or(0, |v| v.rows.len()) {
+                        return Some(Hit::ToolsInjectInfo(i));
+                    }
+                }
+            }
+            // Disabled Apply/Restore still belong to the dialog visually but are inert.
+            if inj.apply_btn.is_some_and(|r| r.contains(x, y))
+                || inj.restore_btn.is_some_and(|r| r.contains(x, y))
+            {
+                return None;
+            }
+            if !self.panel.contains(x, y) {
+                return None;
+            }
+            if self.close_enabled && self.close_btn.contains(x, y) {
+                return Some(Hit::ToolsClose);
+            }
+            return None;
+        }
+        if !self.panel.contains(x, y) {
+            return None;
+        }
+        if self.close_enabled && self.close_btn.contains(x, y) {
+            return Some(Hit::ToolsClose);
+        }
+        self.focus_targets(vm)
+            .into_iter()
+            .find_map(|(hit, r)| r.contains(x, y).then_some(hit))
+    }
+}
+
+fn tools_update_detail(update: &ToolsUpdateVm, installed: &str) -> String {
+    match update {
+        ToolsUpdateVm::Checking => t("tools.update.detail.checking").to_string(),
+        ToolsUpdateVm::UpToDate { .. } => tf("tools.update.detail.up_to_date", &[("version", installed)]),
+        ToolsUpdateVm::Available { .. } => tf("tools.update.detail.available", &[("version", installed)]),
+        ToolsUpdateVm::Unknown { detail } => detail.clone(),
+    }
+}
+
+/// Centred tool workspace. One registered tool hides the navigation rail and uses the whole
+/// width; from the second tool on, compact cards stack down a left rail beside the selected
+/// tool's detail. The outer height is constant for a given window so state changes never make
+/// the dialog jump. All coordinates are logical pixels shared by painting and hit testing.
+pub fn tools_layout(width: f32, height: f32, vm: &ToolsVm) -> ToolsGeometry {
+    let show_rail = vm.catalog.len() > 1;
+    let preferred_w = if show_rail { TOOLS_CATALOG_W } else { TOOLS_W };
+    let w = preferred_w.min((width - 32.0).max(300.0));
+    let h = TOOLS_H.min((height - 24.0).max(280.0));
+    let x = ((width - w) / 2.0).round();
+    let y = ((height - h) / 2.0).round().max(8.0);
+    let pad = space::S24;
+    let inner_x = x + pad;
+    let inner_w = w - pad * 2.0;
+
+    let mut g = ToolsGeometry::default();
+    g.panel = Rect::new(x, y, w, h);
+    let title_y = y + pad + 1.0;
+    g.icon = Rect::new(inner_x, title_y, 22.0, 24.0);
+    g.title_y = title_y;
+    g.close_btn = Rect::new(x + w - pad - 8.0 - 32.0, y + pad - 4.0, 32.0, 32.0);
+    g.close_enabled = !matches!(vm.phase, ToolsPhase::Scanning | ToolsPhase::Installing);
+
+    let footer_h = control::BUTTON_PRIMARY;
+    let footer_y = y + h - 16.0 - footer_h;
+    let card_y = y + 68.0;
+    let card_bottom = footer_y - 16.0;
+    let card_x = inner_x + if show_rail { TOOLS_RAIL_W + TOOLS_RAIL_GAP } else { 0.0 };
+    let card_w = inner_x + inner_w - card_x;
+    g.card = Rect::new(card_x, card_y, card_w, (card_bottom - card_y).max(120.0));
+
+    if show_rail {
+        g.rail_title = Some(Rect::new(inner_x + 4.0, card_y + 2.0, TOOLS_RAIL_W - 8.0, 18.0));
+        let mut top = card_y + 30.0;
+        for _ in &vm.catalog {
+            let r = Rect::new(inner_x, top, TOOLS_RAIL_W, TOOLS_RAIL_ITEM_H);
+            if r.bottom() > card_bottom + 0.01 {
+                break;
+            }
+            g.rail_items.push(r);
+            top += TOOLS_RAIL_ITEM_H + TOOLS_RAIL_ITEM_GAP;
+        }
+    }
+
+    let cx = card_x + 24.0;
+    let cw = card_w - 48.0;
+    if let Some(inj) = vm.injector.as_ref().filter(|_| vm.injector.is_some() && vm.selected == 1) {
+        g.close_enabled = true;
+        g.tile = Rect::new(cx, card_y + 24.0, 48.0, 48.0);
+        g.name_y = card_y + 22.0;
+        g.tagline_y = card_y + 48.0;
+        let pill_label = &inj.summary;
+        let pill_w = tools_button_width(pill_label, None, 12.0, 12.5, 0.0, 66.0);
+        // Measure with the actual translator width estimate (Chinese summary is wider).
+        let pill_w = pill_w.max(est_width(pill_label, 12.5).ceil() + 26.0);
+        g.status_pill = Rect::new(card_x + card_w - 24.0 - pill_w, g.tile.cy() - 12.0, pill_w, 24.0);
+        g.divider_y = card_y + 96.0;
+        // The injector owns the whole workspace card, including its actions. Its card runs to
+        // the bottom of the dialog; no installer-style global footer is rendered for it.
+        g.card.h = (y + h - 20.0 - g.card.y).max(120.0);
+
+        let mut ig = InjectorGeometry::default();
+        let row_h = 72.0f32;
+        let gap = 6.0f32;
+        // Wide enough for the longest closed label in English and Chinese (including the raw
+        // bypassPermissions mapping and its high-risk wording).
+        let control_w = 300.0f32;
+        let mut top = g.divider_y + 14.0;
+        for (i, row) in inj.rows.iter().enumerate() {
+            let r = Rect::new(cx, top, cw, row_h);
+            let select = Rect::new(r.right() - 10.0 - control_w, r.y + 6.0, control_w, 32.0);
+            let left_x = r.x + 12.0;
+            let left_w = (select.x - 10.0 - left_x).max(80.0);
+            ig.rows.push(InjectorRowGeometry {
+                row: r,
+                title: Rect::new(left_x, r.y + 5.0, left_w, 21.0),
+                raw_path: Rect::new(left_x, r.y + 31.0, left_w, 17.0),
+                select,
+                // The ownership / conflict line has its own full-width lane beneath both
+                // columns, so even verbose translations are rarely shortened.
+                status: Rect::new(r.x + 12.0, r.y + 50.0, cw - 24.0, 18.0),
+            });
+            // The open selector belongs to one row only.
+            if inj.open_row == Some(i) {
+                let count = 1 + row.field.allowed().len();
+                // Compact 25 px rows keep even the seven-value permission menu inside the
+                // workspace card below its control, clear of both header and footer actions.
+                let option_h = 25.0;
+                let list_pad = 3.0;
+                let list_h = count as f32 * option_h + list_pad * 2.0;
+                // Prefer opening below, but never sprawl across the action footer: flip above the
+                // control when the list would leave the workspace card. The popup is free to
+                // overlay neighbouring rows (standard dropdown behaviour), not chrome actions.
+                let below = select.bottom() + 4.0;
+                let oy = if below + list_h <= g.card.bottom() - 8.0 {
+                    below
+                } else {
+                    (select.y - 4.0 - list_h).max(g.card.y + 8.0)
+                };
+                let panel = Rect::new(select.x, oy, select.w, list_h);
+                ig.options_panel = Some(panel);
+                for k in 0..count {
+                    ig.option_indices.push(k);
+                    ig.options.push(Rect::new(panel.x + 4.0, panel.y + list_pad + k as f32 * option_h, panel.w - 8.0, option_h));
+                }
+            }
+            top += row_h + gap;
+        }
+        let rows_bottom = ig.rows.last().map(|r| r.row.bottom()).unwrap_or(g.divider_y + 14.0);
+        let hint_top = rows_bottom + 12.0;
+        let hint_w = cw - 4.0;
+        let hint_lines = est_lines(&inj.message, hint_w, 12.0).clamp(1, 3);
+        let hint_h = hint_lines as f32 * 18.0;
+        let available = (g.card.bottom() - 8.0 - hint_top).max(hint_h);
+        ig.hint = Some(Rect::new(cx + 2.0, hint_top, hint_w, hint_h.min(available)));
+        ig.hint_lines = hint_lines;
+
+        // Actions sit inside the injector workspace on their own bottom-aligned bar: the
+        // read-only viewer stays left, while restore/apply refer only to injector records.
+        // The installer branch below keeps its own separate footer.
+        let action_y = g.card.bottom() - 16.0 - footer_h;
+        let mut right = g.card.right() - 24.0;
+        let apply_w = tools_button_width(t("inject.action.apply"), None, 18.0, 14.0, 8.0, 118.0);
+        ig.apply_btn = Some(Rect::new(right - apply_w, action_y, apply_w, footer_h));
+        right -= apply_w + 8.0;
+        if inj.has_owned {
+            let restore_w = tools_button_width(t("inject.action.restore"), None, 16.0, 14.0, 8.0, 104.0);
+            ig.restore_btn = Some(Rect::new(right - restore_w, action_y, restore_w, footer_h));
+        }
+        // The viewer label carries a 16 px lock at a 7 px gap, exactly as drawn below. Account
+        // for both in the hit rectangle/width: the Chinese label plus icon is wider than the
+        // English estimate would suggest at 125% DPI.
+        let viewer_w = tools_button_width(t("inject.action.viewer"), Some(16.0), 14.0, 13.5, 7.0, 132.0);
+        ig.viewer_btn = Some(Rect::new(cx, action_y, viewer_w, footer_h));
+        g.injector = Some(ig);
+        return g;
+    }
+
+    g.tile = Rect::new(cx, card_y + 24.0, 48.0, 48.0);
+    g.name_y = card_y + 22.0;
+    g.tagline_y = card_y + 48.0;
+    let pill_label = tools_status_label(&vm.phase);
+    let pill_w = tools_button_width(pill_label, None, 12.0, 12.5, 0.0, 66.0);
+    g.status_pill = Rect::new(card_x + card_w - 24.0 - pill_w, g.tile.cy() - 12.0, pill_w, 24.0);
+    g.divider_y = card_y + 96.0;
+    let content_top = g.divider_y + 24.0;
+
+    let mut footer: Vec<(&'static str, bool)> = Vec::new(); // (label, is_primary_action)
+    // Short non-installed states centre their block in the space under the divider; `Some`
+    // carries the natural bottom edge before centring.
+    let mut centered_last: Option<f32> = None;
+
+    match &vm.phase {
+        ToolsPhase::Scanning => {
+            let text = t("tools.scanning.body");
+            let lines = est_lines(text, cw, 13.5).clamp(1, 4);
+            let r = Rect::new(cx, content_top, cw, lines as f32 * 21.0);
+            g.body = Some(r);
+            centered_last = Some(r.bottom());
+        }
+        ToolsPhase::Unsupported => {
+            let text = t("tools.unsupported.body");
+            let lines = est_lines(text, cw, 13.5).clamp(1, 4);
+            let r = Rect::new(cx, content_top, cw, lines as f32 * 21.0);
+            g.body = Some(r);
+            centered_last = Some(r.bottom());
+            footer.push((t("tools.done"), false));
+        }
+        ToolsPhase::NotInstalled => {
+            let text = t("tools.not_installed.body");
+            let lines = est_lines(text, cw, 13.5).clamp(1, 4);
+            let body = Rect::new(cx, content_top, cw, lines as f32 * 21.0);
+            g.body = Some(body);
+            let info_top = body.bottom() + 18.0;
+            let info_w = cw - 32.0;
+            let line1 = t("tools.not_installed.info_source");
+            let line2 = t("tools.not_installed.info_location");
+            let n1 = est_lines(line1, info_w, 12.5).clamp(1, 2);
+            let n2 = est_lines(line2, info_w, 12.5).clamp(1, 3);
+            let info_h = 16.0 + n1 as f32 * 18.0 + 6.0 + n2 as f32 * 18.0 + 16.0;
+            let ib = Rect::new(cx, info_top, cw, info_h);
+            g.info_box = Some(ib);
+            g.info_line1 = Some(Rect::new(ib.x + 16.0, ib.y + 16.0, info_w, n1 as f32 * 18.0));
+            g.info_line2 = Some(Rect::new(ib.x + 16.0, ib.y + 16.0 + n1 as f32 * 18.0 + 6.0, info_w, n2 as f32 * 18.0));
+            centered_last = Some(ib.bottom());
+            footer.push((t("tools.close"), false));
+            footer.push((t("tools.install.button"), true));
+        }
+        ToolsPhase::Installing => {
+            let title = t("tools.installing.title");
+            let tlines = est_lines(title, cw, 14.0).clamp(1, 2);
+            let body = Rect::new(cx, content_top, cw, tlines as f32 * 22.0);
+            g.body = Some(body);
+            let detail = format!("{}\n{}", t("tools.installing.body"), t("tools.installing.no_cancel"));
+            let dlines = est_lines(&detail, cw, 12.5).clamp(2, 5);
+            let detail = Rect::new(cx, body.bottom() + 9.0, cw, dlines as f32 * 19.0);
+            g.detail = Some(detail);
+            centered_last = Some(detail.bottom());
+        }
+        ToolsPhase::InstallFailed(f) | ToolsPhase::Broken(f) => {
+            let lines = est_lines(&f.message, cw, 13.5).clamp(1, 4);
+            let body = Rect::new(cx, content_top, cw, lines as f32 * 21.0);
+            g.body = Some(body);
+            let mut last = body.bottom();
+            if let Some(path) = f.binary_path.as_deref() {
+                let top = last + 14.0;
+                // Broken existing installs show the actual binary path in a quiet mono box.
+                let lines = tools_path_lines(path, cw - 32.0).clamp(1, TOOLS_PATH_MAX_LINES);
+                let ib = Rect::new(cx, top, cw, lines as f32 * 18.0 + 28.0);
+                g.info_box = Some(ib);
+                g.info_line1 = Some(Rect::new(ib.x + 16.0, ib.y + 14.0, cw - 32.0, lines as f32 * 18.0));
+                last = ib.bottom();
+            }
+            centered_last = Some(last);
+            if f.retryable {
+                footer.push((t("tools.close"), false));
+                footer.push((t("tools.retry.button"), true));
+            } else {
+                footer.push((t("tools.done"), false));
+            }
+        }
+        ToolsPhase::Installed(inst) => {
+            // One metadata row: label, strong mono version, provenance aligned to the right.
+            let row_y = g.divider_y + 22.0;
+            let row_h = 30.0;
+            let label = t("tools.version.label");
+            let label_w = est_width(label, 12.0).ceil() + 2.0;
+            g.version_label = Some(Rect::new(cx, row_y, label_w, row_h));
+            let source = tf("tools.source_label", &[("source", &inst.source_label)]);
+            let source_w = (est_width(&source, 12.0).ceil() + 8.0).max(64.0).min(cw);
+            let source_x = (cx + cw - source_w).max(cx);
+            g.source_label = Some(Rect::new(source_x, row_y, source_w, row_h));
+            let value_x = cx + label_w + 12.0;
+            let value_w = (source_x - 16.0 - value_x).max(48.0);
+            g.version_value = Some(Rect::new(value_x, row_y, value_w, row_h));
+
+            g.path_label = Some(Rect::new(cx, row_y + row_h + 18.0, cw, 18.0));
+            let copy_label = if vm.copied { t("tools.path.copied") } else { t("tools.path.copy") };
+            let copy_label_alt = if vm.copied { t("tools.path.copy") } else { t("tools.path.copied") };
+            // Width is independent of the transient copied label, so the path never reflows on click.
+            let copy_w = tools_button_width(copy_label, Some(16.0), 12.0, 13.0, 6.0, 82.0)
+                .max(tools_button_width(copy_label_alt, Some(16.0), 12.0, 13.0, 6.0, 82.0));
+            let path_text_w = (cw - 38.0 - copy_w).max(80.0);
+            let plines = tools_path_lines(&inst.binary_path, path_text_w).clamp(1, TOOLS_PATH_MAX_LINES);
+            let box_top = g.path_label.unwrap().bottom() + 8.0;
+            let box_h = (plines as f32 * 18.0 + 24.0).max(48.0);
+            let pb = Rect::new(cx, box_top, cw, box_h);
+            g.path_box = Some(pb);
+            g.copy_btn = Some(Rect::new(pb.right() - 12.0 - copy_w, pb.y + (pb.h - control::BUTTON_COMPACT) / 2.0, copy_w, control::BUTTON_COMPACT));
+            let text_h = plines as f32 * 18.0;
+            g.path_text = Some(Rect::new(pb.x + 16.0, pb.y + (pb.h - text_h) / 2.0, path_text_w, text_h));
+            let mut cursor = pb.bottom();
+            if let Some((note, _)) = &inst.note {
+                let nlines = est_lines(note, cw - 24.0, 12.0).clamp(1, 3);
+                let nr = Rect::new(cx, cursor + 10.0, cw, nlines as f32 * 18.0);
+                g.note = Some(nr);
+                g.note_lines = nlines;
+                cursor = nr.bottom();
+            }
+
+            // The update check is the workspace's lower status band. It stays at a stable
+            // distance from the card bottom; wrapped notes may push it down, never outside.
+            let refresh_label = t("tools.update.recheck");
+            let refresh_w = tools_button_width(refresh_label, Some(15.0), 12.0, 13.0, 6.0, 88.0);
+            let detail = tools_update_detail(&inst.update, &inst.version);
+            let detail_w = (cw - 27.0).max(80.0);
+            let dlines = est_lines(&detail, detail_w, 12.5).clamp(1, 3);
+            let update_block_h = 16.0 + 27.0 + dlines as f32 * 19.0;
+            let sep_y = (cursor + 16.0).max(g.card.bottom() - 22.0 - update_block_h);
+            g.update_sep = Some(Rect::new(cx, sep_y, cw, 1.0));
+            let row_top = sep_y + 16.0;
+            let rb = Rect::new(cx + cw - refresh_w, row_top - 4.0, refresh_w, control::BUTTON_COMPACT);
+            g.refresh_btn = Some(rb);
+            g.refresh_enabled = !matches!(inst.update, ToolsUpdateVm::Checking);
+            g.update_row = Some(Rect::new(cx + 27.0, row_top, (cw - 27.0 - refresh_w - 10.0).max(80.0), 24.0));
+            g.update_detail = Some(Rect::new(cx + 27.0, row_top + 27.0, detail_w, dlines as f32 * 19.0));
+            g.update_detail_lines = dlines;
+            if inst.path_repair {
+                footer.push((t("tools.close"), false));
+                footer.push((t("tools.path.add"), true));
+            } else {
+                footer.push((t("tools.done"), false));
+            }
+        }
+    }
+
+    if let Some(last) = centered_last {
+        let area_top = g.divider_y + 1.0;
+        let area_bottom = g.card.bottom();
+        let block_h = (last - content_top).max(0.0);
+        let dy = ((area_bottom - area_top - block_h) / 2.0).max(0.0) - (content_top - area_top);
+        if dy > 0.0 {
+            for r in [&mut g.body, &mut g.detail, &mut g.info_box, &mut g.info_line1, &mut g.info_line2] {
+                if let Some(rect) = r.as_mut() { rect.y += dy; }
+            }
+        }
+    }
+
+    // Footer: Done is the primary action when no install/retry is offered; otherwise the
+    // primary install/retry sits at the far right with a quiet Close to its left.
+    let has_primary_action = footer.iter().any(|(_, p)| *p);
+    let mut right = inner_x + inner_w;
+    if has_primary_action {
+        // footer is [secondary, primary]; the primary action is placed first (rightmost).
+        let primary_label = footer.last().map(|x| x.0).unwrap_or("");
+        let pw = tools_button_width(primary_label, None, 20.0, 14.0, 8.0, 132.0);
+        let pr = Rect::new(right - pw, footer_y, pw, footer_h);
+        g.primary_btn = Some(pr);
+        right = pr.x - space::S8;
+        let sec_label = footer.first().map(|x| x.0).unwrap_or("");
+        let sw = tools_button_width(sec_label, None, 16.0, 14.0, 8.0, 76.0);
+        g.secondary_btn = Some(Rect::new(right - sw, footer_y, sw, footer_h));
+    } else if let Some((label, _)) = footer.first() {
+        let dw = tools_button_width(label, None, 16.0, 14.0, 8.0, 86.0);
+        g.done_btn = Some(Rect::new(right - dw, footer_y, dw, footer_h));
+    }
+    g
+}
+
+pub const READER_W: f32 = 840.0;
+pub const READER_H: f32 = 640.0;
+pub const READER_LINE_H: f32 = 20.0;
+
+/// Dedicated read-only raw settings window geometry. Copy all and X are the only painted
+/// buttons. In the running GUI the text viewport hosts a native read-only EDIT (selection,
+/// Ctrl+C and scrolling are its built-ins); the Canvas fallback and pure geometry tests use
+/// the scroll fields below.
+pub fn settings_reader_layout(width: f32, height: f32, vm: &SettingsReaderVm) -> SettingsReaderGeometry {
+    let w = READER_W.min((width - 48.0).max(320.0));
+    let h = READER_H.min((height - 40.0).max(280.0));
+    let x = ((width - w) / 2.0).round();
+    let y = ((height - h) / 2.0).round().max(8.0);
+    let pad = space::S24;
+    let inner_x = x + pad;
+    let inner_w = w - pad * 2.0;
+    let tile = Rect::new(inner_x, y + 24.0, 44.0, 44.0);
+    let title_y = y + 20.0;
+    let path_y = y + 48.0;
+    let warning_box = Rect::new(inner_x, y + 78.0, inner_w, 32.0);
+    let footer_y = y + h - 16.0 - control::BUTTON_PRIMARY;
+    let view = Rect::new(inner_x, warning_box.bottom() + 14.0, inner_w, (footer_y - 14.0 - (warning_box.bottom() + 14.0)).max(48.0));
+    let content_h = if vm.native_text {
+        // Native EDIT owns the visible line layout and scrollbar. Never wrap or measure the
+        // raw body on the UI thread for layout once it is displayed by that control.
+        0.0
+    } else if vm.load_error.is_some() {
+        0.0
+    } else if vm.text.is_empty() {
+        READER_LINE_H + 24.0
+    } else {
+        raw_visual_lines(&vm.text, (view.w - 32.0).max(40.0)) as f32 * READER_LINE_H + 24.0
+    };
+    let max_scroll = (content_h - view.h).max(0.0);
+    let copy_label = if vm.copied { t("reader.copied") } else { t("reader.copy") };
+    let copy_w = tools_button_width(copy_label, Some(16.0), 16.0, 14.0, 7.0, 112.0)
+        .max(tools_button_width(t("reader.copy"), Some(16.0), 16.0, 14.0, 7.0, 112.0));
+    let copy_btn = Rect::new(inner_x + inner_w - copy_w, footer_y, copy_w, control::BUTTON_PRIMARY);
+    let close_btn = Rect::new(x + w - pad - 10.0 - 32.0, y + 20.0, 32.0, 32.0);
+    SettingsReaderGeometry {
+        panel: Rect::new(x, y, w, h),
+        tile,
+        title_y,
+        path_y,
+        warning_box,
+        warning_y: warning_box.cy() - 9.0,
+        view,
+        line_h: READER_LINE_H,
+        content_h,
+        max_scroll,
+        scroll: vm.scroll.clamp(0.0, max_scroll),
+        copy_btn,
+        copy_enabled: vm.load_error.is_none() && !vm.text.is_empty(),
+        close_btn,
+        meta_y: footer_y + control::BUTTON_PRIMARY / 2.0 - 9.0,
+    }
+}
+
+impl SettingsReaderGeometry {
+    pub fn hit(&self, x: f32, y: f32, _vm: &SettingsReaderVm) -> Option<Hit> {
+        if !self.panel.contains(x, y) {
+            return None;
+        }
+        if self.close_btn.contains(x, y) {
+            return Some(Hit::ReaderClose);
+        }
+        if self.copy_enabled && self.copy_btn.contains(x, y) {
+            return Some(Hit::ReaderCopyAll);
+        }
+        None
+    }
+
+    pub fn focused_hit(&self, vm: &SettingsReaderVm, focus: usize) -> Hit {
+        let targets = self.focus_targets(vm);
+        targets.get(focus % targets.len().max(1)).copied().unwrap_or(Hit::ReaderClose)
+    }
+
+    pub fn focus_targets(&self, _vm: &SettingsReaderVm) -> Vec<Hit> {
+        let mut out = Vec::new();
+        if self.copy_enabled {
+            out.push(Hit::ReaderCopyAll);
+        }
+        out.push(Hit::ReaderClose);
+        out
     }
 }
 
@@ -3523,8 +4488,14 @@ mod tests {
             let title = t("main.title");
             let min_x = g.wb_head.x + control::WORKBENCH_INSET + est_width(title, WORKBENCH_TITLE_PX);
             assert!(g.settings_btn.x >= min_x, "settings must follow the title at width {w}");
-            assert!(g.settings_btn.right() + space::S8 <= g.add_btn.x + 0.01);
-            assert!((g.settings_btn.y - g.add_btn.y).abs() < 0.01 && (g.settings_btn.h - g.add_btn.h).abs() < 0.01);
+            assert!((g.tools_btn.x - g.settings_btn.right() - space::S8).abs() < 0.01, "Tools sits immediately right of Settings at width {w}");
+            assert!(g.tools_btn.right() + space::S8 <= g.add_btn.x + 0.01, "Tools never collides with Add provider at width {w}");
+            assert!(g.tools_btn.w >= t("btn.tools").len() as f32 * 4.0, "Tools capsule reserves room for its label");
+            assert!((g.tools_btn.y - g.add_btn.y).abs() < 0.01 && (g.tools_btn.h - g.add_btn.h).abs() < 0.01);
+            assert_eq!(g.hit(g.tools_btn.cx(), g.tools_btn.cy(), &vm), Some(Hit::Tools));
+            let mut locked = vm.clone();
+            locked.enabled.tools = false;
+            assert_eq!(g.hit(g.tools_btn.cx(), g.tools_btn.cy(), &locked), None, "Tools cannot be opened while unavailable");
             assert_eq!(g.hit(g.settings_btn.cx(), g.settings_btn.cy(), &vm), Some(Hit::Settings));
             // Deck has only Undo and Apply; the old Test slot is gone.
             assert!((g.apply_btn.x - g.undo_btn.right() - space::S6).abs() < 0.01);
@@ -3532,6 +4503,333 @@ mod tests {
             assert_eq!(g.hit(g.undo_btn.cx(), g.undo_btn.cy(), &vm), Some(Hit::Undo));
             assert_eq!(g.hit(g.apply_btn.cx(), g.apply_btn.cy(), &vm), Some(Hit::Apply));
         }
+    }
+
+    fn sample_tools_installed() -> ToolsInstalledVm {
+        ToolsInstalledVm {
+            version: "2.1.353".into(),
+            binary_path: r"C:\Users\admin\.local\bin\claude.exe".into(),
+            source_label: t("tools.source.native").into(),
+            update: ToolsUpdateVm::UpToDate { latest: "2.1.353".into() },
+            note: None,
+            just_installed: false,
+            path_repair: false,
+        }
+    }
+
+    /// Synthetic catalog entries exercise the rail layout before a second real tool exists.
+    fn sample_tools_catalog() -> Vec<ToolCatalogItemVm> {
+        vec![
+            ToolCatalogItemVm { name: t("tools.name").into(), tagline: t("tools.tagline").into(), summary: t("tools.item.installed").replace("{version}", "2.1.353"), tone: Tone::Success },
+            ToolCatalogItemVm { name: "Second tool".into(), tagline: "A second workspace".into(), summary: t("tools.status.not_installed").into(), tone: Tone::Neutral },
+            ToolCatalogItemVm { name: "Third tool".into(), tagline: "A third workspace".into(), summary: t("tools.status.scanning").into(), tone: Tone::Info },
+            ToolCatalogItemVm { name: "Fourth tool".into(), tagline: "A fourth workspace".into(), summary: t("tools.status.failed").into(), tone: Tone::Warning },
+        ]
+    }
+
+    #[test]
+    fn tools_button_stays_between_settings_and_add_in_both_languages() {
+        use claude_switch::i18n::Lang;
+        for lang in [Lang::En, Lang::ZhCn] {
+            i18n::with_lang(lang, || {
+                for w in [1000.0f32, 1252.0, 1920.0] {
+                    let vm = sample_main_vm();
+                    let g = MainGeometry::new(w, 900.0, &vm, 0.0);
+                    let title = t("main.title");
+                    let min_x = g.wb_head.x + control::WORKBENCH_INSET + est_width(title, WORKBENCH_TITLE_PX);
+                    assert!(g.settings_btn.x >= min_x, "{lang:?} {w}: settings follows title");
+                    assert!((g.tools_btn.x - g.settings_btn.right() - space::S8).abs() < 0.01, "{lang:?} {w}: adjacent Tools");
+                    assert!(g.tools_btn.right() + space::S8 <= g.add_btn.x + 0.01, "{lang:?} {w}: Tools clears Add provider");
+                    assert_eq!(g.tools_btn.y, g.settings_btn.y);
+                    assert_eq!(g.tools_btn.h, g.settings_btn.h);
+                    assert_eq!(g.hit(g.tools_btn.cx(), g.tools_btn.cy(), &vm), Some(Hit::Tools));
+                    assert_eq!(g.focus_rect(Focus::Tools, &vm), Some(g.tools_btn));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn tools_panel_states_fit_supported_windows_and_every_control_is_reachable() {
+        use claude_switch::i18n::Lang;
+        for lang in [Lang::En, Lang::ZhCn] {
+            i18n::with_lang(lang, || {
+                let installed = sample_tools_installed();
+                let mut available = installed.clone();
+                available.update = ToolsUpdateVm::Available { latest: "2.2.0".into() };
+                let mut checking = installed.clone();
+                checking.update = ToolsUpdateVm::Checking;
+                let mut unknown = installed.clone();
+                unknown.update = ToolsUpdateVm::Unknown { detail: t("tools.update.reason.network").into() };
+                let mut fresh = installed.clone();
+                fresh.just_installed = true;
+                fresh.note = Some((t("tools.note.install_complete_path").into(), Tone::Success));
+                let mut missing_path = installed.clone();
+                missing_path.path_repair = true;
+                missing_path.note = Some((t("tools.note.path_missing").into(), Tone::Warning));
+                let mut long_path = installed.clone();
+                long_path.binary_path = format!(r"C:\Users\测试用户\一个很长的目录名称\另一个用于验证换行与布局的目录\{}\node_modules\@anthropic-ai\claude-code\bin\claude.exe", "very-long-segment-".repeat(8));
+                let mut multiple = installed.clone();
+                multiple.note = Some((t("tools.note.multiple").into(), Tone::Info));
+
+                let phases = vec![
+                    ToolsPhase::Scanning,
+                    ToolsPhase::Unsupported,
+                    ToolsPhase::NotInstalled,
+                    ToolsPhase::Installing,
+                    ToolsPhase::Installed(installed.clone()),
+                    ToolsPhase::Installed(available),
+                    ToolsPhase::Installed(checking),
+                    ToolsPhase::Installed(unknown),
+                    ToolsPhase::Installed(fresh),
+                    ToolsPhase::Installed(missing_path),
+                    ToolsPhase::Installed(long_path),
+                    ToolsPhase::Installed(multiple),
+                    ToolsPhase::InstallFailed(ToolsFailureVm { message: t("tools.error.path_update").into(), binary_path: None, retryable: true }),
+                    ToolsPhase::InstallFailed(ToolsFailureVm { message: t("tools.error.scan_failed").into(), binary_path: None, retryable: false }),
+                    ToolsPhase::Broken(ToolsFailureVm { message: t("tools.error.broken").into(), binary_path: Some(r"C:\Users\alice\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe".into()), retryable: false }),
+                    ToolsPhase::Broken(ToolsFailureVm { message: t("tools.error.broken_native").into(), binary_path: Some(r"C:\Users\alice\.local\bin\claude.exe".into()), retryable: true }),
+                ];
+                for (w, h) in [(1000.0f32, 720.0f32), (1252.0, 920.0), (1920.0, 1040.0)] {
+                    for phase in &phases {
+                        let name = format!("{lang:?} {w}x{h} {phase:?}");
+                        let mut vm = ToolsVm { phase: phase.clone(), ..Default::default() };
+                        let g = tools_layout(w, h, &vm);
+                        let p = g.panel;
+                        assert!(p.x >= 0.0 && p.right() <= w + 0.01 && p.y >= 8.0 && p.bottom() <= h - 8.0 + 0.01, "{name}: panel {p:?}");
+                        for r in [g.icon, g.close_btn, g.tile, g.status_pill, g.card] {
+                            assert!(r.x >= p.x && r.right() <= p.right() + 0.01 && r.y >= p.y && r.bottom() <= p.bottom() + 0.01, "{name}: {r:?} outside {p:?}");
+                        }
+                        assert!(g.status_pill.x >= g.tile.right() + 14.0 + 80.0 + 12.0, "{name}: header labels need room beside the tile and status pill");
+                        assert!(g.status_pill.right() <= g.card.right() - 24.0 + 0.01);
+                        assert_eq!((p.w, p.h), (TOOLS_W, TOOLS_H), "{name}: single tool keeps one stable surface size");
+                        assert!(g.rail_items.is_empty() && g.rail_title.is_none(), "{name}: rail stays hidden for one tool");
+                        // Every content rectangle stays inside the workspace card, including
+                        // wrapped notes, long paths and multi-line update explanations.
+                        for r in [
+                            g.body, g.detail, g.info_box, g.info_line1, g.info_line2,
+                            g.version_label, g.version_value, g.source_label, g.path_label,
+                            g.path_box, g.path_text, g.copy_btn, g.note,
+                            g.update_sep, g.update_row, g.update_detail, g.refresh_btn,
+                        ].into_iter().flatten() {
+                            assert!(r.x >= g.card.x && r.right() <= g.card.right() + 0.01, "{name}: content {r:?} leaves card horizontally");
+                            assert!(r.bottom() <= g.card.bottom() + 0.01, "{name}: content {r:?} spills past card bottom {:?}", g.card);
+                            assert!(r.y >= g.card.y && r.bottom() <= g.card.bottom() + 0.01, "{name}: content {r:?} outside card vertically");
+                        }
+                        let targets = g.focus_targets(&vm);
+                        let interactive = g.primary_btn.is_some() || g.secondary_btn.is_some() || g.done_btn.is_some() || matches!(phase, ToolsPhase::Installed(_));
+                        assert_eq!(!targets.is_empty(), interactive, "{name}: interactive controls match focus targets");
+                        for (hit, r) in &targets {
+                            assert!(r.x >= p.x && r.right() <= p.right() + 0.01 && r.y > g.card.y && r.bottom() <= p.bottom() - 8.0, "{name}: {hit:?} {r:?} outside {p:?}");
+                            let footer_action = matches!(hit, Hit::ToolsPrimary | Hit::ToolsDone);
+                            assert!(!footer_action || r.y > g.card.bottom(), "{name}: footer action {hit:?} must sit below the card");
+                            assert!(footer_action || r.bottom() <= g.card.bottom() + 0.01, "{name}: inline action {hit:?} must sit inside the card");
+                            assert_eq!(g.hit(r.cx(), r.cy(), &vm), Some(*hit), "{name}: hit {hit:?}");
+                        }
+                        // Distinct targets never overlap, including the two footer actions.
+                        for (i, (_, a)) in targets.iter().enumerate() {
+                            for (_, b) in targets.iter().skip(i + 1) {
+                                assert!(!(a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()), "{name}: overlapping {a:?} {b:?}");
+                            }
+                        }
+                        if let Some(r) = g.copy_btn {
+                            assert_eq!(g.hit(r.cx(), r.cy(), &vm), Some(Hit::ToolsCopyPath), "{name}: copy path");
+                            assert!(r.right() <= g.path_box.unwrap().right(), "{name}: copy stays inside path box");
+                        }
+                        assert_eq!(g.hit(g.close_btn.cx(), g.close_btn.cy(), &vm), g.close_enabled.then_some(Hit::ToolsClose), "{name}: close state");
+                        // A forced focus index beyond the live targets resolves through the shared clamp.
+                        vm.focus = Some(usize::MAX);
+                        assert_eq!(g.focused_hit(&vm), targets.last().map(|x| x.0), "{name}: focus resolves safely");
+                        assert_eq!(g.hit(2.0, 2.0, &vm), None, "{name}: outside panel is not interactive");
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn tools_installed_checking_disables_recheck_and_path_repair_swaps_the_footer() {
+        let mut inst = sample_tools_installed();
+        inst.update = ToolsUpdateVm::Checking;
+        let mut vm = ToolsVm { phase: ToolsPhase::Installed(inst.clone()), ..Default::default() };
+        let g = tools_layout(1252.0, 920.0, &vm);
+        let refresh = g.refresh_btn.unwrap();
+        assert!(!g.refresh_enabled);
+        assert_eq!(g.hit(refresh.cx(), refresh.cy(), &vm), None);
+        assert!(g.focus_targets(&vm).iter().all(|(h, _)| *h != Hit::ToolsRefresh));
+        assert_eq!(g.focus_targets(&vm).iter().map(|x| x.0).collect::<Vec<_>>(), vec![Hit::ToolsCopyPath, Hit::ToolsDone]);
+        assert!(g.primary_btn.is_none() && g.secondary_btn.is_none() && g.done_btn.is_some());
+
+        inst.update = ToolsUpdateVm::Available { latest: "2.2.0".into() };
+        let g = tools_layout(1252.0, 920.0, &ToolsVm { phase: ToolsPhase::Installed(inst.clone()), ..Default::default() });
+        assert!(g.refresh_enabled && g.refresh_btn.is_some());
+        assert_eq!(g.focus_targets(&ToolsVm { phase: ToolsPhase::Installed(inst.clone()), ..Default::default() }).iter().map(|x| x.0).collect::<Vec<_>>(), vec![Hit::ToolsCopyPath, Hit::ToolsRefresh, Hit::ToolsDone]);
+
+        inst.path_repair = true;
+        vm.phase = ToolsPhase::Installed(inst);
+        let g = tools_layout(1252.0, 920.0, &vm);
+        assert!(g.done_btn.is_none() && g.primary_btn.is_some() && g.secondary_btn.is_some());
+        assert_eq!(g.focus_targets(&vm).iter().map(|x| x.0).collect::<Vec<_>>(), vec![Hit::ToolsCopyPath, Hit::ToolsRefresh, Hit::ToolsPrimary, Hit::ToolsDone]);
+        let p = g.primary_btn.unwrap();
+        let s = g.secondary_btn.unwrap();
+        assert!(s.right() < p.x && p.right() <= g.panel.right() - 24.0);
+        assert_eq!(g.hit(p.cx(), p.cy(), &vm), Some(Hit::ToolsPrimary));
+        assert_eq!(g.hit(s.cx(), s.cy(), &vm), Some(Hit::ToolsDone));
+    }
+
+    #[test]
+    fn tools_path_line_estimate_wraps_and_clamps_cleanly() {
+        assert_eq!(tools_path_lines("", 120.0), 1);
+        assert!(tools_path_lines(&"a".repeat(100), 120.0) > 3);
+        assert!(tools_path_lines("中文目录".repeat(10).as_str(), 120.0) > 1);
+        let vm = ToolsVm { phase: ToolsPhase::Installed(ToolsInstalledVm { binary_path: "x".repeat(600), ..sample_tools_installed() }), ..Default::default() };
+        let g = tools_layout(1000.0, 720.0, &vm);
+        assert_eq!(g.path_text.unwrap().h, TOOLS_PATH_MAX_LINES as f32 * 18.0);
+        // Breaks land after folder separators instead of inside a folder or package name.
+        let npm = r"C:\Users\Administrator\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe";
+        for width in [426.0f32, 568.0] {
+            let lines = tools_path_wrap(npm, width);
+            assert_eq!(lines.len(), 2, "{width}: {lines:?}");
+            assert_eq!(lines.concat(), npm, "wrapping never drops or adds path characters");
+            assert!(lines[0].ends_with('\\'), "{width}: first line ends at a folder boundary: {lines:?}");
+            assert!(lines[1].starts_with("claude-code\\") || lines[1].starts_with("@anthropic-ai\\"), "{width}: package name stays intact: {lines:?}");
+            assert!(lines.iter().all(|line| line.chars().map(tools_path_char_width).sum::<f32>() <= width + 0.01));
+            assert!(lines[1].ends_with("\\bin\\claude.exe"));
+        }
+        // An unbroken segment wider than the column still falls back to character wrapping.
+        let long = format!("C:\\tools\\{}\\claude.exe", "very-long-segment-".repeat(8));
+        let lines = tools_path_wrap(&long, 180.0);
+        assert!(lines.len() > 3 && lines.concat() == long);
+        assert!(lines.iter().all(|line| line.chars().map(tools_path_char_width).sum::<f32>() <= 180.01));
+        assert_eq!(tools_path_lines(&long, 180.0), tools_path_wrap(&long, 180.0).len());
+    }
+
+    #[test]
+    fn tools_single_tool_uses_full_width_and_keeps_version_and_source_on_one_row() {
+        use claude_switch::i18n::Lang;
+        for lang in [Lang::En, Lang::ZhCn] {
+            i18n::with_lang(lang, || {
+                let vm = ToolsVm {
+                    catalog: vec![ToolCatalogItemVm {
+                        name: t("tools.name").into(),
+                        tagline: t("tools.tagline").into(),
+                        summary: t("tools.item.installed").replace("{version}", "2.1.353"),
+                        tone: Tone::Success,
+                    }],
+                    phase: ToolsPhase::Installed(sample_tools_installed()),
+                    ..Default::default()
+                };
+                for (w, h) in [(1000.0f32, 720.0f32), (1252.0, 920.0), (1920.0, 1040.0)] {
+                    let g = tools_layout(w, h, &vm);
+                    assert_eq!((g.panel.w, g.panel.h), (TOOLS_W, TOOLS_H), "{lang:?} {w}: expanded stable surface");
+                    assert_eq!(g.rail_items.len(), 0, "one tool hides the rail");
+                    assert_eq!(g.rail_title, None);
+                    assert_eq!(g.card.x, g.panel.x + 24.0, "single workspace starts at the left inset");
+                    assert!((g.card.right() - (g.panel.right() - 24.0)).abs() < 0.01);
+                    let label = g.version_label.unwrap();
+                    let value = g.version_value.unwrap();
+                    let source = g.source_label.unwrap();
+                    assert!(label.x >= g.card.x + 23.99 && label.right() < value.x, "{lang:?} {w}: label precedes version");
+                    assert!((value.x - label.right() - 12.0).abs() < 0.01, "{lang:?} {w}: fixed breathing room after the label");
+                    assert!(value.right() + 16.0 <= source.x + 0.01, "{lang:?} {w}: version and source never collide");
+                    assert!((source.right() - (g.card.right() - 24.0)).abs() < 1.0, "{lang:?} {w}: source hugs the right content edge");
+                    assert_eq!(label.y, value.y);
+                    assert_eq!(value.y, source.y);
+                    assert_eq!((label.h, value.h, source.h), (30.0, 30.0, 30.0));
+                    // The two-line source still fits beside the version in both shipped languages.
+                    assert!(source.w >= est_width(&tf("tools.source_label", &[("source", &t("tools.source.native"))]), 12.0));
+                    assert!(g.divider_y > g.tile.bottom() + 20.0, "roomy header keeps a clear gap above the divider");
+                }
+            });
+        }
+        i18n::with_lang(Lang::ZhCn, || assert_eq!(t("tools.name"), "Claude Code 安装器"));
+        i18n::with_lang(Lang::En, || assert_eq!(t("tools.name"), "Claude Code Installer"));
+    }
+
+    #[test]
+    fn tools_catalog_rail_stacks_cards_beside_the_workspace_and_stays_reachable() {
+        use claude_switch::i18n::Lang;
+        for lang in [Lang::En, Lang::ZhCn] {
+            i18n::with_lang(lang, || {
+                let catalog = sample_tools_catalog();
+                let mut vm = ToolsVm {
+                    catalog: catalog.clone(),
+                    selected: 1,
+                    phase: ToolsPhase::Installed(sample_tools_installed()),
+                    ..Default::default()
+                };
+                assert_eq!(vm.active_tool().map(|t| t.name.as_str()), Some("Second tool"));
+                vm.selected = usize::MAX;
+                assert_eq!(vm.active_index(), catalog.len() - 1, "stale selection clamps to the last registered tool");
+                assert_eq!(vm.active_tool().map(|t| t.name.as_str()), Some("Fourth tool"));
+                vm.selected = 1;
+                for (w, h) in [(1000.0f32, 720.0f32), (1252.0, 920.0), (1920.0, 1040.0)] {
+                    let g = tools_layout(w, h, &vm);
+                    assert_eq!((g.panel.w, g.panel.h), (TOOLS_CATALOG_W, TOOLS_H), "{lang:?} {w}: catalog surface");
+                    assert!(g.panel.x >= 0.0 && g.panel.right() <= w + 0.01);
+                    let title = g.rail_title.expect("catalog shows the rail heading");
+                    assert_eq!(g.rail_items.len(), catalog.len(), "every registered tool gets a card while it fits");
+                    assert!(title.y >= g.card.y && title.bottom() <= g.rail_items[0].y, "heading sits above the first card");
+                    for (i, r) in g.rail_items.iter().enumerate() {
+                        assert_eq!((r.x, r.w, r.h), (g.panel.x + 24.0, TOOLS_RAIL_W, TOOLS_RAIL_ITEM_H));
+                        assert!(r.y >= g.card.y && r.bottom() <= g.card.bottom() + 0.01, "rail card {i} stays inside the body");
+                        if i > 0 {
+                            assert!((r.y - g.rail_items[i - 1].bottom() - TOOLS_RAIL_ITEM_GAP).abs() < 0.01, "cards stack downward with a fixed gap");
+                        }
+                        assert_eq!(g.hit(r.cx(), r.cy(), &vm), Some(Hit::ToolsItem(i)), "card {i} is clickable");
+                        assert_eq!(g.hit(r.x + 2.0, r.y + 2.0, &vm), Some(Hit::ToolsItem(i)), "whole card is the target");
+                    }
+                    assert!((g.card.x - g.rail_items[0].right() - TOOLS_RAIL_GAP).abs() < 0.01, "workspace clears the rail by one gap");
+                    assert!((g.card.right() - (g.panel.right() - 24.0)).abs() < 0.01);
+                    assert!(g.hit(g.rail_items[0].x - 4.0, g.rail_items[0].cy(), &vm).is_none(), "outside the rail cards is inert");
+                    let targets = g.focus_targets(&vm);
+                    let hits: Vec<Hit> = targets.iter().map(|x| x.0).collect();
+                    let mut expected: Vec<Hit> = (0..catalog.len()).map(Hit::ToolsItem).collect();
+                    expected.extend([Hit::ToolsCopyPath, Hit::ToolsRefresh, Hit::ToolsDone]);
+                    assert_eq!(hits, expected, "rail cards lead keyboard focus, then workspace controls");
+                    for (i, (hit, r)) in targets.iter().take(catalog.len()).enumerate() {
+                        assert_eq!(hit, &Hit::ToolsItem(i));
+                        assert_eq!(g.hit(r.cx(), r.cy(), &vm), Some(Hit::ToolsItem(i)));
+                    }
+                    // Not one rail card overlaps another or the detail card.
+                    for (i, a) in g.rail_items.iter().enumerate() {
+                        for b in g.rail_items.iter().skip(i + 1).chain(std::iter::once(&g.card)) {
+                            assert!(!(a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()), "{lang:?} {w}: overlap {a:?} {b:?}");
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn tools_catalog_summary_and_tone_track_the_detail_phase() {
+        use claude_switch::i18n::Lang;
+        i18n::with_lang(Lang::ZhCn, || {
+            let installed = ToolsPhase::Installed(sample_tools_installed());
+            assert_eq!(tools_summary_label(&installed), "已安装 · 2.1.353");
+            assert_eq!(tools_phase_tone(&installed), Tone::Success);
+            let mut unversioned = sample_tools_installed();
+            unversioned.version.clear();
+            let unversioned = ToolsPhase::Installed(unversioned);
+            assert_eq!(tools_summary_label(&unversioned), t("tools.status.installed"));
+            assert_eq!(tools_summary_label(&ToolsPhase::NotInstalled), t("tools.status.not_installed"));
+            assert_eq!(tools_summary_label(&ToolsPhase::Scanning), t("tools.status.scanning"));
+            for (phase, tone) in [
+                (ToolsPhase::Scanning, Tone::Info),
+                (ToolsPhase::Installing, Tone::Info),
+                (ToolsPhase::Installed(sample_tools_installed()), Tone::Success),
+                (ToolsPhase::NotInstalled, Tone::Neutral),
+                (ToolsPhase::Unsupported, Tone::Neutral),
+                (ToolsPhase::InstallFailed(ToolsFailureVm::default()), Tone::Warning),
+                (ToolsPhase::Broken(ToolsFailureVm::default()), Tone::Warning),
+            ] {
+                assert_eq!(tools_phase_tone(&phase), tone);
+            }
+        });
+        i18n::with_lang(Lang::En, || {
+            assert_eq!(tools_summary_label(&ToolsPhase::Installed(sample_tools_installed())), "Installed · 2.1.353");
+        });
     }
 
     #[test]
