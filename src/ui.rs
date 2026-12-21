@@ -570,6 +570,9 @@ struct UiState {
     /// Selected entry in the registered Tools catalog (today there is only Claude Code).
     tools_selected: usize,
     tools_focus: usize,
+    /// Keyboard focus-visible modality for Tools. Pointer presses suppress the ring so a
+    /// clicked card never leaves an outline on the previously focused, unselected tool.
+    tools_focus_visible: bool,
     tools_copied: bool,
     tools_backdrop: Option<Canvas>,
     tools_baseline: Option<Canvas>,
@@ -744,6 +747,30 @@ fn reader_child_device_rect(g: &SettingsReaderGeometry, scale: f32) -> (i32, i32
     (x, y, (right - x).max(1), (bottom - y).max(1))
 }
 
+/// User-facing copy for a failed injector transaction. The backend deliberately keeps stable
+/// Chinese diagnostics (also used by CLI/tests); the GUI localizes the session-guard family
+/// and pending block, the errors a user normally encounters, instead of leaking those Chinese
+/// sentences into the English workspace. Unknown I/O and settings errors remain verbatim for
+/// diagnosis rather than being replaced by a misleading generic success/failure claim.
+fn injector_error_text(raw: &str) -> String {
+    const BUSY: &str = "检测到 Claude 会话正在回复或执行任务（PID ";
+    if let Some(rest) = raw.strip_prefix(BUSY) {
+        if let Some(end) = rest.find('）') {
+            let pids = &rest[..end];
+            if !pids.is_empty() && pids.chars().all(|c| c.is_ascii_digit() || c == ',' || c == ' ') {
+                return tf("inject.error.session_busy", &[("pids", pids)]);
+            }
+        }
+    }
+    if raw.starts_with("无法确认 Claude 会话是否空闲") {
+        return t("inject.error.session_unknown").to_string();
+    }
+    if raw.starts_with("存在未完成的切换记录") {
+        return t("inject.warn.pending").to_string();
+    }
+    raw.to_string()
+}
+
 /// Outcome message after a successful injector transaction. Only a real byte edit counts as
 /// an applied/restored change; adoption and release are metadata-only and say so explicitly.
 fn injector_success_notice(changed_count: usize, restoring_all: bool, had_owned: bool, adopting: bool) -> String {
@@ -870,6 +897,7 @@ impl UiState {
             tools_install: None,
             tools_selected: 0,
             tools_focus: 0,
+            tools_focus_visible: false,
             tools_copied: false,
             tools_backdrop: None,
             tools_baseline: None,
@@ -1795,6 +1823,7 @@ impl UiState {
         self.tools_path_added = false;
         self.tools_selected = 0;
         self.tools_focus = 0;
+        self.tools_focus_visible = false;
         self.tools_copied = false;
         self.tools_retained = false;
         self.tools_inject_open = None;
@@ -1904,7 +1933,9 @@ impl UiState {
             return;
         }
         self.tools_selected = index;
-        self.tools_focus = 0;
+        // Keep the logical focus index on the active card for a later keyboard Tab. Pointer
+        // presses hide the ring through `tools_focus_visible`; keyboard activation keeps it.
+        self.tools_focus = index;
         self.tools_copied = false;
         self.tools_inject_open = None;
         self.tools_inject_error = None;
@@ -1964,7 +1995,7 @@ impl UiState {
 
     fn close_inject_dropdown(&mut self) {
         if self.tools_inject_open.take().is_some() {
-            self.tools_focus = 0;
+            self.tools_focus = self.tools_selected;
             self.hover = None;
             self.pressed = None;
             self.invalidate();
@@ -1986,7 +2017,7 @@ impl UiState {
         };
         self.tools_inject_staged[row] = value;
         self.tools_inject_open = None;
-        self.tools_focus = 0;
+        self.tools_focus = self.tools_selected;
         self.tools_inject_error = None;
         self.tools_inject_notice = None;
         self.hover = None;
@@ -2376,7 +2407,7 @@ impl UiState {
             (t("tools.inject.summary.idle").to_string(), Tone::Neutral)
         };
         let (message, message_tone) = if let Some(err) = self.tools_inject_error.clone() {
-            (err, Tone::Error)
+            (injector_error_text(&err), Tone::Error)
         } else if any_conflict {
             (t("inject.warn.conflict").to_string(), Tone::Warning)
         } else if pending {
@@ -2634,7 +2665,7 @@ impl UiState {
             reader,
             hover: self.tools_open.then_some(self.hover).flatten(),
             pressed: self.tools_open.then_some(self.pressed).flatten(),
-            focus: self.tools_open.then_some(self.tools_focus),
+            focus: (self.tools_open && self.tools_focus_visible).then_some(self.tools_focus),
             spin_angle: self.spin_angle,
             copied: self.tools_copied,
         }
@@ -3760,10 +3791,14 @@ impl UiState {
             let old_hover = self.hover;
             let old_pressed = self.pressed;
             let local = self.tools_pointer_local_ready();
+            // A pointer press switches to pointer modality: remove any keyboard focus ring,
+            // wherever it was, with one full repaint rather than stale local damage.
+            let had_keyboard_ring = self.tools_focus_visible;
+            self.tools_focus_visible = false;
             self.pressed = h;
             self.hover = h;
             if h.is_some() { unsafe { SetCapture(self.hwnd); } }
-            if local {
+            if local && !had_keyboard_ring {
                 for hit in [old_pressed, old_hover, h] {
                     if let Some(r) = self.tools_hover_damage(hit) {
                         if !self.pending_damage.contains(&r) {
@@ -5971,7 +6006,13 @@ impl UiState {
             Focus::Undo => self.on_undo_clicked(),
             Focus::Apply => self.on_apply_clicked(),
             Focus::Settings => self.open_settings(),
-            Focus::Tools => self.open_tools(),
+            Focus::Tools => {
+                self.open_tools();
+                if self.tools_open {
+                    self.tools_focus_visible = true;
+                    self.invalidate();
+                }
+            }
             Focus::Test => {},
             Focus::CopyBaseUrl => self.on_copy_hero_base(),
             Focus::CopyAuthKey => self.on_copy_hero_auth(),
@@ -6114,6 +6155,12 @@ impl UiState {
             return true;
         }
         if self.tools_open {
+            // Tab/arrows/Enter/Space are keyboard navigation: show the focus ring again even
+            // if the dialog was opened or last used with the mouse.
+            if matches!(vk, VK_TAB | VK_DOWN | VK_RIGHT | VK_UP | VK_LEFT | VK_RETURN | VK_SPACE) && !self.tools_focus_visible {
+                self.tools_focus_visible = true;
+                self.invalidate();
+            }
             let vm = self.make_tools_vm();
             let g = tools_layout(self.client_w, self.client_h, &vm);
             let n = g.focus_targets(&vm).len();
@@ -7018,7 +7065,10 @@ fn guard_status_line(rep: &guard::GuardReport) -> (String, Tone) {
             )
         }
         SessionActivity::Unknown => {
-            let detail = if rep.warnings.is_empty() {
+            // Guard diagnostics are currently Chinese strings naming internal probe commands.
+            // Chinese UI keeps the detailed reason; English/fallback locales use a fully
+            // localized summary instead of leaking that diagnostic into the status line.
+            let detail = if rep.warnings.is_empty() || i18n::current_lang() != Lang::ZhCn {
                 t("status.guard_unknown_process").to_string()
             } else {
                 rep.warnings.join(t("list.semicolon_separator"))
@@ -7955,9 +8005,17 @@ mod tests {
         let (line, tone) = guard_status_line(&guard_report(Busy, 1, vec![(1000, Busy)], vec![]));
         assert!(line.contains("1000"));
         assert_eq!(tone, Tone::Error);
-        let (line, tone) = guard_status_line(&guard_report(Unknown, 0, vec![], vec!["读不到进程"]));
-        assert!(line.contains("读不到进程"));
-        assert_eq!(tone, Tone::Warning);
+        i18n::with_lang(Lang::ZhCn, || {
+            let (line, tone) = guard_status_line(&guard_report(Unknown, 0, vec![], vec!["读不到进程"]));
+            assert!(line.contains("读不到进程"), "Chinese UI keeps the detailed guard diagnostic");
+            assert_eq!(tone, Tone::Warning);
+        });
+        i18n::with_lang(Lang::En, || {
+            let (line, tone) = guard_status_line(&guard_report(Unknown, 0, vec![], vec!["claude agents --json 未返回 PID 7048 的会话状态"]));
+            assert!(!line.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)), "English status must not mix in Chinese guard diagnostics: {line}");
+            assert!(line.contains(&t("status.guard_unknown_process")));
+            assert_eq!(tone, Tone::Warning);
+        });
     }
 
     #[test]
@@ -9101,8 +9159,10 @@ mod tests {
             http_status: Some(200),
             elapsed_ms: 5,
         });
-        assert_eq!(st.make_tools_vm().focus, Some(0));
+        assert_eq!(st.make_tools_vm().focus, None, "opening by pointer shows no ring until a key is pressed");
         assert!(st.handle_pre_key(VK_TAB, false));
+        assert!(st.tools_focus_visible);
+        assert_eq!(st.make_tools_vm().focus, Some(1), "the first keyboard action reveals the ring on the reached target");
         assert_eq!(st.tools_focus, 1, "Tab -> second rail card (injector)");
         assert!(st.handle_pre_key(VK_TAB, true));
         assert_eq!(st.tools_focus, 0, "Shift+Tab reverses to the installer card");
@@ -9350,6 +9410,61 @@ mod tests {
     }
 
     #[test]
+    fn tools_pointer_click_clears_keyboard_ring_from_unselected_tool_and_keyboard_restores_it() {
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        st.tools_open = true;
+        st.tools_status = Some(tools_test_status(vec![], None));
+        st.tools_selected = 0;
+        st.tools_focus = 0;
+        st.refresh_injector(true);
+        // Keyboard modality initially puts the visible focus ring on the selected installer.
+        st.tools_focus_visible = true;
+        st.invalidate();
+        let vm = st.make_tools_vm();
+        let g = tools_layout(st.client_w, st.client_h, &vm);
+        assert_eq!(vm.active_index(), 0);
+        assert_eq!(g.focused_hit(&vm), Some(Hit::ToolsItem(0)));
+        assert_eq!(g.rail_items.len(), 2);
+
+        // Pointer click the lower, unselected injector rail card through real mouse events.
+        let target = g.rail_items[1];
+        st.on_mouse_move(target.cx(), target.cy());
+        st.on_lbutton_down(target.cx(), target.cy());
+        assert!(!st.tools_focus_visible, "a pointer press switches away from keyboard focus-visible mode");
+        st.on_lbutton_up(target.cx(), target.cy());
+        assert_eq!(st.tools_selected, 1);
+        let vm = st.make_tools_vm();
+        let g = tools_layout(st.client_w, st.client_h, &vm);
+        assert_eq!(vm.active_index(), 1);
+        assert_eq!(vm.focus, None, "no focus ring is projected while using the pointer");
+        assert_eq!(g.focused_hit(&vm), None, "the unselected installer cannot retain an outline");
+        assert_eq!(st.tools_focus, 1, "logical focus follows the active injector card for later keyboard use");
+
+        // Keyboard activation restores focus-visible on the selected card, not the old installer.
+        assert!(st.handle_pre_key(VK_SPACE, false));
+        assert!(st.tools_focus_visible);
+        let vm = st.make_tools_vm();
+        let g = tools_layout(st.client_w, st.client_h, &vm);
+        assert_eq!(vm.focus, Some(1));
+        assert_eq!(g.focused_hit(&vm), Some(Hit::ToolsItem(1)));
+        assert_ne!(g.focused_hit(&vm), Some(Hit::ToolsItem(0)), "ring must never jump back to the unselected tool");
+        // Tab advances from the selected rail card to the first injector control, still not installer.
+        assert!(st.handle_pre_key(VK_TAB, false));
+        let vm = st.make_tools_vm();
+        let g = tools_layout(st.client_w, st.client_h, &vm);
+        assert_eq!(g.focused_hit(&vm), Some(Hit::ToolsInjectOpen(0)));
+        // A later pointer press hides the keyboard ring again; releasing on blank space is inert.
+        st.on_lbutton_down(2.0, 2.0);
+        st.on_lbutton_up(2.0, 2.0);
+        let vm = st.make_tools_vm();
+        assert!(!st.tools_focus_visible && st.make_tools_vm().focus.is_none());
+        assert_eq!(tools_layout(st.client_w, st.client_h, &vm).focused_hit(&vm), None);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn injector_controller_stages_only_closed_presets_and_never_writes_without_confirmation() {
         use claude_switch::inject::InjectorField as F;
         let (mut st, dir) = settings_test_state(1.0);
@@ -9449,6 +9564,33 @@ mod tests {
         assert!(st.tools_inject_open.is_none() && st.tools_inject_error.is_none() && st.tools_inject_notice.is_none());
         drop(st);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn injector_session_guard_errors_follow_the_active_language() {
+        let busy_raw = "检测到 Claude 会话正在回复或执行任务（PID 27724, 3001），请等当前回复结束后再切换或撤销";
+        let unknown_raw = "无法确认 Claude 会话是否空闲，已取消写入：claude agents --json 超时（1500 毫秒）";
+        let pending_raw = "存在未完成的切换记录，请先检查 Claude 配置";
+        i18n::with_lang(Lang::En, || {
+            let busy = injector_error_text(busy_raw);
+            assert_eq!(busy, tf("inject.error.session_busy", &[("pids", "27724, 3001")]));
+            assert!(busy.contains("PID 27724, 3001") && busy.contains("Nothing was written") && busy.contains("apply or restore again"));
+            assert!(busy.is_ascii(), "English workspace must not receive the Chinese backend sentence: {busy}");
+            let unknown = injector_error_text(unknown_raw);
+            assert_eq!(unknown, t("inject.error.session_unknown"));
+            assert!(unknown.is_ascii() && unknown.contains("nothing was written"));
+            assert_eq!(injector_error_text(pending_raw), t("inject.warn.pending"));
+            // Unknown rare diagnostics are not mislabelled as a session problem.
+            let other = "保存注入记录失败：磁盘已满";
+            assert_eq!(injector_error_text(other), other);
+        });
+        i18n::with_lang(Lang::ZhCn, || {
+            assert_eq!(injector_error_text(busy_raw), tf("inject.error.session_busy", &[("pids", "27724, 3001")]));
+            assert!(injector_error_text(busy_raw).contains("本次未写入"));
+            assert_eq!(injector_error_text(unknown_raw), t("inject.error.session_unknown"));
+            assert!(injector_error_text(unknown_raw).contains("本次未写入"));
+            assert_eq!(injector_error_text(pending_raw), t("inject.warn.pending"));
+        });
     }
 
     #[test]
