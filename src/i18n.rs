@@ -376,8 +376,10 @@ pub const TABLE_EN: &[(&str, &str)] = &[
 
     // Tools panel — official Claude Code installer / local status / latest update hint.
     ("tools.title", "Tools"),
-    ("tools.name", "Claude Code"),
-    ("tools.tagline", "Install and check the local Claude Code CLI"),
+    ("tools.name", "Claude Code Installer"),
+    ("tools.tagline", "Install, check, and locate the local Claude Code CLI"),
+    ("tools.rail.title", "Local tools"),
+    ("tools.item.installed", "Installed · {version}"),
     ("tools.status.scanning", "Checking…"),
     ("tools.status.unsupported", "Unsupported"),
     ("tools.status.not_installed", "Not installed"),
@@ -896,8 +898,10 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
     ("settings.done", "完成"),
 
     ("tools.title", "工具"),
-    ("tools.name", "Claude Code"),
-    ("tools.tagline", "安装并查看本机 Claude Code 命令行工具"),
+    ("tools.name", "Claude Code 安装器"),
+    ("tools.tagline", "安装、检测并定位本机 Claude Code CLI"),
+    ("tools.rail.title", "本机工具"),
+    ("tools.item.installed", "已安装 · {version}"),
     ("tools.status.scanning", "正在检测…"),
     ("tools.status.unsupported", "不支持"),
     ("tools.status.not_installed", "未安装"),

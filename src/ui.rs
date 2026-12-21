@@ -550,6 +550,8 @@ struct UiState {
     tools_scan: Option<ToolsSlotJob<Result<claude_tools::ClaudeStatus, ()>>>,
     tools_release: Option<ToolsReleaseJob>,
     tools_install: Option<ToolsSlotJob<Result<claude_tools::InstallOutcome, claude_tools::InstallError>>>,
+    /// Selected entry in the registered Tools catalog (today there is only Claude Code).
+    tools_selected: usize,
     tools_focus: usize,
     tools_copied: bool,
     tools_backdrop: Option<Canvas>,
@@ -777,6 +779,7 @@ impl UiState {
             tools_scan: None,
             tools_release: None,
             tools_install: None,
+            tools_selected: 0,
             tools_focus: 0,
             tools_copied: false,
             tools_backdrop: None,
@@ -1527,10 +1530,11 @@ impl UiState {
 
     fn tools_hover_damage(&self, hit: Option<Hit>) -> Option<Rect> {
         match hit? {
-            Hit::ToolsClose | Hit::ToolsCopyPath | Hit::ToolsRefresh | Hit::ToolsPrimary | Hit::ToolsDone => {
+            Hit::ToolsItem(_) | Hit::ToolsClose | Hit::ToolsCopyPath | Hit::ToolsRefresh | Hit::ToolsPrimary | Hit::ToolsDone => {
                 let vm = self.make_tools_vm();
                 let g = tools_layout(self.client_w, self.client_h, &vm);
                 let r = match hit? {
+                    Hit::ToolsItem(i) => g.rail_items.get(i).copied(),
                     Hit::ToolsClose => g.close_enabled.then_some(g.close_btn),
                     Hit::ToolsCopyPath => g.copy_btn,
                     Hit::ToolsRefresh => g.refresh_enabled.then_some(g.refresh_btn).flatten(),
@@ -1653,6 +1657,7 @@ impl UiState {
         self.tools_install_error = None;
         self.tools_just_installed = false;
         self.tools_path_added = false;
+        self.tools_selected = 0;
         self.tools_focus = 0;
         self.tools_copied = false;
         self.tools_retained = false;
@@ -1738,6 +1743,25 @@ impl UiState {
         // letting the old index silently turn Enter into Done/Close.
         self.tools_focus = 0;
         self.start_tools_release(version);
+        self.invalidate();
+    }
+
+    /// Switch the right-hand workspace to another registered tool. Nothing to switch to while
+    /// only Claude Code is registered (the rail is hidden); a committed install keeps its
+    /// workspace visible until it finishes.
+    fn on_tools_item_clicked(&mut self, index: usize) {
+        if !self.tools_open || self.tools_install.is_some() {
+            return;
+        }
+        let vm = self.make_tools_vm();
+        if index >= vm.catalog.len() || index == vm.active_index() {
+            return;
+        }
+        self.tools_selected = index;
+        self.tools_focus = 0;
+        self.tools_copied = false;
+        self.hover = Some(Hit::ToolsItem(index));
+        self.pressed = None;
         self.invalidate();
     }
 
@@ -1939,7 +1963,18 @@ impl UiState {
                 ToolsPhase::NotInstalled
             }
         };
+        // Registered tools, in rail order. Future tools append their localized card here and
+        // supply their own detail state; the geometry reveals the rail once this has 2+ entries.
+        let catalog = vec![ToolCatalogItemVm {
+            name: t("tools.name").to_string(),
+            tagline: t("tools.tagline").to_string(),
+            summary: tools_summary_label(&phase),
+            tone: tools_phase_tone(&phase),
+        }];
+        let selected = self.tools_selected.min(catalog.len().saturating_sub(1));
         ToolsVm {
+            catalog,
+            selected,
             phase,
             hover: self.tools_open.then_some(self.hover).flatten(),
             pressed: self.tools_open.then_some(self.pressed).flatten(),
@@ -3480,6 +3515,7 @@ impl UiState {
             Hit::Settings => self.open_settings(),
             Hit::Tools => self.open_tools(),
             Hit::ToolsClose | Hit::ToolsDone => self.close_tools(),
+            Hit::ToolsItem(i) => self.on_tools_item_clicked(i),
             Hit::ToolsPrimary => self.on_tools_install_clicked(),
             Hit::ToolsRefresh => self.on_tools_refresh_clicked(),
             Hit::ToolsCopyPath => self.on_tools_copy_path_clicked(),
@@ -8280,9 +8316,23 @@ mod tests {
 
         st.tools_status = Some(tools_test_status(vec![], None));
         assert!(matches!(st.make_tools_vm().phase, ToolsPhase::NotInstalled));
+        let vm = st.make_tools_vm();
+        assert_eq!(vm.catalog.len(), 1, "Claude Code is the first registered tool");
+        let card = vm.active_tool().expect("the registry exposes the active card");
+        assert_eq!(card.name, t("tools.name"));
+        assert_eq!(card.tagline, t("tools.tagline"));
+        assert_eq!(card.summary, t("tools.status.not_installed"));
+        assert_eq!(card.tone, Tone::Neutral);
+        assert!(tools_layout(1252.0, 920.0, &vm).rail_items.is_empty(), "a single registered tool hides the rail");
+        st.tools_selected = 7;
+        assert_eq!(st.make_tools_vm().active_index(), 0, "a stale selection still lands on the only tool");
 
         st.tools_status = Some(tools_test_status(vec![good_native.clone()], Some(0)));
-        assert!(matches!(&st.make_tools_vm().phase, ToolsPhase::Installed(i) if matches!(i.update, ToolsUpdateVm::Checking) && !i.path_repair), "no update metadata yet means checking, not up to date");
+        let vm = st.make_tools_vm();
+        assert!(matches!(&vm.phase, ToolsPhase::Installed(i) if matches!(i.update, ToolsUpdateVm::Checking) && !i.path_repair), "no update metadata yet means checking, not up to date");
+        assert_eq!(vm.active_tool().map(|c| c.summary.as_str()), Some(tf("tools.item.installed", &[("version", "2.1.353")]).as_str()));
+        assert_eq!(vm.active_tool().map(|c| c.tone), Some(Tone::Success));
+        st.tools_selected = 0;
         let release = |installed: &str, state: claude_tools::ReleaseState, latest: Option<&str>| Some(claude_tools::ReleaseCheckResult {
             channel: claude_tools::CHANNEL,
             installed_version: installed.to_string(),

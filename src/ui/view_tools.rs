@@ -5,7 +5,7 @@ use super::icons::{self, Icon};
 use super::paint::{Canvas, Family, Font, HAlign, VAlign, Weight};
 use super::theme::*;
 use super::view::*;
-use super::view_common::{draw_button, BtnState};
+use super::view_common::{draw_button, draw_focus_ring, BtnState};
 use claude_switch::i18n::{t, tf};
 
 fn body(px: f32, weight: Weight) -> Font {
@@ -17,6 +17,75 @@ fn shadow(c: &mut Canvas, p: Rect, radius: f32, layers: usize) {
         let off = 5.0 + i as f32 * 4.0;
         let sh = Rect::new(p.x + 2.0, p.y + off, p.w - 4.0, p.h);
         c.fill_round_rect(sh, radius, argb(14u8.saturating_sub(i as u8 * 3), FG));
+    }
+}
+
+/// Draw the pre-wrapped path lines from the exact same `tools_path_wrap` result the layout
+/// measured. Lines beyond the box are impossible for real paths; if a synthetic path exceeds
+/// the cap the last visible line degrades to an ellipsis instead of overflowing.
+fn paint_path_lines(c: &mut Canvas, path: &str, r: Rect, color: u32, max_lines: usize) {
+    let font = Font::new(Family::Mono, 12.0, Weight::Regular);
+    let lines = tools_path_wrap(path, r.w);
+    for (i, line) in lines.iter().take(max_lines).enumerate() {
+        let rect = Rect::new(r.x, r.y + i as f32 * 18.0, r.w, 18.0);
+        if i + 1 == max_lines && lines.len() > max_lines {
+            c.text_ellipsis(&format!("{line}…"), rect, font, color, HAlign::Left, VAlign::Top);
+        } else {
+            c.text(line, rect, font, color, HAlign::Left, VAlign::Top);
+        }
+    }
+}
+
+/// Left-hand tool cards, top to bottom. Only drawn when a second tool is registered; each
+/// card carries its own state dot, and the selected card gets the accent tile.
+fn paint_tool_rail(c: &mut Canvas, vm: &ToolsVm, g: &ToolsGeometry) {
+    if let Some(r) = g.rail_title {
+        c.text(t("tools.rail.title"), r, body(12.0, Weight::Medium), MUTED, HAlign::Left, VAlign::Middle);
+    }
+    let active = vm.active_index();
+    for (i, (item, r)) in vm.catalog.iter().zip(g.rail_items.iter()).enumerate() {
+        let selected = i == active;
+        let hover = vm.hover == Some(Hit::ToolsItem(i));
+        let pressed = vm.pressed == Some(Hit::ToolsItem(i));
+        let focused = g.focused_hit(vm) == Some(Hit::ToolsItem(i));
+        let (bg, border) = if selected {
+            if pressed {
+                (WARM_ACTIVE, mix(ACCENT, BORDER, 110))
+            } else if hover {
+                (mix(SURFACE_WARM, SURFACE, 205), mix(ACCENT, BORDER, 110))
+            } else {
+                (mix(SURFACE_WARM, SURFACE, 185), mix(ACCENT, BORDER, 95))
+            }
+        } else if pressed {
+            (mix(SURFACE_WARM, SURFACE, 190), BORDER)
+        } else if hover {
+            (mix(SURFACE_WARM, SURFACE, 120), BORDER)
+        } else {
+            (mix(SURFACE_WARM, SURFACE, 72), BORDER_SOFT)
+        };
+        c.fill_round_rect(*r, 14.0, bg);
+        c.stroke_round_rect(*r, 14.0, border, 1.0);
+
+        let tile = Rect::new(r.x + 12.0, r.cy() - 18.0, 36.0, 36.0);
+        let tile_bg = if selected {
+            ACCENT
+        } else if pressed || hover {
+            mix(SURFACE_WARM, SURFACE, 185)
+        } else {
+            mix(SURFACE_WARM, SURFACE, 140)
+        };
+        c.fill_round_rect(tile, 11.0, tile_bg);
+        icons::draw(c, Icon::Tools, Rect::new(tile.cx() - 9.0, tile.cy() - 9.0, 18.0, 18.0), if selected { ACCENT_ON } else { ACCENT }, 1.8);
+
+        let tx = tile.right() + 10.0;
+        let tw = (r.right() - 12.0 - tx).max(40.0);
+        c.text_ellipsis(&item.name, Rect::new(tx, r.y + 13.0, tw, 20.0), body(13.5, Weight::Semibold), if selected { FG } else { FG2 }, HAlign::Left, VAlign::Middle);
+        // Tone lives in the small dot; the summary text stays quieter than the tool name.
+        c.fill_circle(tx + 3.0, r.y + 44.0, 3.0, item.tone.icon());
+        c.text_ellipsis(&item.summary, Rect::new(tx + 12.0, r.y + 35.0, (tw - 12.0).max(20.0), 18.0), body(11.5, Weight::Regular), if selected { FG2 } else { MUTED }, HAlign::Left, VAlign::Middle);
+        if focused {
+            draw_focus_ring(c, *r, 14.0, argb(150, ACCENT));
+        }
     }
 }
 
@@ -45,23 +114,26 @@ pub fn paint_tools_surface(c: &mut Canvas, vm: &ToolsVm, g: &ToolsGeometry) {
     let close_col = if !g.close_enabled { apply_muted(MUTED) } else if close_hover { FG } else { MUTED };
     icons::draw(c, Icon::X, Rect::new(g.close_btn.cx() - 8.0, g.close_btn.cy() - 8.0, 16.0, 16.0), close_col, 1.8);
 
+    paint_tool_rail(c, vm, g);
+
     let card_bg = mix(SURFACE_WARM, SURFACE, 92);
     let card = g.card;
     c.fill_round_rect(card, 16.0, card_bg);
     c.stroke_round_rect(card, 16.0, BORDER_SOFT, 1.0);
 
-    // Tool tile: spinner while working, otherwise the toolbox glyph (success tint after install).
-    let installed_ok = matches!(&vm.phase, ToolsPhase::Installed(_));
+    // Tool tile: spinner while working; the check tint is reserved for a just-finished install.
+    // A healthy install is already announced by the green status pill and update line.
+    let just_installed = matches!(&vm.phase, ToolsPhase::Installed(v) if v.just_installed);
     let busy = matches!(vm.phase, ToolsPhase::Scanning | ToolsPhase::Installing);
-    let tile_bg = if installed_ok { CURRENT_PILL_BG } else { SURFACE_WARM };
-    let tile_icon = if installed_ok { CURRENT_TEXT } else { ACCENT };
-    c.fill_round_rect(g.tile, 13.0, tile_bg);
+    let tile_bg = if just_installed { CURRENT_PILL_BG } else { mix(SURFACE_WARM, SURFACE, 165) };
+    let tile_icon = if just_installed { CURRENT_TEXT } else { ACCENT };
+    c.fill_round_rect(g.tile, 14.0, tile_bg);
     if busy {
         icons::draw_spinner(c, Rect::new(g.tile.cx() - 10.0, g.tile.cy() - 10.0, 20.0, 20.0), ACCENT, 1.9, vm.spin_angle);
-    } else if matches!(&vm.phase, ToolsPhase::Installed(v) if v.just_installed) {
-        icons::draw(c, Icon::CheckCircle, Rect::new(g.tile.cx() - 11.0, g.tile.cy() - 11.0, 22.0, 22.0), CURRENT_TEXT, 1.8);
+    } else if just_installed {
+        icons::draw(c, Icon::CheckCircle, Rect::new(g.tile.cx() - 12.0, g.tile.cy() - 12.0, 24.0, 24.0), tile_icon, 1.8);
     } else {
-        icons::draw(c, Icon::Tools, Rect::new(g.tile.cx() - 11.0, g.tile.cy() - 11.0, 22.0, 22.0), tile_icon, 1.8);
+        icons::draw(c, Icon::Tools, Rect::new(g.tile.cx() - 12.0, g.tile.cy() - 12.0, 24.0, 24.0), tile_icon, 1.8);
     }
 
     let pill = g.status_pill;
@@ -75,12 +147,15 @@ pub fn paint_tools_surface(c: &mut Canvas, vm: &ToolsVm, g: &ToolsGeometry) {
     c.stroke_round_rect(pill, pill.h / 2.0, pill_border, 1.0);
     c.text(tools_status_label(&vm.phase), pill, body(12.5, Weight::Medium), pill_fg, HAlign::Center, VAlign::Middle);
 
-    let name_w = (g.status_pill.x - 10.0 - (g.tile.right() + 12.0)).max(80.0);
-    c.text_ellipsis(t("tools.name"), Rect::new(g.tile.right() + 12.0, g.name_y, name_w, 24.0), body(16.5, Weight::Semibold), FG, HAlign::Left, VAlign::Middle);
-    c.text_ellipsis(t("tools.tagline"), Rect::new(g.tile.right() + 12.0, g.tagline_y, name_w, 19.0), body(12.5, Weight::Regular), MUTED, HAlign::Left, VAlign::Middle);
+    let active_tool = vm.active_tool();
+    let name = active_tool.map(|t| t.name.as_str()).unwrap_or_else(|| t("tools.name"));
+    let tagline = active_tool.map(|t| t.tagline.as_str()).unwrap_or_else(|| t("tools.tagline"));
+    let name_w = (g.status_pill.x - 12.0 - (g.tile.right() + 14.0)).max(80.0);
+    c.text_ellipsis(name, Rect::new(g.tile.right() + 14.0, g.name_y, name_w, 24.0), body(17.5, Weight::Semibold), FG, HAlign::Left, VAlign::Middle);
+    c.text_ellipsis(tagline, Rect::new(g.tile.right() + 14.0, g.tagline_y, name_w, 19.0), body(12.5, Weight::Regular), MUTED, HAlign::Left, VAlign::Middle);
 
-    let cx = card.x + 20.0;
-    let cw = card.w - 40.0;
+    let cx = card.x + 24.0;
+    let cw = card.w - 48.0;
     c.fill_rect(Rect::new(cx, g.divider_y, cw, 1.0), BORDER_SOFT);
 
     match &vm.phase {
@@ -122,7 +197,7 @@ pub fn paint_tools_surface(c: &mut Canvas, vm: &ToolsVm, g: &ToolsGeometry) {
             if let (Some(path), Some(ib), Some(r)) = (f.binary_path.as_deref(), g.info_box, g.info_line1) {
                 c.fill_round_rect(ib, 12.0, mix(SURFACE_WARM, SURFACE, 72));
                 c.stroke_round_rect(ib, 12.0, BORDER_SOFT, 1.0);
-                c.paragraph(path, r.x, r.y, r.w, Font::new(Family::Mono, 12.0, Weight::Regular), FG2, 18.0, TOOLS_PATH_MAX_LINES);
+                paint_path_lines(c, path, r, FG2, TOOLS_PATH_MAX_LINES);
             }
         }
         ToolsPhase::Installed(inst) => paint_installed(c, vm, g, inst, card_bg, cx),
@@ -180,15 +255,16 @@ fn paint_installed(c: &mut Canvas, vm: &ToolsVm, g: &ToolsGeometry, inst: &Tools
     if let Some(r) = g.path_label {
         c.text(t("tools.path.label"), r, body(12.0, Weight::Medium), MUTED, HAlign::Left, VAlign::Middle);
     }
+    let path_bg = mix(SURFACE_WARM, SURFACE, 70);
     if let Some(pb) = g.path_box {
-        c.fill_round_rect(pb, 12.0, mix(SURFACE_WARM, SURFACE, 70));
+        c.fill_round_rect(pb, 12.0, path_bg);
         c.stroke_round_rect(pb, 12.0, BORDER_SOFT, 1.0);
     }
     if let Some(r) = g.path_text {
-        c.paragraph(&inst.binary_path, r.x, r.y, r.w, Font::new(Family::Mono, 12.0, Weight::Regular), FG, 18.0, TOOLS_PATH_MAX_LINES);
+        paint_path_lines(c, &inst.binary_path, r, FG, TOOLS_PATH_MAX_LINES);
     }
     if let Some(r) = g.copy_btn {
-        let st = BtnState::under(card_bg)
+        let st = BtnState::under(path_bg)
             .hover(vm.hover == Some(Hit::ToolsCopyPath))
             .pressed(vm.pressed == Some(Hit::ToolsCopyPath))
             .focused(g.focused_hit(vm) == Some(Hit::ToolsCopyPath));
@@ -238,7 +314,7 @@ fn paint_installed(c: &mut Canvas, vm: &ToolsVm, g: &ToolsGeometry, inst: &Tools
             ToolsUpdateVm::Available { .. } => tf("tools.update.detail.available", &[("version", &inst.version)]),
             ToolsUpdateVm::Unknown { detail } => detail.clone(),
         };
-        c.paragraph(&detail, r.x, r.y, r.w, body(12.5, Weight::Regular), MUTED, 19.0, 3);
+        c.paragraph(&detail, r.x, r.y, r.w, body(12.5, Weight::Regular), MUTED, 19.0, g.update_detail_lines.max(1));
     }
     if let Some(r) = g.refresh_btn {
         let busy = matches!(inst.update, ToolsUpdateVm::Checking);
@@ -309,6 +385,57 @@ mod tests {
                         paint_tools(&mut c, vm, &g, w, h);
                     }
                 }
+            });
+        }
+    }
+
+    /// With two or more registered tools the rail paints every card, its semantic dot, and the
+    /// selected/hover/focus treatments at the smallest supported window and at HiDPI. The real
+    /// catalog still has one entry (which hides the rail); this synthetic catalog verifies the
+    /// shared layout is ready for the next tool without inventing a product in the UI.
+    #[test]
+    fn paints_catalog_rail_cards_and_interaction_states_in_both_languages() {
+        for lang in [Lang::En, Lang::ZhCn] {
+            i18n::with_lang(lang, || {
+                let catalog = vec![
+                    ToolCatalogItemVm { name: t("tools.name").into(), tagline: t("tools.tagline").into(), summary: t("tools.item.installed").replace("{version}", "2.1.353"), tone: Tone::Success },
+                    ToolCatalogItemVm { name: "Second tool".into(), tagline: "Another local utility".into(), summary: t("tools.status.not_installed").into(), tone: Tone::Neutral },
+                    ToolCatalogItemVm { name: "A longer third tool name".into(), tagline: "Wraps safely".into(), summary: t("tools.status.scanning").into(), tone: Tone::Info },
+                    ToolCatalogItemVm { name: "Fourth tool".into(), tagline: "Needs attention".into(), summary: t("tools.status.failed").into(), tone: Tone::Warning },
+                    ToolCatalogItemVm { name: "Fifth tool".into(), tagline: "Fifth workspace".into(), summary: t("tools.status.broken").into(), tone: Tone::Error },
+                ];
+                for selected in 0..catalog.len() {
+                    for (hover, pressed, focus) in [
+                        (None, None, None),
+                        (Some(Hit::ToolsItem(selected)), None, None),
+                        (None, Some(Hit::ToolsItem(selected)), None),
+                        (Some(Hit::ToolsItem((selected + 1) % catalog.len())), None, Some(0)),
+                    ] {
+                        let vm = ToolsVm {
+                            catalog: catalog.clone(),
+                            selected,
+                            phase: ToolsPhase::Installed(installed()),
+                            hover,
+                            pressed,
+                            focus,
+                            ..Default::default()
+                        };
+                        for (w, h, scale) in [(1000.0f32, 720.0f32, 1.0f32), (1252.0, 920.0, 1.5)] {
+                            let g = tools_layout(w, h, &vm);
+                            assert_eq!(g.rail_items.len(), catalog.len());
+                            let mut c = Canvas::new((w * scale) as i32, (h * scale) as i32, scale);
+                            c.clear(BG);
+                            paint_tools(&mut c, &vm, &g, w, h);
+                        }
+                    }
+                }
+                // The single-tool surface also paints through the catalog-backed VM the controller uses.
+                let one = ToolsVm { catalog: catalog[..1].to_vec(), selected: 0, phase: ToolsPhase::Installed(installed()), ..Default::default() };
+                let g = tools_layout(1000.0, 720.0, &one);
+                assert!(g.rail_items.is_empty());
+                let mut c = Canvas::new(1000, 720, 1.0);
+                c.clear(BG);
+                paint_tools(&mut c, &one, &g, 1000.0, 720.0);
             });
         }
     }

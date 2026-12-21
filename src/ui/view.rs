@@ -122,7 +122,9 @@ pub enum Hit {
     SettingsDone,
     /// Workbench header button immediately to the right of Settings.
     Tools,
-    // Tool panel controls (single Claude Code tool).
+    // Tool panel controls. `ToolsItem(i)` indexes the visible left-hand tool cards; the
+    // rail is hidden while only one tool is registered.
+    ToolsItem(usize),
     ToolsClose,
     ToolsCopyPath,
     ToolsRefresh,
@@ -2096,8 +2098,24 @@ impl ToolsPhase {
     }
 }
 
+/// One card in the Tools rail. Registering another tool appends one entry here and one
+/// matching detail branch; order is the top-to-bottom display order.
+#[derive(Clone, Debug, Default)]
+pub struct ToolCatalogItemVm {
+    pub name: String,
+    pub tagline: String,
+    /// Short one-line status for the rail card, e.g. "Installed · 2.1.353".
+    pub summary: String,
+    pub tone: Tone,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ToolsVm {
+    /// Registered tools. A single entry hides the rail and lets the detail use the whole surface.
+    pub catalog: Vec<ToolCatalogItemVm>,
+    /// Selected catalog index, clamped when a partially built VM carries a stale index.
+    pub selected: usize,
+    /// Detail state of the selected tool. Today the catalog contains only the Claude Code installer.
     pub phase: ToolsPhase,
     pub hover: Option<Hit>,
     pub pressed: Option<Hit>,
@@ -2105,6 +2123,16 @@ pub struct ToolsVm {
     pub focus: Option<usize>,
     pub spin_angle: f32,
     pub copied: bool,
+}
+
+impl ToolsVm {
+    pub fn active_index(&self) -> usize {
+        if self.catalog.is_empty() { 0 } else { self.selected.min(self.catalog.len() - 1) }
+    }
+
+    pub fn active_tool(&self) -> Option<&ToolCatalogItemVm> {
+        self.catalog.get(self.active_index())
+    }
 }
 
 pub fn tools_status_label(phase: &ToolsPhase) -> &'static str {
@@ -2120,23 +2148,114 @@ pub fn tools_status_label(phase: &ToolsPhase) -> &'static str {
     }
 }
 
-/// Conservative wrapped-line count for a filesystem path drawn with the mono font at 12 px.
-pub fn tools_path_lines(path: &str, width: f32) -> usize {
-    let width = width.max(48.0);
-    let mut used = 0.0f32;
-    let mut lines = 1usize;
-    for ch in path.chars() {
-        let cw = if ch == '\t' { 4.0 * 7.3 } else if (ch as u32) >= 0x2E80 { 12.2 } else if ch.is_control() { 0.0 } else { 7.3 };
-        if used + cw > width && used > 0.0 {
-            lines += 1;
-            used = 0.0;
-        }
-        used += cw;
+/// Semantic tone shared by the header pill and the rail card's status dot.
+pub fn tools_phase_tone(phase: &ToolsPhase) -> Tone {
+    match phase {
+        ToolsPhase::Scanning | ToolsPhase::Installing => Tone::Info,
+        ToolsPhase::Installed(_) => Tone::Success,
+        ToolsPhase::InstallFailed(_) | ToolsPhase::Broken(_) => Tone::Warning,
+        ToolsPhase::NotInstalled | ToolsPhase::Unsupported => Tone::Neutral,
     }
+}
+
+/// Rail summary: healthy installations add the detected version; every other state uses
+/// the same short label as the header pill.
+pub fn tools_summary_label(phase: &ToolsPhase) -> String {
+    if let ToolsPhase::Installed(inst) = phase {
+        let version = inst.version.trim();
+        if !version.is_empty() {
+            return tf("tools.item.installed", &[("version", version)]);
+        }
+    }
+    tools_status_label(phase).to_string()
+}
+
+fn tools_path_char_width(ch: char) -> f32 {
+    if ch == '\t' { 4.0 * 7.3 } else if (ch as u32) >= 0x2E80 { 12.2 } else if ch.is_control() { 0.0 } else { 7.3 }
+}
+
+/// Wrap a filesystem path for the mono 12 px path box. Separators stay attached to the
+/// segment before them, so a wrap lands after `\` or `/` instead of splitting a folder or
+/// package name (`claude-code`) mid-word. Segments longer than a whole line still hard-wrap
+/// by character. Pure and shared by layout and painting so the measured line count is exact.
+pub fn tools_path_wrap(path: &str, width: f32) -> Vec<String> {
+    let width = width.max(48.0);
+    let mut lines: Vec<String> = Vec::new();
+    for paragraph in path.split('\n') {
+        if paragraph.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        // Break opportunities follow a path separator (or whitespace); each token carries
+        // its own conservative width.
+        let mut tokens: Vec<(String, f32)> = Vec::new();
+        let mut token = String::new();
+        let mut token_w = 0.0f32;
+        for ch in paragraph.chars() {
+            token.push(ch);
+            token_w += tools_path_char_width(ch);
+            if matches!(ch, '\\' | '/' | ' ') {
+                tokens.push((std::mem::take(&mut token), token_w));
+                token_w = 0.0;
+            }
+        }
+        if !token.is_empty() {
+            tokens.push((token, token_w));
+        }
+        let mut line = String::new();
+        let mut line_w = 0.0f32;
+        for (token, token_w) in tokens {
+            if line_w + token_w <= width {
+                line.push_str(&token);
+                line_w += token_w;
+                continue;
+            }
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+                line_w = 0.0;
+            }
+            if token_w <= width {
+                line = token;
+                line_w = token_w;
+                continue;
+            }
+            // A single folder/package segment wider than the text column: fall back to
+            // character wrapping for that segment only.
+            for ch in token.chars() {
+                let cw = tools_path_char_width(ch);
+                if line_w + cw > width && !line.is_empty() {
+                    lines.push(std::mem::take(&mut line));
+                    line_w = 0.0;
+                }
+                line.push(ch);
+                line_w += cw;
+            }
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+    }
+    if lines.is_empty() { lines.push(String::new()); }
     lines
 }
 
-pub const TOOLS_W: f32 = 640.0;
+/// Conservative wrapped-line count for a filesystem path drawn with the mono font at 12 px.
+pub fn tools_path_lines(path: &str, width: f32) -> usize {
+    tools_path_wrap(path, width).len()
+}
+
+/// Single-tool surface: wide enough to give the workspace room while leaving clear margins
+/// at the smallest supported window. The catalog rail only appears from the second tool on.
+pub const TOOLS_W: f32 = 800.0;
+pub const TOOLS_CATALOG_W: f32 = 920.0;
+/// Stable outer height; content settles inside the fixed workspace instead of resizing the
+/// dialog when the installer moves between scanning, installing and installed.
+pub const TOOLS_H: f32 = 540.0;
+/// Wide enough for the full English "Claude Code Installer" name at rail weight/size.
+pub const TOOLS_RAIL_W: f32 = 240.0;
+pub const TOOLS_RAIL_GAP: f32 = 20.0;
+pub const TOOLS_RAIL_ITEM_H: f32 = 68.0;
+pub const TOOLS_RAIL_ITEM_GAP: f32 = 8.0;
 pub const TOOLS_PATH_MAX_LINES: usize = 3;
 
 #[derive(Clone, Debug, Default)]
@@ -2146,6 +2265,10 @@ pub struct ToolsGeometry {
     pub title_y: f32,
     pub close_btn: Rect,
     pub close_enabled: bool,
+    /// Left-hand tool cards, present only when at least two tools are registered.
+    pub rail_title: Option<Rect>,
+    pub rail_items: Vec<Rect>,
+    /// Right-hand workspace (or the full surface while only one tool exists).
     pub card: Rect,
     pub tile: Rect,
     pub name_y: f32,
@@ -2159,6 +2282,7 @@ pub struct ToolsGeometry {
     pub info_line1: Option<Rect>,
     pub info_line2: Option<Rect>,
 
+    /// Installed metadata shares one baseline row: label, version value, right-aligned source.
     pub version_label: Option<Rect>,
     pub version_value: Option<Rect>,
     pub source_label: Option<Rect>,
@@ -2172,6 +2296,7 @@ pub struct ToolsGeometry {
     pub update_sep: Option<Rect>,
     pub update_row: Option<Rect>,
     pub update_detail: Option<Rect>,
+    pub update_detail_lines: usize,
     pub refresh_btn: Option<Rect>,
     /// Whether the refresh button can be clicked (false while a check is in flight).
     pub refresh_enabled: bool,
@@ -2189,6 +2314,10 @@ impl ToolsGeometry {
     /// Enabled controls in keyboard focus order. Disabled/hidden controls never appear.
     pub fn focus_targets(&self, vm: &ToolsVm) -> Vec<(Hit, Rect)> {
         let mut out = Vec::new();
+        // Rail cards lead the focus order so keyboard users can switch tools before acting.
+        for (i, r) in self.rail_items.iter().enumerate() {
+            out.push((Hit::ToolsItem(i), *r));
+        }
         if matches!(vm.phase, ToolsPhase::Installed(_)) {
             if let Some(r) = self.copy_btn { out.push((Hit::ToolsCopyPath, r)); }
             if self.refresh_enabled {
@@ -2229,95 +2358,128 @@ fn tools_update_detail(update: &ToolsUpdateVm, installed: &str) -> String {
     }
 }
 
-/// Compact centred tool panel. Geometry is computed top-down once; `panel` receives the
-/// resulting natural height (clamped only on windows smaller than the supported 1000×720).
+/// Centred tool workspace. One registered tool hides the navigation rail and uses the whole
+/// width; from the second tool on, compact cards stack down a left rail beside the selected
+/// tool's detail. The outer height is constant for a given window so state changes never make
+/// the dialog jump. All coordinates are logical pixels shared by painting and hit testing.
 pub fn tools_layout(width: f32, height: f32, vm: &ToolsVm) -> ToolsGeometry {
-    let w = TOOLS_W.min((width - 32.0).max(300.0));
+    let show_rail = vm.catalog.len() > 1;
+    let preferred_w = if show_rail { TOOLS_CATALOG_W } else { TOOLS_W };
+    let w = preferred_w.min((width - 32.0).max(300.0));
+    let h = TOOLS_H.min((height - 24.0).max(280.0));
     let x = ((width - w) / 2.0).round();
-    let y0 = 8.0f32; // provisional top; all offsets below are relative to the final y
+    let y = ((height - h) / 2.0).round().max(8.0);
     let pad = space::S24;
     let inner_x = x + pad;
     let inner_w = w - pad * 2.0;
-    let title_y = y0 + pad + 1.0;
+
     let mut g = ToolsGeometry::default();
+    g.panel = Rect::new(x, y, w, h);
+    let title_y = y + pad + 1.0;
     g.icon = Rect::new(inner_x, title_y, 22.0, 24.0);
     g.title_y = title_y;
-    g.close_btn = Rect::new(x + w - pad - 8.0 - 32.0, y0 + pad - 4.0, 32.0, 32.0);
+    g.close_btn = Rect::new(x + w - pad - 8.0 - 32.0, y + pad - 4.0, 32.0, 32.0);
     g.close_enabled = !matches!(vm.phase, ToolsPhase::Scanning | ToolsPhase::Installing);
-    let card_x = inner_x;
-    let card_w = inner_w;
-    let card_y = y0 + 68.0;
-    let cx = card_x + 20.0;
-    let cw = card_w - 40.0;
-    g.tile = Rect::new(cx, card_y + 20.0, 44.0, 44.0);
-    g.name_y = card_y + 17.0;
-    g.tagline_y = card_y + 42.0;
+
+    let footer_h = control::BUTTON_PRIMARY;
+    let footer_y = y + h - 16.0 - footer_h;
+    let card_y = y + 68.0;
+    let card_bottom = footer_y - 16.0;
+    let card_x = inner_x + if show_rail { TOOLS_RAIL_W + TOOLS_RAIL_GAP } else { 0.0 };
+    let card_w = inner_x + inner_w - card_x;
+    g.card = Rect::new(card_x, card_y, card_w, (card_bottom - card_y).max(120.0));
+
+    if show_rail {
+        g.rail_title = Some(Rect::new(inner_x + 4.0, card_y + 2.0, TOOLS_RAIL_W - 8.0, 18.0));
+        let mut top = card_y + 30.0;
+        for _ in &vm.catalog {
+            let r = Rect::new(inner_x, top, TOOLS_RAIL_W, TOOLS_RAIL_ITEM_H);
+            if r.bottom() > card_bottom + 0.01 {
+                break;
+            }
+            g.rail_items.push(r);
+            top += TOOLS_RAIL_ITEM_H + TOOLS_RAIL_ITEM_GAP;
+        }
+    }
+
+    let cx = card_x + 24.0;
+    let cw = card_w - 48.0;
+    g.tile = Rect::new(cx, card_y + 24.0, 48.0, 48.0);
+    g.name_y = card_y + 22.0;
+    g.tagline_y = card_y + 48.0;
     let pill_label = tools_status_label(&vm.phase);
     let pill_w = tools_button_width(pill_label, None, 12.0, 12.5, 0.0, 66.0);
-    g.status_pill = Rect::new(card_x + card_w - 20.0 - pill_w, g.tile.cy() - 12.0, pill_w, 24.0);
-    g.divider_y = card_y + 82.0;
+    g.status_pill = Rect::new(card_x + card_w - 24.0 - pill_w, g.tile.cy() - 12.0, pill_w, 24.0);
+    g.divider_y = card_y + 96.0;
+    let content_top = g.divider_y + 24.0;
 
-    let footer_pad = 16.0;
-    let footer_h = control::BUTTON_PRIMARY;
     let mut footer: Vec<(&'static str, bool)> = Vec::new(); // (label, is_primary_action)
-    let bottom: f32;
+    // Short non-installed states centre their block in the space under the divider; `Some`
+    // carries the natural bottom edge before centring.
+    let mut centered_last: Option<f32> = None;
 
     match &vm.phase {
         ToolsPhase::Scanning => {
             let text = t("tools.scanning.body");
-            let lines = est_lines(text, cw, 13.5).clamp(1, 3);
-            g.body = Some(Rect::new(cx, g.divider_y + 18.0, cw, lines as f32 * 21.0));
-            bottom = g.body.unwrap().bottom() + 22.0;
+            let lines = est_lines(text, cw, 13.5).clamp(1, 4);
+            let r = Rect::new(cx, content_top, cw, lines as f32 * 21.0);
+            g.body = Some(r);
+            centered_last = Some(r.bottom());
         }
         ToolsPhase::Unsupported => {
             let text = t("tools.unsupported.body");
             let lines = est_lines(text, cw, 13.5).clamp(1, 4);
-            g.body = Some(Rect::new(cx, g.divider_y + 18.0, cw, lines as f32 * 21.0));
-            bottom = g.body.unwrap().bottom() + 20.0;
+            let r = Rect::new(cx, content_top, cw, lines as f32 * 21.0);
+            g.body = Some(r);
+            centered_last = Some(r.bottom());
             footer.push((t("tools.done"), false));
         }
         ToolsPhase::NotInstalled => {
             let text = t("tools.not_installed.body");
             let lines = est_lines(text, cw, 13.5).clamp(1, 4);
-            g.body = Some(Rect::new(cx, g.divider_y + 16.0, cw, lines as f32 * 21.0));
-            let info_top = g.body.unwrap().bottom() + 14.0;
-            let info_w = cw - 28.0;
+            let body = Rect::new(cx, content_top, cw, lines as f32 * 21.0);
+            g.body = Some(body);
+            let info_top = body.bottom() + 18.0;
+            let info_w = cw - 32.0;
             let line1 = t("tools.not_installed.info_source");
             let line2 = t("tools.not_installed.info_location");
             let n1 = est_lines(line1, info_w, 12.5).clamp(1, 2);
             let n2 = est_lines(line2, info_w, 12.5).clamp(1, 3);
-            let info_h = 12.0 + n1 as f32 * 18.0 + 6.0 + n2 as f32 * 18.0 + 12.0;
+            let info_h = 16.0 + n1 as f32 * 18.0 + 6.0 + n2 as f32 * 18.0 + 16.0;
             let ib = Rect::new(cx, info_top, cw, info_h);
             g.info_box = Some(ib);
-            g.info_line1 = Some(Rect::new(ib.x + 14.0, ib.y + 12.0, info_w, n1 as f32 * 18.0));
-            g.info_line2 = Some(Rect::new(ib.x + 14.0, ib.y + 12.0 + n1 as f32 * 18.0 + 6.0, info_w, n2 as f32 * 18.0));
-            bottom = ib.bottom() + 20.0;
+            g.info_line1 = Some(Rect::new(ib.x + 16.0, ib.y + 16.0, info_w, n1 as f32 * 18.0));
+            g.info_line2 = Some(Rect::new(ib.x + 16.0, ib.y + 16.0 + n1 as f32 * 18.0 + 6.0, info_w, n2 as f32 * 18.0));
+            centered_last = Some(ib.bottom());
             footer.push((t("tools.close"), false));
             footer.push((t("tools.install.button"), true));
         }
         ToolsPhase::Installing => {
             let title = t("tools.installing.title");
             let tlines = est_lines(title, cw, 14.0).clamp(1, 2);
-            g.body = Some(Rect::new(cx, g.divider_y + 18.0, cw, tlines as f32 * 22.0));
+            let body = Rect::new(cx, content_top, cw, tlines as f32 * 22.0);
+            g.body = Some(body);
             let detail = format!("{}\n{}", t("tools.installing.body"), t("tools.installing.no_cancel"));
             let dlines = est_lines(&detail, cw, 12.5).clamp(2, 5);
-            g.detail = Some(Rect::new(cx, g.body.unwrap().bottom() + 9.0, cw, dlines as f32 * 19.0));
-            bottom = g.detail.unwrap().bottom() + 22.0;
+            let detail = Rect::new(cx, body.bottom() + 9.0, cw, dlines as f32 * 19.0);
+            g.detail = Some(detail);
+            centered_last = Some(detail.bottom());
         }
         ToolsPhase::InstallFailed(f) | ToolsPhase::Broken(f) => {
             let lines = est_lines(&f.message, cw, 13.5).clamp(1, 4);
-            g.body = Some(Rect::new(cx, g.divider_y + 18.0, cw, lines as f32 * 21.0));
-            let mut last = g.body.unwrap().bottom();
+            let body = Rect::new(cx, content_top, cw, lines as f32 * 21.0);
+            g.body = Some(body);
+            let mut last = body.bottom();
             if let Some(path) = f.binary_path.as_deref() {
-                let top = last + 12.0;
+                let top = last + 14.0;
                 // Broken existing installs show the actual binary path in a quiet mono box.
-                let lines = tools_path_lines(path, cw - 28.0).clamp(1, TOOLS_PATH_MAX_LINES);
-                let ib = Rect::new(cx, top, cw, lines as f32 * 18.0 + 24.0);
+                let lines = tools_path_lines(path, cw - 32.0).clamp(1, TOOLS_PATH_MAX_LINES);
+                let ib = Rect::new(cx, top, cw, lines as f32 * 18.0 + 28.0);
                 g.info_box = Some(ib);
-                g.info_line1 = Some(Rect::new(ib.x + 14.0, ib.y + 12.0, cw - 28.0, lines as f32 * 18.0));
+                g.info_line1 = Some(Rect::new(ib.x + 16.0, ib.y + 14.0, cw - 32.0, lines as f32 * 18.0));
                 last = ib.bottom();
             }
-            bottom = last + 20.0;
+            centered_last = Some(last);
             if f.retryable {
                 footer.push((t("tools.close"), false));
                 footer.push((t("tools.retry.button"), true));
@@ -2326,44 +2488,61 @@ pub fn tools_layout(width: f32, height: f32, vm: &ToolsVm) -> ToolsGeometry {
             }
         }
         ToolsPhase::Installed(inst) => {
-            g.version_label = Some(Rect::new(cx, card_y + 96.0, cw, 18.0));
-            g.version_value = Some(Rect::new(cx, card_y + 115.0, cw * 0.55, 30.0));
-            g.source_label = Some(Rect::new(cx + cw * 0.45, card_y + 120.0, cw * 0.55, 22.0));
-            g.path_label = Some(Rect::new(cx, card_y + 151.0, cw, 18.0));
+            // One metadata row: label, strong mono version, provenance aligned to the right.
+            let row_y = g.divider_y + 22.0;
+            let row_h = 30.0;
+            let label = t("tools.version.label");
+            let label_w = est_width(label, 12.0).ceil() + 2.0;
+            g.version_label = Some(Rect::new(cx, row_y, label_w, row_h));
+            let source = tf("tools.source_label", &[("source", &inst.source_label)]);
+            let source_w = (est_width(&source, 12.0).ceil() + 8.0).max(64.0).min(cw);
+            let source_x = (cx + cw - source_w).max(cx);
+            g.source_label = Some(Rect::new(source_x, row_y, source_w, row_h));
+            let value_x = cx + label_w + 12.0;
+            let value_w = (source_x - 16.0 - value_x).max(48.0);
+            g.version_value = Some(Rect::new(value_x, row_y, value_w, row_h));
+
+            g.path_label = Some(Rect::new(cx, row_y + row_h + 18.0, cw, 18.0));
             let copy_label = if vm.copied { t("tools.path.copied") } else { t("tools.path.copy") };
             let copy_label_alt = if vm.copied { t("tools.path.copy") } else { t("tools.path.copied") };
             // Width is independent of the transient copied label, so the path never reflows on click.
             let copy_w = tools_button_width(copy_label, Some(16.0), 12.0, 13.0, 6.0, 82.0)
                 .max(tools_button_width(copy_label_alt, Some(16.0), 12.0, 13.0, 6.0, 82.0));
-            let path_text_w = (cw - 28.0 - copy_w - 10.0).max(80.0);
+            let path_text_w = (cw - 38.0 - copy_w).max(80.0);
             let plines = tools_path_lines(&inst.binary_path, path_text_w).clamp(1, TOOLS_PATH_MAX_LINES);
-            let box_top = g.path_label.unwrap().bottom() + 6.0;
-            let box_h = (plines as f32 * 18.0 + 24.0).max(44.0);
+            let box_top = g.path_label.unwrap().bottom() + 8.0;
+            let box_h = (plines as f32 * 18.0 + 24.0).max(48.0);
             let pb = Rect::new(cx, box_top, cw, box_h);
             g.path_box = Some(pb);
-            g.copy_btn = Some(Rect::new(pb.right() - 10.0 - copy_w, pb.y + (pb.h - control::BUTTON_COMPACT) / 2.0, copy_w, control::BUTTON_COMPACT));
-            g.path_text = Some(Rect::new(pb.x + 14.0, pb.y + 12.0, path_text_w, plines as f32 * 18.0));
+            g.copy_btn = Some(Rect::new(pb.right() - 12.0 - copy_w, pb.y + (pb.h - control::BUTTON_COMPACT) / 2.0, copy_w, control::BUTTON_COMPACT));
+            let text_h = plines as f32 * 18.0;
+            g.path_text = Some(Rect::new(pb.x + 16.0, pb.y + (pb.h - text_h) / 2.0, path_text_w, text_h));
             let mut cursor = pb.bottom();
             if let Some((note, _)) = &inst.note {
-                let nlines = est_lines(note, cw - 28.0, 12.0).clamp(1, 3);
-                let nr = Rect::new(cx, cursor + 8.0, cw, nlines as f32 * 18.0);
+                let nlines = est_lines(note, cw - 24.0, 12.0).clamp(1, 3);
+                let nr = Rect::new(cx, cursor + 10.0, cw, nlines as f32 * 18.0);
                 g.note = Some(nr);
                 g.note_lines = nlines;
                 cursor = nr.bottom();
             }
-            let sep_y = cursor + 13.0;
-            g.update_sep = Some(Rect::new(cx, sep_y, cw, 1.0));
-            let row_top = sep_y + 12.0;
+
+            // The update check is the workspace's lower status band. It stays at a stable
+            // distance from the card bottom; wrapped notes may push it down, never outside.
             let refresh_label = t("tools.update.recheck");
             let refresh_w = tools_button_width(refresh_label, Some(15.0), 12.0, 13.0, 6.0, 88.0);
-            let rb = Rect::new(cx + cw - refresh_w, row_top - 5.0, refresh_w, control::BUTTON_COMPACT);
+            let detail = tools_update_detail(&inst.update, &inst.version);
+            let detail_w = (cw - 27.0).max(80.0);
+            let dlines = est_lines(&detail, detail_w, 12.5).clamp(1, 3);
+            let update_block_h = 16.0 + 27.0 + dlines as f32 * 19.0;
+            let sep_y = (cursor + 16.0).max(g.card.bottom() - 22.0 - update_block_h);
+            g.update_sep = Some(Rect::new(cx, sep_y, cw, 1.0));
+            let row_top = sep_y + 16.0;
+            let rb = Rect::new(cx + cw - refresh_w, row_top - 4.0, refresh_w, control::BUTTON_COMPACT);
             g.refresh_btn = Some(rb);
             g.refresh_enabled = !matches!(inst.update, ToolsUpdateVm::Checking);
-            g.update_row = Some(Rect::new(cx + 27.0, row_top, (cw - 27.0 - refresh_w - 10.0).max(80.0), 22.0));
-            let detail = tools_update_detail(&inst.update, &inst.version);
-            let dlines = est_lines(&detail, cw - 27.0, 12.5).clamp(1, 3);
-            g.update_detail = Some(Rect::new(cx + 27.0, row_top + 25.0, cw - 27.0, dlines as f32 * 19.0));
-            bottom = g.update_detail.unwrap().bottom() + 18.0;
+            g.update_row = Some(Rect::new(cx + 27.0, row_top, (cw - 27.0 - refresh_w - 10.0).max(80.0), 24.0));
+            g.update_detail = Some(Rect::new(cx + 27.0, row_top + 27.0, detail_w, dlines as f32 * 19.0));
+            g.update_detail_lines = dlines;
             if inst.path_repair {
                 footer.push((t("tools.close"), false));
                 footer.push((t("tools.path.add"), true));
@@ -2373,12 +2552,22 @@ pub fn tools_layout(width: f32, height: f32, vm: &ToolsVm) -> ToolsGeometry {
         }
     }
 
-    g.card = Rect::new(card_x, card_y, card_w, (bottom - card_y).max(120.0));
+    if let Some(last) = centered_last {
+        let area_top = g.divider_y + 1.0;
+        let area_bottom = g.card.bottom();
+        let block_h = (last - content_top).max(0.0);
+        let dy = ((area_bottom - area_top - block_h) / 2.0).max(0.0) - (content_top - area_top);
+        if dy > 0.0 {
+            for r in [&mut g.body, &mut g.detail, &mut g.info_box, &mut g.info_line1, &mut g.info_line2] {
+                if let Some(rect) = r.as_mut() { rect.y += dy; }
+            }
+        }
+    }
+
     // Footer: Done is the primary action when no install/retry is offered; otherwise the
     // primary install/retry sits at the far right with a quiet Close to its left.
     let has_primary_action = footer.iter().any(|(_, p)| *p);
     let mut right = inner_x + inner_w;
-    let footer_y = bottom + footer_pad;
     if has_primary_action {
         // footer is [secondary, primary]; the primary action is placed first (rightmost).
         let primary_label = footer.last().map(|x| x.0).unwrap_or("");
@@ -2392,30 +2581,6 @@ pub fn tools_layout(width: f32, height: f32, vm: &ToolsVm) -> ToolsGeometry {
     } else if let Some((label, _)) = footer.first() {
         let dw = tools_button_width(label, None, 16.0, 14.0, 8.0, 86.0);
         g.done_btn = Some(Rect::new(right - dw, footer_y, dw, footer_h));
-    }
-    let desired_h = if footer.is_empty() { bottom + 24.0 - y0 } else { footer_y + footer_h + 16.0 - y0 };
-    let h = desired_h.min((height - 24.0).max(280.0));
-    let y = ((height - h) / 2.0).round().max(8.0);
-    let dy = y - y0;
-    // Rebase every vertical coordinate from the provisional top to the centred panel.
-    g.panel = Rect::new(x, y, w, h);
-    g.title_y += dy;
-    g.icon.y += dy;
-    g.close_btn.y += dy;
-    g.card.y += dy;
-    g.tile.y += dy;
-    g.name_y += dy;
-    g.tagline_y += dy;
-    g.status_pill.y += dy;
-    g.divider_y += dy;
-    for r in [
-        &mut g.body, &mut g.detail, &mut g.info_box, &mut g.info_line1, &mut g.info_line2,
-        &mut g.version_label, &mut g.version_value, &mut g.source_label, &mut g.path_label,
-        &mut g.path_box, &mut g.path_text, &mut g.copy_btn, &mut g.note,
-        &mut g.update_sep, &mut g.update_row, &mut g.update_detail, &mut g.refresh_btn,
-        &mut g.primary_btn, &mut g.secondary_btn, &mut g.done_btn,
-    ] {
-        if let Some(rect) = r.as_mut() { rect.y += dy; }
     }
     g
 }
@@ -3629,6 +3794,16 @@ mod tests {
         }
     }
 
+    /// Synthetic catalog entries exercise the rail layout before a second real tool exists.
+    fn sample_tools_catalog() -> Vec<ToolCatalogItemVm> {
+        vec![
+            ToolCatalogItemVm { name: t("tools.name").into(), tagline: t("tools.tagline").into(), summary: t("tools.item.installed").replace("{version}", "2.1.353"), tone: Tone::Success },
+            ToolCatalogItemVm { name: "Second tool".into(), tagline: "A second workspace".into(), summary: t("tools.status.not_installed").into(), tone: Tone::Neutral },
+            ToolCatalogItemVm { name: "Third tool".into(), tagline: "A third workspace".into(), summary: t("tools.status.scanning").into(), tone: Tone::Info },
+            ToolCatalogItemVm { name: "Fourth tool".into(), tagline: "A fourth workspace".into(), summary: t("tools.status.failed").into(), tone: Tone::Warning },
+        ]
+    }
+
     #[test]
     fn tools_button_stays_between_settings_and_add_in_both_languages() {
         use claude_switch::i18n::Lang;
@@ -3702,8 +3877,22 @@ mod tests {
                         for r in [g.icon, g.close_btn, g.tile, g.status_pill, g.card] {
                             assert!(r.x >= p.x && r.right() <= p.right() + 0.01 && r.y >= p.y && r.bottom() <= p.bottom() + 0.01, "{name}: {r:?} outside {p:?}");
                         }
-                        assert!(g.status_pill.x >= g.tile.right() + 12.0 + 80.0 + 10.0, "{name}: header labels need room beside the tile and status pill");
-                        assert!(g.status_pill.right() <= g.card.right() - 20.0 + 0.01);
+                        assert!(g.status_pill.x >= g.tile.right() + 14.0 + 80.0 + 12.0, "{name}: header labels need room beside the tile and status pill");
+                        assert!(g.status_pill.right() <= g.card.right() - 24.0 + 0.01);
+                        assert_eq!((p.w, p.h), (TOOLS_W, TOOLS_H), "{name}: single tool keeps one stable surface size");
+                        assert!(g.rail_items.is_empty() && g.rail_title.is_none(), "{name}: rail stays hidden for one tool");
+                        // Every content rectangle stays inside the workspace card, including
+                        // wrapped notes, long paths and multi-line update explanations.
+                        for r in [
+                            g.body, g.detail, g.info_box, g.info_line1, g.info_line2,
+                            g.version_label, g.version_value, g.source_label, g.path_label,
+                            g.path_box, g.path_text, g.copy_btn, g.note,
+                            g.update_sep, g.update_row, g.update_detail, g.refresh_btn,
+                        ].into_iter().flatten() {
+                            assert!(r.x >= g.card.x && r.right() <= g.card.right() + 0.01, "{name}: content {r:?} leaves card horizontally");
+                            assert!(r.bottom() <= g.card.bottom() + 0.01, "{name}: content {r:?} spills past card bottom {:?}", g.card);
+                            assert!(r.y >= g.card.y && r.bottom() <= g.card.bottom() + 0.01, "{name}: content {r:?} outside card vertically");
+                        }
                         let targets = g.focus_targets(&vm);
                         let interactive = g.primary_btn.is_some() || g.secondary_btn.is_some() || g.done_btn.is_some() || matches!(phase, ToolsPhase::Installed(_));
                         assert_eq!(!targets.is_empty(), interactive, "{name}: interactive controls match focus targets");
@@ -3773,6 +3962,151 @@ mod tests {
         let vm = ToolsVm { phase: ToolsPhase::Installed(ToolsInstalledVm { binary_path: "x".repeat(600), ..sample_tools_installed() }), ..Default::default() };
         let g = tools_layout(1000.0, 720.0, &vm);
         assert_eq!(g.path_text.unwrap().h, TOOLS_PATH_MAX_LINES as f32 * 18.0);
+        // Breaks land after folder separators instead of inside a folder or package name.
+        let npm = r"C:\Users\Administrator\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe";
+        for width in [426.0f32, 568.0] {
+            let lines = tools_path_wrap(npm, width);
+            assert_eq!(lines.len(), 2, "{width}: {lines:?}");
+            assert_eq!(lines.concat(), npm, "wrapping never drops or adds path characters");
+            assert!(lines[0].ends_with('\\'), "{width}: first line ends at a folder boundary: {lines:?}");
+            assert!(lines[1].starts_with("claude-code\\") || lines[1].starts_with("@anthropic-ai\\"), "{width}: package name stays intact: {lines:?}");
+            assert!(lines.iter().all(|line| line.chars().map(tools_path_char_width).sum::<f32>() <= width + 0.01));
+            assert!(lines[1].ends_with("\\bin\\claude.exe"));
+        }
+        // An unbroken segment wider than the column still falls back to character wrapping.
+        let long = format!("C:\\tools\\{}\\claude.exe", "very-long-segment-".repeat(8));
+        let lines = tools_path_wrap(&long, 180.0);
+        assert!(lines.len() > 3 && lines.concat() == long);
+        assert!(lines.iter().all(|line| line.chars().map(tools_path_char_width).sum::<f32>() <= 180.01));
+        assert_eq!(tools_path_lines(&long, 180.0), tools_path_wrap(&long, 180.0).len());
+    }
+
+    #[test]
+    fn tools_single_tool_uses_full_width_and_keeps_version_and_source_on_one_row() {
+        use claude_switch::i18n::Lang;
+        for lang in [Lang::En, Lang::ZhCn] {
+            i18n::with_lang(lang, || {
+                let vm = ToolsVm {
+                    catalog: vec![ToolCatalogItemVm {
+                        name: t("tools.name").into(),
+                        tagline: t("tools.tagline").into(),
+                        summary: t("tools.item.installed").replace("{version}", "2.1.353"),
+                        tone: Tone::Success,
+                    }],
+                    phase: ToolsPhase::Installed(sample_tools_installed()),
+                    ..Default::default()
+                };
+                for (w, h) in [(1000.0f32, 720.0f32), (1252.0, 920.0), (1920.0, 1040.0)] {
+                    let g = tools_layout(w, h, &vm);
+                    assert_eq!((g.panel.w, g.panel.h), (TOOLS_W, TOOLS_H), "{lang:?} {w}: expanded stable surface");
+                    assert_eq!(g.rail_items.len(), 0, "one tool hides the rail");
+                    assert_eq!(g.rail_title, None);
+                    assert_eq!(g.card.x, g.panel.x + 24.0, "single workspace starts at the left inset");
+                    assert!((g.card.right() - (g.panel.right() - 24.0)).abs() < 0.01);
+                    let label = g.version_label.unwrap();
+                    let value = g.version_value.unwrap();
+                    let source = g.source_label.unwrap();
+                    assert!(label.x >= g.card.x + 23.99 && label.right() < value.x, "{lang:?} {w}: label precedes version");
+                    assert!((value.x - label.right() - 12.0).abs() < 0.01, "{lang:?} {w}: fixed breathing room after the label");
+                    assert!(value.right() + 16.0 <= source.x + 0.01, "{lang:?} {w}: version and source never collide");
+                    assert!((source.right() - (g.card.right() - 24.0)).abs() < 1.0, "{lang:?} {w}: source hugs the right content edge");
+                    assert_eq!(label.y, value.y);
+                    assert_eq!(value.y, source.y);
+                    assert_eq!((label.h, value.h, source.h), (30.0, 30.0, 30.0));
+                    // The two-line source still fits beside the version in both shipped languages.
+                    assert!(source.w >= est_width(&tf("tools.source_label", &[("source", &t("tools.source.native"))]), 12.0));
+                    assert!(g.divider_y > g.tile.bottom() + 20.0, "roomy header keeps a clear gap above the divider");
+                }
+            });
+        }
+        i18n::with_lang(Lang::ZhCn, || assert_eq!(t("tools.name"), "Claude Code 安装器"));
+        i18n::with_lang(Lang::En, || assert_eq!(t("tools.name"), "Claude Code Installer"));
+    }
+
+    #[test]
+    fn tools_catalog_rail_stacks_cards_beside_the_workspace_and_stays_reachable() {
+        use claude_switch::i18n::Lang;
+        for lang in [Lang::En, Lang::ZhCn] {
+            i18n::with_lang(lang, || {
+                let catalog = sample_tools_catalog();
+                let mut vm = ToolsVm {
+                    catalog: catalog.clone(),
+                    selected: 1,
+                    phase: ToolsPhase::Installed(sample_tools_installed()),
+                    ..Default::default()
+                };
+                assert_eq!(vm.active_tool().map(|t| t.name.as_str()), Some("Second tool"));
+                vm.selected = usize::MAX;
+                assert_eq!(vm.active_index(), catalog.len() - 1, "stale selection clamps to the last registered tool");
+                assert_eq!(vm.active_tool().map(|t| t.name.as_str()), Some("Fourth tool"));
+                vm.selected = 1;
+                for (w, h) in [(1000.0f32, 720.0f32), (1252.0, 920.0), (1920.0, 1040.0)] {
+                    let g = tools_layout(w, h, &vm);
+                    assert_eq!((g.panel.w, g.panel.h), (TOOLS_CATALOG_W, TOOLS_H), "{lang:?} {w}: catalog surface");
+                    assert!(g.panel.x >= 0.0 && g.panel.right() <= w + 0.01);
+                    let title = g.rail_title.expect("catalog shows the rail heading");
+                    assert_eq!(g.rail_items.len(), catalog.len(), "every registered tool gets a card while it fits");
+                    assert!(title.y >= g.card.y && title.bottom() <= g.rail_items[0].y, "heading sits above the first card");
+                    for (i, r) in g.rail_items.iter().enumerate() {
+                        assert_eq!((r.x, r.w, r.h), (g.panel.x + 24.0, TOOLS_RAIL_W, TOOLS_RAIL_ITEM_H));
+                        assert!(r.y >= g.card.y && r.bottom() <= g.card.bottom() + 0.01, "rail card {i} stays inside the body");
+                        if i > 0 {
+                            assert!((r.y - g.rail_items[i - 1].bottom() - TOOLS_RAIL_ITEM_GAP).abs() < 0.01, "cards stack downward with a fixed gap");
+                        }
+                        assert_eq!(g.hit(r.cx(), r.cy(), &vm), Some(Hit::ToolsItem(i)), "card {i} is clickable");
+                        assert_eq!(g.hit(r.x + 2.0, r.y + 2.0, &vm), Some(Hit::ToolsItem(i)), "whole card is the target");
+                    }
+                    assert!((g.card.x - g.rail_items[0].right() - TOOLS_RAIL_GAP).abs() < 0.01, "workspace clears the rail by one gap");
+                    assert!((g.card.right() - (g.panel.right() - 24.0)).abs() < 0.01);
+                    assert!(g.hit(g.rail_items[0].x - 4.0, g.rail_items[0].cy(), &vm).is_none(), "outside the rail cards is inert");
+                    let targets = g.focus_targets(&vm);
+                    let hits: Vec<Hit> = targets.iter().map(|x| x.0).collect();
+                    let mut expected: Vec<Hit> = (0..catalog.len()).map(Hit::ToolsItem).collect();
+                    expected.extend([Hit::ToolsCopyPath, Hit::ToolsRefresh, Hit::ToolsDone]);
+                    assert_eq!(hits, expected, "rail cards lead keyboard focus, then workspace controls");
+                    for (i, (hit, r)) in targets.iter().take(catalog.len()).enumerate() {
+                        assert_eq!(hit, &Hit::ToolsItem(i));
+                        assert_eq!(g.hit(r.cx(), r.cy(), &vm), Some(Hit::ToolsItem(i)));
+                    }
+                    // Not one rail card overlaps another or the detail card.
+                    for (i, a) in g.rail_items.iter().enumerate() {
+                        for b in g.rail_items.iter().skip(i + 1).chain(std::iter::once(&g.card)) {
+                            assert!(!(a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()), "{lang:?} {w}: overlap {a:?} {b:?}");
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn tools_catalog_summary_and_tone_track_the_detail_phase() {
+        use claude_switch::i18n::Lang;
+        i18n::with_lang(Lang::ZhCn, || {
+            let installed = ToolsPhase::Installed(sample_tools_installed());
+            assert_eq!(tools_summary_label(&installed), "已安装 · 2.1.353");
+            assert_eq!(tools_phase_tone(&installed), Tone::Success);
+            let mut unversioned = sample_tools_installed();
+            unversioned.version.clear();
+            let unversioned = ToolsPhase::Installed(unversioned);
+            assert_eq!(tools_summary_label(&unversioned), t("tools.status.installed"));
+            assert_eq!(tools_summary_label(&ToolsPhase::NotInstalled), t("tools.status.not_installed"));
+            assert_eq!(tools_summary_label(&ToolsPhase::Scanning), t("tools.status.scanning"));
+            for (phase, tone) in [
+                (ToolsPhase::Scanning, Tone::Info),
+                (ToolsPhase::Installing, Tone::Info),
+                (ToolsPhase::Installed(sample_tools_installed()), Tone::Success),
+                (ToolsPhase::NotInstalled, Tone::Neutral),
+                (ToolsPhase::Unsupported, Tone::Neutral),
+                (ToolsPhase::InstallFailed(ToolsFailureVm::default()), Tone::Warning),
+                (ToolsPhase::Broken(ToolsFailureVm::default()), Tone::Warning),
+            ] {
+                assert_eq!(tools_phase_tone(&phase), tone);
+            }
+        });
+        i18n::with_lang(Lang::En, || {
+            assert_eq!(tools_summary_label(&ToolsPhase::Installed(sample_tools_installed())), "Installed · 2.1.353");
+        });
     }
 
     #[test]
