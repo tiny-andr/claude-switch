@@ -75,7 +75,14 @@ fn paint_tool_rail(c: &mut Canvas, vm: &ToolsVm, g: &ToolsGeometry) {
             mix(SURFACE_WARM, SURFACE, 140)
         };
         c.fill_round_rect(tile, 11.0, tile_bg);
-        let rail_icon = if i == 1 { Icon::Sliders } else { Icon::Tools };
+        let rail_icon = match i {
+            1 => Icon::Sliders,
+            2 => match vm.export.as_ref().map(|e| e.mode) {
+                Some(TransferMode::Import) => Icon::Import,
+                _ => Icon::Export,
+            },
+            _ => Icon::Tools,
+        };
         icons::draw(c, rail_icon, Rect::new(tile.cx() - 9.0, tile.cy() - 9.0, 18.0, 18.0), if selected { ACCENT_ON } else { ACCENT }, 1.8);
 
         let tx = tile.right() + 10.0;
@@ -125,6 +132,12 @@ pub fn paint_tools_surface(c: &mut Canvas, vm: &ToolsVm, g: &ToolsGeometry) {
     if vm.selected == 1 {
         if let (Some(inj), Some(ig)) = (vm.injector.as_ref(), g.injector.as_ref()) {
             paint_injector(c, vm, g, ig, inj, card_bg);
+            return;
+        }
+    }
+    if vm.selected == 2 {
+        if let (Some(exp), Some(eg)) = (vm.export.as_ref(), g.export.as_ref()) {
+            paint_export(c, vm, g, eg, exp);
             return;
         }
     }
@@ -393,6 +406,170 @@ fn paint_injector(c: &mut Canvas, vm: &ToolsVm, g: &ToolsGeometry, ig: &Injector
                 }
             }
         }
+    }
+}
+
+/// Painted chassis behind a compact native EDIT: warm input fill, rounded border and the
+/// shared accent glow while focused. The native child paints only the text line on top.
+fn paint_export_input(c: &mut Canvas, r: Rect, focused: bool, enabled: bool) {
+    let radius = 10.0;
+    if focused {
+        let glow = Rect::new(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0);
+        c.stroke_round_rect(glow, radius + 3.0, FOCUS_RING, 3.5);
+    }
+    c.fill_round_rect(r, radius, super::view_editor::INPUT_BG);
+    if focused {
+        c.stroke_round_rect(r, radius, ACCENT, 1.5);
+    } else if enabled {
+        c.stroke_round_rect(r, radius, BORDER, 1.0);
+    } else {
+        c.stroke_round_rect(r, radius, BORDER_SOFT, 1.0);
+    }
+}
+
+/// One segment of the header's recessed Export | Import switch. Mirrors the Settings scheme
+/// selector: selected segment is a raised Surface pill with accent semibold text, the other
+/// stays quiet Medium text. Both segments are real buttons with their own hover/focus ring.
+fn paint_transfer_mode_button(c: &mut Canvas, r: Rect, label: &str, selected: bool, hover: bool, pressed: bool, focused: bool, enabled: bool) {
+    let radius = 9.0;
+    let face = r.inset(1.0, 1.0);
+    if selected {
+        let fill = if !enabled {
+            mix(SURFACE_WARM, SURFACE, 160)
+        } else if pressed {
+            WARM_ACTIVE
+        } else if hover {
+            mix(WARM_ACTIVE, SURFACE, 70)
+        } else {
+            SURFACE
+        };
+        c.fill_round_rect(face, radius, fill);
+        c.stroke_round_rect(face, radius, if enabled { mix(ACCENT, BORDER, 110) } else { BORDER_SOFT }, 1.0);
+    } else if enabled && (hover || pressed) {
+        c.fill_round_rect(face, radius, if pressed { mix(SURFACE_WARM, WARM_ACTIVE, 150) } else { mix(SURFACE_WARM, SURFACE, 170) });
+    }
+    let color = if !enabled {
+        mix(MUTED, SURFACE_WARM, 120)
+    } else if selected {
+        ACCENT_ACTIVE
+    } else {
+        FG2
+    };
+    c.text(label, r, body(13.0, if selected { Weight::Semibold } else { Weight::Medium }), color, HAlign::Center, VAlign::Middle);
+    if focused && enabled {
+        draw_focus_ring(c, face, radius, argb(140, ACCENT));
+    }
+}
+
+/// Model-config transfer workspace (export and import share one form): header with mode
+/// switch and status pill, two quiet fields (path + optional ZIP password), one contextual
+/// guidance/result lane, and a single bottom action. Native EDIT children render the field
+/// text; it is never copied into the paint snapshot.
+fn paint_export(c: &mut Canvas, vm: &ToolsVm, g: &ToolsGeometry, eg: &ExportGeometry, exp: &ExportVm) {
+    let card = g.card;
+    let enabled = !exp.busy;
+    let focused = g.focused_hit(vm);
+    let importing = exp.mode == TransferMode::Import;
+    c.fill_round_rect(g.tile, 14.0, mix(SURFACE_WARM, SURFACE, 165));
+    icons::draw(c, if importing { Icon::Import } else { Icon::Export }, Rect::new(g.tile.cx() - 12.0, g.tile.cy() - 12.0, 24.0, 24.0), ACCENT, 1.8);
+
+    // Export | Import switch in one recessed track; right-aligned above the status pill.
+    let track = eg.mode_track;
+    c.fill_round_rect(track, 10.0, if enabled { mix(SURFACE_WARM, SURFACE, 122) } else { mix(SURFACE_WARM, SURFACE, 70) });
+    for (hit, rect, key, selected) in [
+        (Hit::ToolsExportModeExport, eg.mode_export_btn, "export.mode.export", !importing),
+        (Hit::ToolsExportModeImport, eg.mode_import_btn, "export.mode.import", importing),
+    ] {
+        paint_transfer_mode_button(
+            c,
+            rect,
+            t(key),
+            selected,
+            enabled && vm.hover == Some(hit),
+            enabled && vm.pressed == Some(hit),
+            enabled && focused == Some(hit),
+            enabled,
+        );
+    }
+
+    let pill = g.status_pill;
+    let (pill_bg, pill_border, pill_fg) = match exp.summary_tone {
+        Tone::Success => (CURRENT_PILL_BG, CURRENT_PILL_BORDER, CURRENT_TEXT),
+        Tone::Warning => (mix(WARN, SURFACE, 30), mix(WARN, SURFACE, 80), WARN_TEXT),
+        Tone::Error => (mix(DANGER, SURFACE, 24), mix(DANGER, SURFACE, 80), DANGER_TEXT),
+        Tone::Info => (mix(SURFACE_WARM, SURFACE, 150), BORDER_SOFT, INFO_TEXT),
+        Tone::Neutral => (mix(SURFACE_WARM, SURFACE, 150), BORDER_SOFT, FG2),
+    };
+    c.fill_round_rect(pill, pill.h / 2.0, pill_bg);
+    c.stroke_round_rect(pill, pill.h / 2.0, pill_border, 1.0);
+    c.text_ellipsis(&exp.summary, pill, body(12.5, Weight::Medium), pill_fg, HAlign::Center, VAlign::Middle);
+
+    let active_tool = vm.active_tool();
+    let name = active_tool.map(|t| t.name.as_str()).unwrap_or("");
+    let tagline = active_tool.map(|t| t.tagline.as_str()).unwrap_or("");
+    // The right-hand cluster is stacked; the wider element (mode switch or a long
+    // status pill) bounds the title/tagline lane.
+    let controls_left = eg.mode_track.x.min(g.status_pill.x);
+    let name_w = (controls_left - 12.0 - (g.tile.right() + 14.0)).max(80.0);
+    c.text_ellipsis(name, Rect::new(g.tile.right() + 14.0, g.name_y, name_w, 24.0), body(17.5, Weight::Semibold), FG, HAlign::Left, VAlign::Middle);
+    c.text_ellipsis(tagline, Rect::new(g.tile.right() + 14.0, g.tagline_y, name_w, 19.0), body(12.5, Weight::Regular), MUTED, HAlign::Left, VAlign::Middle);
+
+    let cx = card.x + 24.0;
+    let cw = card.w - 48.0;
+    c.fill_rect(Rect::new(cx, g.divider_y, cw, 1.0), BORDER_SOFT);
+
+    let label_col = |on: bool| if on { FG } else { apply_muted(FG) };
+    let path_label_key = if importing { "import.field.path" } else { "export.field.path" };
+    let hint_key = if importing { "import.field.password_hint" } else { "export.field.password_hint" };
+    c.text_ellipsis(t(path_label_key), eg.path_label, body(13.0, Weight::Semibold), label_col(enabled), HAlign::Left, VAlign::Middle);
+    c.text_ellipsis(t("export.field.password"), eg.password_label, body(13.0, Weight::Semibold), label_col(enabled), HAlign::Left, VAlign::Middle);
+    c.text_ellipsis(t(hint_key), eg.password_hint, body(12.0, Weight::Regular), if enabled { MUTED } else { apply_muted(MUTED) }, HAlign::Right, VAlign::Middle);
+
+    paint_export_input(c, eg.path_input, focused == Some(Hit::ToolsExportPath), enabled);
+    paint_export_input(c, eg.password_input, focused == Some(Hit::ToolsExportPassword), enabled);
+    if let Some(r) = eg.browse_btn {
+        let st = BtnState::under(SURFACE)
+            .disabled(!enabled)
+            .hover(enabled && vm.hover == Some(Hit::ToolsExportBrowse))
+            .pressed(enabled && vm.pressed == Some(Hit::ToolsExportBrowse))
+            .focused(enabled && focused == Some(Hit::ToolsExportBrowse));
+        draw_button(c, r, ButtonStyle::Outline, None, t("export.action.browse"), 13.0, 16.0, 6.0, 14.0, 10.0, &st);
+    }
+
+    let r = eg.message;
+    let (icon, color) = match exp.message_tone {
+        Tone::Success => (Icon::CheckCircle, SUCCESS_TEXT),
+        Tone::Warning => (Icon::Alert, WARN_TEXT),
+        Tone::Error => (Icon::Alert, DANGER_TEXT),
+        Tone::Info => (Icon::Info, INFO_TEXT),
+        Tone::Neutral => (Icon::Info, MUTED),
+    };
+    icons::draw(c, icon, Rect::new(r.x, r.y + 2.0, 15.0, 15.0), color, 1.8);
+    c.paragraph(&exp.message, r.x + 23.0, r.y, (r.w - 23.0).max(80.0), body(12.5, Weight::Medium), color, 19.0, eg.message_lines.max(1));
+
+    if let Some(sep) = eg.action_sep {
+        c.fill_rect(sep, BORDER_SOFT);
+    }
+    if let Some(r) = eg.submit_btn {
+        let armed = !importing && exp.overwrite_armed && exp.can_export;
+        let style = if armed { ButtonStyle::Danger } else { ButtonStyle::Primary };
+        let label = if importing {
+            if exp.busy { t("import.action.importing") } else { t("import.action.import") }
+        } else if exp.busy {
+            t("export.action.exporting")
+        } else if armed {
+            t("export.action.overwrite")
+        } else {
+            t("export.action.export")
+        };
+        // Busy keeps full-strength color so the in-progress label stays legible; the hit target
+        // is absent while busy, so it cannot be activated again.
+        let st = BtnState::under(SURFACE)
+            .disabled(!exp.can_export && !exp.busy)
+            .hover(exp.can_export && vm.hover == Some(Hit::ToolsExportSubmit))
+            .pressed(exp.can_export && vm.pressed == Some(Hit::ToolsExportSubmit))
+            .focused(exp.can_export && focused == Some(Hit::ToolsExportSubmit));
+        draw_button(c, r, style, None, label, 14.0, 18.0, 8.0, 18.0, 8.0, &st);
     }
 }
 
@@ -1012,5 +1189,247 @@ mod tests {
             });
         }
     }
+
+
+    fn sample_export_tools(exp: ExportVm) -> ToolsVm {
+        let summary = exp.summary.clone();
+        let tone = exp.summary_tone;
+        ToolsVm {
+            catalog: vec![
+                ToolCatalogItemVm { name: t("tools.name").into(), tagline: t("tools.tagline").into(), summary: t("tools.status.installed").into(), tone: Tone::Success },
+                ToolCatalogItemVm { name: t("tools.inject.name").into(), tagline: t("tools.inject.tagline").into(), summary: t("tools.inject.summary.idle").into(), tone: Tone::Neutral },
+                ToolCatalogItemVm { name: t("tools.export.name").into(), tagline: t("tools.export.tagline").into(), summary, tone },
+            ],
+            selected: 2,
+            injector: None,
+            export: Some(exp),
+            ..Default::default()
+        }
+    }
+
+    fn sample_export_states() -> Vec<ExportVm> {
+        let name = "ClaudeSwitch-export-20261222-013045.zip";
+        let long_name = "ClaudeSwitch-quarterly-backup-for-the-example-organisation-20261221.zip";
+        // NTFS allows a 255-unit file name; neither edge case may push the result under the bar.
+        let widest_cjk = format!("{}.zip", "配".repeat(251));
+        let widest_ascii = format!("{}.zip", "W".repeat(251));
+        let base = ExportVm {
+            mode: TransferMode::Export,
+            provider_count: 2,
+            password_set: false,
+            busy: false,
+            overwrite_armed: false,
+            can_export: true,
+            summary: tf("export.summary.providers", &[("count", "2")]),
+            summary_tone: Tone::Neutral,
+            message: t("export.notice.unencrypted").into(),
+            message_tone: Tone::Warning,
+        };
+        vec![
+            base.clone(),
+            ExportVm { password_set: true, message: t("export.notice.encrypted").into(), message_tone: Tone::Success, ..base.clone() },
+            ExportVm { overwrite_armed: true, summary: t("export.summary.confirm").into(), summary_tone: Tone::Warning, message: tf("export.confirm.overwrite", &[("name", "ClaudeSwitch-export-20261222-013045.zip")]), message_tone: Tone::Warning, ..base.clone() },
+            ExportVm { busy: true, can_export: false, summary: t("export.summary.busy").into(), summary_tone: Tone::Info, message: t("export.notice.busy").into(), message_tone: Tone::Info, ..base.clone() },
+            ExportVm { summary: t("export.summary.success").into(), summary_tone: Tone::Success, password_set: true, message: tf("export.success.encrypted", &[("count", "2"), ("name", name)]), message_tone: Tone::Success, ..base.clone() },
+            ExportVm { summary: t("export.summary.success").into(), summary_tone: Tone::Success, message: tf("export.success.plain", &[("count", "2"), ("name", long_name)]), message_tone: Tone::Warning, ..base.clone() },
+            ExportVm { summary: t("export.summary.success").into(), summary_tone: Tone::Success, message: tf("export.success.plain", &[("count", "12"), ("name", "ClaudeSwitch-季度配置备份-示例组织-供应商全量导出-20261221.zip")]), message_tone: Tone::Warning, ..base.clone() },
+            ExportVm { summary: t("export.summary.failed").into(), summary_tone: Tone::Error, message: tf("export.error.exists", &[("name", "ClaudeSwitch-季度配置备份-示例组织-供应商全量导出-20261221.zip")]), message_tone: Tone::Error, ..base.clone() },
+            ExportVm { summary: t("export.summary.success").into(), summary_tone: Tone::Success, message: tf("export.success.plain", &[("count", "12"), ("name", &widest_cjk)]), message_tone: Tone::Warning, ..base.clone() },
+            ExportVm { summary: t("export.summary.success").into(), summary_tone: Tone::Success, password_set: true, message: tf("export.success.encrypted", &[("count", "12"), ("name", &widest_ascii)]), message_tone: Tone::Success, ..base.clone() },
+            ExportVm { summary: t("export.summary.failed").into(), summary_tone: Tone::Error, message: t("export.error.write").into(), message_tone: Tone::Error, ..base.clone() },
+            ExportVm { provider_count: 0, can_export: false, summary: t("export.summary.empty").into(), summary_tone: Tone::Neutral, message: t("export.notice.no_providers").into(), message_tone: Tone::Warning, ..base },
+        ]
+    }
+
+    fn sample_import_states() -> Vec<ExportVm> {
+        let counts = [("imported", "2"), ("skipped", "1"), ("renamed", "1")];
+        let base = ExportVm {
+            mode: TransferMode::Import,
+            provider_count: 2,
+            password_set: false,
+            busy: false,
+            overwrite_armed: false,
+            can_export: false,
+            summary: t("import.summary.ready").into(),
+            summary_tone: Tone::Neutral,
+            message: t("import.notice.pick").into(),
+            message_tone: Tone::Neutral,
+        };
+        vec![
+            base.clone(),
+            ExportVm { can_export: true, password_set: true, message: t("import.notice.ready").into(), message_tone: Tone::Info, ..base.clone() },
+            ExportVm { busy: true, password_set: true, summary: t("import.summary.busy").into(), summary_tone: Tone::Info, message: t("import.notice.busy").into(), message_tone: Tone::Info, ..base.clone() },
+            ExportVm { summary: t("import.summary.success").into(), summary_tone: Tone::Success, password_set: true, message: tf("import.success.encrypted", &counts), message_tone: Tone::Success, ..base.clone() },
+            ExportVm { summary: t("import.summary.success").into(), summary_tone: Tone::Success, password_set: true, message: tf("import.success.plain_zip", &counts), message_tone: Tone::Warning, ..base.clone() },
+            ExportVm { summary: t("import.summary.success").into(), summary_tone: Tone::Success, password_set: false, message: tf("import.success.json", &counts), message_tone: Tone::Warning, ..base.clone() },
+            ExportVm { summary: t("import.summary.failed").into(), summary_tone: Tone::Error, message: t("import.error.password_required").into(), message_tone: Tone::Error, ..base.clone() },
+            ExportVm { summary: t("import.summary.failed").into(), summary_tone: Tone::Error, password_set: true, message: t("import.error.wrong_password").into(), message_tone: Tone::Error, ..base.clone() },
+            ExportVm { summary: t("import.summary.failed").into(), summary_tone: Tone::Error, message: tf("import.error.invalid_provider", &[("position", "2")]), message_tone: Tone::Error, ..base },
+        ]
+    }
+
+    /// Both directions of the transfer workspace paint every state in both languages at the
+    /// minimum window and HiDPI. Its mode switch, two fields and single action stay inside the
+    /// shared card, every enabled control is clickable, disabled/busy states drop out of the
+    /// focus order, and the rail paints the third tool with the direction's tray icon.
+    #[test]
+    fn export_workspace_paints_all_states_and_exposes_only_live_controls() {
+        use claude_switch::i18n::Lang;
+        for lang in [Lang::En, Lang::ZhCn] {
+            i18n::with_lang(lang, || {
+                let states: Vec<ExportVm> = sample_export_states().into_iter().chain(sample_import_states()).collect();
+                for (state_index, exp) in states.into_iter().enumerate() {
+                    for (w, h, scale) in [(1000.0f32, 720.0f32, 1.0f32), (1252.0, 920.0, 1.5)] {
+                        let mut vm = sample_export_tools(exp.clone());
+                        let g = tools_layout(w, h, &vm);
+                        let eg = g.export.as_ref().expect("export geometry for third tool");
+                        assert!(g.injector.is_none());
+                        assert_eq!(g.rail_items.len(), 3);
+                        assert_eq!(g.close_enabled, !exp.busy);
+                        for (name, r) in [("path label", eg.path_label), ("path input", eg.path_input), ("password label", eg.password_label), ("password hint", eg.password_hint), ("password input", eg.password_input), ("message", eg.message)] {
+                            assert!(r.x >= g.card.x && r.right() <= g.card.right() && r.y >= g.divider_y && r.bottom() <= g.card.bottom(), "{lang:?} state {state_index}: {name} outside card: {r:?} in {:?}", g.card);
+                        }
+                        let sep = eg.action_sep.expect("action separator");
+                        let submit = eg.submit_btn.expect("export button");
+                        assert!(eg.path_label.bottom() < eg.path_input.y && eg.path_input.bottom() < eg.password_label.y);
+                        assert!(eg.password_label.bottom() < eg.password_input.y);
+                        assert!(eg.password_input.bottom() < eg.message.y);
+                        assert!(eg.message.bottom() < sep.y, "{lang:?} state {state_index}: message clears the action bar");
+                        assert!(sep.y > eg.message.y && submit.y > sep.y && submit.bottom() <= g.card.bottom() - 8.0 + 0.01);
+                        assert!(submit.x >= g.card.x + 24.0 && submit.right() <= g.card.right() - 24.0 + 0.01);
+
+                        let targets = g.focus_targets(&vm);
+                        let hits: Vec<Hit> = targets.iter().map(|(hit, _)| *hit).collect();
+                        if exp.busy {
+                            assert!(hits.is_empty(), "exporting locks every control, including inert rail cards");
+                        } else {
+                            let mut expected = vec![
+                                Hit::ToolsItem(0), Hit::ToolsItem(1), Hit::ToolsItem(2),
+                                Hit::ToolsExportModeExport, Hit::ToolsExportModeImport,
+                                Hit::ToolsExportPath, Hit::ToolsExportBrowse, Hit::ToolsExportPassword,
+                            ];
+                            if exp.can_export { expected.push(Hit::ToolsExportSubmit); }
+                            assert_eq!(hits, expected, "{lang:?} state {state_index} {:?}", exp.mode);
+                            for (hit, r) in &targets {
+                                assert_eq!(g.hit(r.cx(), r.cy(), &vm), Some(*hit), "{lang:?} state {state_index}: {hit:?} is clickable");
+                            }
+                        }
+                        // Browse sits beside the path field, inside the card, with a real gap so a
+                        // click can never fall between the two controls.
+                        let browse = eg.browse_btn.expect("browse button beside the path field");
+                        assert_eq!(browse.y, eg.path_input.y);
+                        assert_eq!(browse.h, eg.path_input.h);
+                        assert!(browse.x >= eg.path_input.right() + 8.0, "{lang:?} state {state_index}: path field clears Browse");
+                        assert!(browse.right() <= g.card.right() - 24.0 + 0.01);
+                        if exp.busy {
+                            assert_eq!(g.hit(browse.cx(), browse.cy(), &vm), None, "Browse is inert while exporting");
+                        } else {
+                            assert_eq!(g.hit(browse.cx(), browse.cy(), &vm), Some(Hit::ToolsExportBrowse));
+                        }
+                        if exp.can_export {
+                            assert_eq!(g.hit(submit.cx(), submit.cy(), &vm), Some(Hit::ToolsExportSubmit));
+                            assert_eq!(g.hit(eg.path_input.cx(), eg.path_input.cy(), &vm), Some(Hit::ToolsExportPath));
+                            assert_eq!(g.hit(eg.password_input.cx(), eg.password_input.cy(), &vm), Some(Hit::ToolsExportPassword));
+                            vm.hover = Some(Hit::ToolsExportSubmit);
+                            vm.pressed = Some(Hit::ToolsExportSubmit);
+                        } else {
+                            assert_eq!(g.hit(submit.cx(), submit.cy(), &vm), None, "{lang:?} state {state_index}: disabled/exporting button is inert");
+                        }
+                        if !exp.busy {
+                            // Segment geometry: two equal halves in one track above the pill,
+                            // both inside the card and separated from the title lane.
+                            assert_eq!(eg.mode_track, Rect::new(eg.mode_export_btn.x, eg.mode_export_btn.y, eg.mode_export_btn.w + eg.mode_import_btn.w, eg.mode_export_btn.h));
+                            assert_eq!(eg.mode_export_btn.right(), eg.mode_import_btn.x);
+                            assert_eq!(eg.mode_export_btn.w, eg.mode_import_btn.w);
+                            assert!(eg.mode_track.y >= g.card.y && eg.mode_track.right() <= g.card.right() - 24.0 + 0.01);
+                            assert!(eg.mode_track.bottom() + 4.0 <= g.status_pill.y && g.status_pill.bottom() < g.divider_y, "mode switch stacks above the status pill within the header");
+                            assert_eq!(g.hit(eg.mode_export_btn.cx(), eg.mode_export_btn.cy(), &vm), Some(Hit::ToolsExportModeExport));
+                            assert_eq!(g.hit(eg.mode_import_btn.cx(), eg.mode_import_btn.cy(), &vm), Some(Hit::ToolsExportModeImport));
+                            vm.hover = Some(Hit::ToolsExportBrowse);
+                            vm.pressed = Some(Hit::ToolsExportBrowse);
+                            vm.focus = targets.iter().position(|(h, _)| *h == Hit::ToolsExportBrowse);
+                            let mut c = Canvas::new((w * scale) as i32, (h * scale) as i32, scale);
+                            c.clear(BG);
+                            paint_tools(&mut c, &vm, &g, w, h);
+                        }
+                        vm.focus = if targets.is_empty() { None } else { Some(state_index % targets.len()) };
+                        let mut c = Canvas::new((w * scale) as i32, (h * scale) as i32, scale);
+                        c.clear(BG);
+                        paint_tools(&mut c, &vm, &g, w, h);
+                    }
+                }
+            });
+        }
+    }
+
+    /// Real GDI advances must fit the labels, helper and all three button captions at every
+    /// shipped scale; every contextual message wraps within the lines the layout reserved.
+    #[test]
+    fn export_labels_buttons_and_messages_fit_real_gdi_widths() {
+        use claude_switch::i18n::Lang;
+        for lang in [Lang::En, Lang::ZhCn] {
+            i18n::with_lang(lang, || {
+                let states: Vec<ExportVm> = sample_export_states().into_iter().chain(sample_import_states()).collect();
+                let vm = sample_export_tools(states[1].clone());
+                let g = tools_layout(1000.0, 720.0, &vm);
+                let eg = g.export.as_ref().unwrap();
+                let submit = eg.submit_btn.unwrap();
+                for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+                    let mut probe = Canvas::new(10, 10, scale);
+                    for (key, size, weight, lane) in [
+                        ("export.field.path", 13.0, Weight::Semibold, eg.path_label.w),
+                        ("import.field.path", 13.0, Weight::Semibold, eg.path_label.w),
+                        ("export.field.password", 13.0, Weight::Semibold, eg.password_label.w),
+                        ("export.field.password_hint", 12.0, Weight::Regular, eg.password_hint.w),
+                        ("import.field.password_hint", 12.0, Weight::Regular, eg.password_hint.w),
+                    ] {
+                        let width = probe.text_width(t(key), body(size, weight));
+                        assert!(width <= lane + 0.01, "{lang:?} @{scale} {key}: {width:.1}px exceeds {lane:.1}px");
+                    }
+                    for key in ["export.action.export", "export.action.overwrite", "export.action.exporting", "import.action.import", "import.action.importing"] {
+                        let width = probe.text_width(t(key), body(14.0, Weight::Medium));
+                        assert!(width + 36.0 <= submit.w + 0.01, "{lang:?} @{scale} {key}: {width:.1}px + padding exceeds button {:.1}px", submit.w);
+                    }
+                    // Header: title, tagline, both mode captions and the long import status pill.
+                    let lane_left = eg.mode_track.x.min(g.status_pill.x);
+                    let header_w = (lane_left - 12.0 - (g.tile.right() + 14.0)).max(80.0);
+                    let title_w = probe.text_width(t("tools.export.name"), body(17.5, Weight::Semibold));
+                    let tagline_w = probe.text_width(t("tools.export.tagline"), body(12.5, Weight::Regular));
+                    assert!(title_w <= header_w + 0.01, "{lang:?} @{scale}: title {title_w:.1}px exceeds header lane {header_w:.1}px");
+                    assert!(tagline_w <= header_w + 0.01, "{lang:?} @{scale}: tagline {tagline_w:.1}px exceeds header lane {header_w:.1}px");
+                    let rail = g.rail_items[2];
+                    let rail_w = (rail.right() - 12.0 - (rail.x + 12.0 + 36.0 + 10.0)).max(40.0);
+                    let rail_title_w = probe.text_width(t("tools.export.name"), body(13.5, Weight::Semibold));
+                    assert!(rail_title_w <= rail_w + 0.01, "{lang:?} @{scale}: rail title {rail_title_w:.1}px exceeds {rail_w:.1}px");
+                    for key in ["export.mode.export", "export.mode.import"] {
+                        // Either caption is Semibold while selected; check the heavier advance.
+                        let width = probe.text_width(t(key), body(13.0, Weight::Semibold));
+                        assert!(width + 16.0 <= eg.mode_import_btn.w + 0.01, "{lang:?} @{scale} {key}: {width:.1}px exceeds mode segment {:.1}px", eg.mode_import_btn.w);
+                    }
+                    for exp in &states {
+                        let width = probe.text_width(&exp.summary, body(12.5, Weight::Medium));
+                        let pill = tools_layout(1000.0, 720.0, &sample_export_tools(exp.clone())).status_pill;
+                        assert!(width + 16.0 <= pill.w + 0.01, "{lang:?} @{scale}: status '{}' {width:.1}px exceeds pill {:.1}px", exp.summary, pill.w);
+                    }
+                    let browse = eg.browse_btn.expect("browse button");
+                    let browse_w = probe.text_width(t("export.action.browse"), body(13.0, Weight::Medium));
+                    assert!(browse_w + 28.0 <= browse.w + 0.01, "{lang:?} @{scale}: Browse caption {browse_w:.1}px + padding exceeds button {:.1}px", browse.w);
+                    assert!(browse.right() <= eg.path_input.x || eg.path_input.right() <= browse.x, "Browse and path field never overlap");
+                    assert!(eg.path_input.w >= 180.0, "{lang:?} @{scale}: path field keeps a usable width beside Browse ({:.1}px)", eg.path_input.w);
+                    let msg_w = (eg.message.w - 23.0).max(80.0);
+                    for (i, exp) in states.iter().enumerate() {
+                        let font = body(12.5, Weight::Medium);
+                        let mut measure = |line: &str| probe.text_width(line, font);
+                        let lines = wrap_lines(&exp.message, msg_w, usize::MAX, &mut measure).len();
+                        let g = tools_layout(1000.0, 720.0, &sample_export_tools(exp.clone()));
+                        let lane = g.export.as_ref().unwrap();
+                        assert!(lines <= lane.message_lines, "{lang:?} @{scale} state {i} {:?}: message needs {lines} GDI lines, layout reserved {}", exp.mode, lane.message_lines);
+                        assert!(lane.message.bottom() < lane.action_sep.unwrap().y, "{lang:?} @{scale} state {i} {:?}: wrapped message clears action bar", exp.mode);
+                    }
+                }
+            });
+        }
+    }
+
 
 }

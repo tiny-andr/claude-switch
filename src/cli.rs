@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use zeroize::Zeroizing;
 
 use crate::instance::{InstanceError, InstanceGuard};
@@ -1185,27 +1185,6 @@ struct ExportDto {
     providers: usize,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ImportFile {
-    schema: u32,
-    providers: Vec<ImportProvider>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ImportProvider {
-    name: String,
-    base_url: String,
-    #[serde(default)]
-    models_url: Option<String>,
-    auth: AuthMode,
-    api_key: String,
-    models: Vec<String>,
-    #[serde(default)]
-    default_model: Option<String>,
-}
-
 #[derive(Serialize)]
 struct ImportDto {
     ok: bool,
@@ -2033,25 +2012,14 @@ fn command_import(
     json: bool,
 ) -> Result<String, CliFailure> {
     let raw = Zeroizing::new(read_import_file(input)?);
-    let file: ImportFile = serde_json::from_slice(&raw).map_err(|err| {
-        CliFailure::invalid_json(format!(
-            "Import file is not valid JSON or does not match schema 1 (line {}, column {}).",
-            err.line(),
-            err.column()
-        ))
-    })?;
-    if file.schema != EXPORT_SCHEMA {
-        return Err(CliFailure::invalid_json(format!(
-            "Unsupported import schema version {}; expected {}.",
-            file.schema, EXPORT_SCHEMA
-        )));
-    }
-
+    // Parsing, validation and merge rules are shared with the GUI tool. The CLI vocabulary
+    // below is unchanged: INVALID_JSON for a bad document/entry, IMPORT_FAILED for vault work.
+    let entries = crate::export::parse_import_json(&raw).map_err(import_error_to_cli)?;
     let vault_path = backend.vault_path()?;
     let mut data = Vault::new(vault_path.clone())
         .load()
         .map_err(|err| CliFailure::state_error("Unable to load local provider vault", &err))?;
-    let counts = merge_imported(&mut data, file.providers)?;
+    let counts = crate::export::merge_imported(&mut data, entries).map_err(import_error_to_cli)?;
     Vault::new(vault_path)
         .save(&data)
         .map_err(|err| CliFailure::state_error("Unable to save local provider vault", &err))?;
@@ -2096,117 +2064,33 @@ fn read_import_file(path: &Path) -> Result<Vec<u8>, CliFailure> {
     Ok(bytes)
 }
 
-#[derive(Default)]
-struct ImportCounts {
-    imported: usize,
-    skipped: usize,
-    renamed: usize,
-}
-
-fn merge_imported(
-    data: &mut AppData,
-    entries: Vec<ImportProvider>,
-) -> Result<ImportCounts, CliFailure> {
-    let mut counts = ImportCounts::default();
-    for (index, entry) in entries.into_iter().enumerate() {
-        let position = index + 1;
-        let ImportProvider {
-            name,
-            base_url,
-            models_url,
-            auth,
-            api_key,
-            models,
-            default_model,
-        } = entry;
-        let draft = ProviderDraft {
-            name,
-            base_url,
-            models_url: models_url.unwrap_or_default(),
-            auth,
-            api_key,
-            models,
-        };
-        let mut normalized = validate_provider_draft(&draft).map_err(|err| {
-            CliFailure::invalid_json(format!(
-                "Provider entry {position} is invalid: {}",
-                clip(&err, 200)
-            ))
-        })?;
-        if let Some(default) = default_model {
-            let default = default.trim();
-            if default.is_empty() || default.chars().any(char::is_control) {
-                return Err(CliFailure::invalid_json(format!(
-                    "Provider entry {position} has an invalid default_model."
-                )));
-            }
-            let Some(found) = normalized.models.iter().position(|model| model == default) else {
-                return Err(CliFailure::invalid_json(format!(
-                    "Provider entry {position} default_model is not listed in models."
-                )));
-            };
-            if found > 0 {
-                let value = normalized.models.remove(found);
-                normalized.models.insert(0, value);
-            }
-        }
-
-        let identical = data.providers.iter().any(|existing| {
-            existing.name == normalized.name
-                && existing.base_url == normalized.base_url
-                && existing.auth == normalized.auth
-                && existing.api_key == normalized.api_key
-        });
-        if identical {
-            counts.skipped += 1;
-            continue;
-        }
-
-        let same_name_base = data
-            .providers
-            .iter()
-            .any(|existing| existing.name == normalized.name && existing.base_url == normalized.base_url);
-        let final_name = if same_name_base {
-            counts.renamed += 1;
-            unique_renamed_name(data, &normalized.name)
-        } else {
-            normalized.name.clone()
-        };
-        let draft = ProviderDraft {
-            name: final_name,
-            base_url: normalized.base_url.clone(),
-            models_url: normalized.models_url.clone().unwrap_or_default(),
-            auth: normalized.auth,
-            api_key: normalized.api_key.clone(),
-            models: normalized.models.clone(),
-        };
-        data.add_provider(draft).map_err(|err| {
-            CliFailure::import_failed(format!(
-                "Unable to add provider entry {position}: {}",
-                clip(&err, 200)
-            ))
-        })?;
-        counts.imported += 1;
-    }
-    Ok(counts)
-}
-
-fn unique_renamed_name(data: &AppData, base_name: &str) -> String {
-    const MAX_NAME_CHARS: usize = 80;
-    let mut n: u64 = 2;
-    loop {
-        let suffix = format!(" ({n})");
-        let keep = MAX_NAME_CHARS.saturating_sub(suffix.chars().count());
-        let mut candidate: String = base_name.chars().take(keep).collect();
-        candidate.push_str(&suffix);
-        if !data
-            .providers
-            .iter()
-            .any(|existing| existing.name == candidate)
-        {
-            return candidate;
-        }
-        n = n.saturating_add(1);
+/// Keep the CLI's stable English error vocabulary while sharing import rules with the GUI.
+fn import_error_to_cli(err: crate::export::ImportError) -> CliFailure {
+    use crate::export::ImportError as E;
+    match err {
+        E::InvalidJson { line, column } => CliFailure::invalid_json(format!(
+            "Import file is not valid JSON or does not match schema 1 (line {}, column {}).",
+            line, column
+        )),
+        E::UnsupportedSchema { found } => CliFailure::invalid_json(format!(
+            "Unsupported import schema version {}; expected {}.",
+            found, EXPORT_SCHEMA
+        )),
+        E::InvalidProvider { position, reason } => CliFailure::invalid_json(format!(
+            "Provider entry {position} is invalid: {}",
+            clip(&reason, 200)
+        )),
+        E::InvalidDefaultModel { position } => CliFailure::invalid_json(format!(
+            "Provider entry {position} has an invalid default_model."
+        )),
+        E::DefaultModelNotListed { position } => CliFailure::invalid_json(format!(
+            "Provider entry {position} default_model is not listed in models."
+        )),
+        E::AddProvider { position, reason } => CliFailure::import_failed(format!(
+            "Unable to add provider entry {position}: {}",
+            clip(&reason, 200)
+        )),
+        _ => CliFailure::import_failed("Unable to import provider configuration."),
     }
 }
 

@@ -30,6 +30,7 @@ pub mod view_tools;
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::zeroed;
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -57,8 +58,9 @@ use claude_switch::service::{
 };
 use claude_switch::settings::{CheckLevel, ModelField, SettingsInspection};
 use claude_switch::templates::{self, ModelSupport};
+use claude_switch::export as claude_export;
 use claude_switch::tools as claude_tools;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
@@ -69,6 +71,10 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OFN_DONTADDTORECENT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+    OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows_sys::Win32::UI::Controls::{
     EM_EMPTYUNDOBUFFER, EM_GETPASSWORDCHAR, EM_LINESCROLL, EM_SCROLLCARET, EM_SETSEL, EM_SETLIMITTEXT,
     EM_SETMARGINS, EM_SETPASSWORDCHAR, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
@@ -192,6 +198,16 @@ const EM_LIMITTEXT: u32 = 0x00C5;
 const PROXY_HOST_MAX_CHARS: usize = 253;
 const PROXY_PORT_MAX_CHARS: usize = 5;
 const PROXY_CREDENTIAL_MAX_CHARS: usize = 255;
+
+/// Tools → model-config transfer fields. Export and import each own a path and a masked
+/// password native EDIT so switching direction keeps drafts; IDs map to focus/hit targets.
+const ID_EXPORT_PATH: usize = 144;
+const ID_EXPORT_PASS: usize = 145;
+const ID_IMPORT_PATH: usize = 146;
+const ID_IMPORT_PASS: usize = 147;
+const EXPORT_EDIT_IDS: [usize; 4] = [ID_EXPORT_PATH, ID_EXPORT_PASS, ID_IMPORT_PATH, ID_IMPORT_PASS];
+const EXPORT_PATH_MAX_CHARS: usize = 1024;
+const EXPORT_PASSWORD_MAX_CHARS: usize = 255;
 
 const EN_SETFOCUS: u32 = 0x0100;
 const EN_KILLFOCUS: u32 = 0x0200;
@@ -578,6 +594,10 @@ struct UiState {
     h_proxy_port: HWND,
     h_proxy_user: HWND,
     h_proxy_pass: HWND,
+    h_export_path: HWND,
+    h_export_pass: HWND,
+    h_import_path: HWND,
+    h_import_pass: HWND,
     hfont_edit: HFONT,
     hfont_mono_ph: HFONT,
     h_models_ph: HWND,
@@ -726,6 +746,23 @@ struct UiState {
     tools_inject_notice: Option<String>,
     /// Raw read-only settings reader. Held only while its dedicated window is open.
     tools_reader: Option<SettingsReaderVm>,
+    /// Active direction of the third tool's shared form (Export by default).
+    tools_export_mode: TransferMode,
+    /// Model-config export draft. The password stays in memory only and is zeroized on close.
+    tools_export_path: String,
+    /// The untouched auto-generated default path while it is still the draft. After a real
+    /// export to that suggestion the next timestamped default is offered; custom paths stay put.
+    tools_export_auto_path: Option<String>,
+    tools_export_password: String,
+    tools_export_armed: Option<PathBuf>,
+    /// Last explicit result/confirmation line; cleared as soon as an input changes.
+    tools_export_notice: Option<(String, Tone)>,
+    tools_export_job: Option<ToolsSlotJob<Result<claude_export::ExportOutcome, claude_export::ExportError>>>,
+    /// Model-config import draft. Its password is separate from export's and zeroized alike.
+    tools_import_path: String,
+    tools_import_password: String,
+    tools_import_notice: Option<(String, Tone)>,
+    tools_import_job: Option<ToolsSlotJob<Result<claude_export::ImportDocument, claude_export::ImportError>>>,
 
     // 原生 EDIT 上次落位缓存
     child_shown: [bool; 5],
@@ -736,6 +773,11 @@ struct UiState {
     proxy_child_shown: [bool; 4],
     proxy_child_rect: [(i32, i32, i32, i32); 4],
     proxy_child_enabled: [bool; 4],
+    // Tools transfer native EDIT placement/enabled cache, same order as EXPORT_EDIT_IDS
+    // (export path, export password, import path, import password).
+    export_child_shown: [bool; 4],
+    export_child_rect: [(i32, i32, i32, i32); 4],
+    export_child_enabled: [bool; 4],
 }
 
 fn proxy_edits_of(state: &UiState) -> [HWND; 4] {
@@ -1006,6 +1048,10 @@ impl UiState {
             h_proxy_port: null_mut(),
             h_proxy_user: null_mut(),
             h_proxy_pass: null_mut(),
+            h_export_path: null_mut(),
+            h_export_pass: null_mut(),
+            h_import_path: null_mut(),
+            h_import_pass: null_mut(),
             hfont_edit: null_mut(),
             hfont_mono_ph: null_mut(),
             h_models_ph: null_mut(),
@@ -1096,6 +1142,17 @@ impl UiState {
             tools_inject_error: None,
             tools_inject_notice: None,
             tools_reader: None,
+            tools_export_mode: TransferMode::Export,
+            tools_export_path: String::new(),
+            tools_export_auto_path: None,
+            tools_export_password: String::new(),
+            tools_export_armed: None,
+            tools_export_notice: None,
+            tools_export_job: None,
+            tools_import_path: String::new(),
+            tools_import_password: String::new(),
+            tools_import_notice: None,
+            tools_import_job: None,
             child_shown: [false; 5],
             child_rect: [(0, 0, 0, 0); 5],
             child_clipped: [false; 5],
@@ -1103,6 +1160,9 @@ impl UiState {
             proxy_child_shown: [false; 4],
             proxy_child_rect: [(0, 0, 0, 0); 4],
             proxy_child_enabled: [false; 4],
+            export_child_shown: [false; 4],
+            export_child_rect: [(0, 0, 0, 0); 4],
+            export_child_enabled: [false; 4],
         }
     }
 
@@ -2102,8 +2162,12 @@ impl UiState {
     // Tools 面板：Claude Code 检测 / 安装 / 默认通道更新提示
     // -----------------------------------------------------------------------
 
+    fn transfer_busy(&self) -> bool {
+        self.tools_export_job.is_some() || self.tools_import_job.is_some()
+    }
+
     fn tools_jobs_pending(&self) -> bool {
-        self.tools_scan.is_some() || self.tools_release.is_some() || self.tools_install.is_some()
+        self.tools_scan.is_some() || self.tools_release.is_some() || self.tools_install.is_some() || self.transfer_busy()
     }
 
     fn tools_busy(&self) -> bool {
@@ -2160,6 +2224,28 @@ impl UiState {
                     _ => None,
                 }?;
                 Some(r.inset(-4.0, -4.0))
+            }
+            Hit::ToolsExportSubmit => {
+                let vm = self.make_tools_vm();
+                let g = tools_layout(self.client_w, self.client_h, &vm);
+                let r = g.export.as_ref()?.submit_btn?;
+                Some(r.inset(-4.0, -4.0))
+            }
+            Hit::ToolsExportBrowse => {
+                let vm = self.make_tools_vm();
+                let g = tools_layout(self.client_w, self.client_h, &vm);
+                let r = g.export.as_ref()?.browse_btn?;
+                Some(r.inset(-4.0, -4.0))
+            }
+            Hit::ToolsExportModeExport => {
+                let vm = self.make_tools_vm();
+                let g = tools_layout(self.client_w, self.client_h, &vm);
+                Some(g.export.as_ref()?.mode_export_btn)
+            }
+            Hit::ToolsExportModeImport => {
+                let vm = self.make_tools_vm();
+                let g = tools_layout(self.client_w, self.client_h, &vm);
+                Some(g.export.as_ref()?.mode_import_btn)
             }
             Hit::ToolsItem(_) | Hit::ToolsClose | Hit::ToolsCopyPath | Hit::ToolsRefresh | Hit::ToolsPrimary | Hit::ToolsDone => {
                 let vm = self.make_tools_vm();
@@ -2299,6 +2385,7 @@ impl UiState {
         self.tools_inject_open = None;
         self.tools_inject_error = None;
         self.tools_inject_notice = None;
+        self.reset_export_draft();
         self.release_reader_raw();
         self.refresh_injector(true);
         self.hover = Some(Hit::Tools);
@@ -2313,8 +2400,11 @@ impl UiState {
     /// every other state can close. A non-install background probe is allowed to finish and
     /// its late result is simply ignored.
     fn close_tools(&mut self) {
-        if !self.tools_open || self.tools_install.is_some() {
+        if !self.tools_open || self.tools_install.is_some() || self.transfer_busy() {
             return;
+        }
+        if self.tools_export_native_focus().is_some() && !self.hwnd.is_null() {
+            unsafe { SetFocus(self.hwnd); }
         }
         self.tools_open = false;
         self.hover = None;
@@ -2329,12 +2419,14 @@ impl UiState {
         self.tools_inject_open = None;
         self.tools_inject_error = None;
         self.tools_inject_notice = None;
+        self.reset_export_draft();
         // Drop the raw settings copy as soon as its window closes; it is never persisted/logged.
         self.release_reader_raw();
         self.tools_backdrop = None;
         self.tools_baseline = None;
         self.tools_retained = false;
         self.page_backdrop_dirty = true;
+        self.sync_children();
         self.stop_tools_timer_if_idle();
         self.update_anim_timer();
         self.invalidate();
@@ -2395,13 +2487,14 @@ impl UiState {
     /// only Claude Code is registered (the rail is hidden); a committed install keeps its
     /// workspace visible until it finishes.
     fn on_tools_item_clicked(&mut self, index: usize) {
-        if !self.tools_open || self.tools_install.is_some() {
+        if !self.tools_open || self.tools_install.is_some() || self.transfer_busy() {
             return;
         }
         let vm = self.make_tools_vm();
         if index >= vm.catalog.len() || index == vm.active_index() {
             return;
         }
+        let leaving_export = self.tools_selected == 2 && index != 2;
         self.tools_selected = index;
         // Keep the logical focus index on the active card for a later keyboard Tab. Pointer
         // presses hide the ring through `tools_focus_visible`; keyboard activation keeps it.
@@ -2410,6 +2503,22 @@ impl UiState {
         self.tools_inject_open = None;
         self.tools_inject_error = None;
         self.tools_inject_notice = None;
+        // Any native export EDIT loses real focus when its workspace is left.
+        if self.tools_export_native_focus().is_some() && !self.hwnd.is_null() {
+            unsafe { SetFocus(self.hwnd); }
+        }
+        // Leaving the export workspace wipes its password and clears both native fields.
+        if leaving_export {
+            self.reset_export_draft();
+        }
+        if index == 2 && self.tools_export_path.is_empty() {
+            self.tools_export_path = Self::default_export_path().to_string_lossy().into_owned();
+            self.tools_export_auto_path = Some(self.tools_export_path.clone());
+            if !self.h_export_path.is_null() {
+                let wide = to_wide(&self.tools_export_path);
+                unsafe { SetWindowTextW(self.h_export_path, wide.as_ptr()); }
+            }
+        }
         self.release_reader_raw();
         if index == 1 {
             // Always inspect the live file when entering the injector; vault metadata alone is
@@ -2905,6 +3014,837 @@ impl UiState {
         }
     }
 
+    /// Default destination for a new export: `Documents\ClaudeSwitch-export-YYYYMMDD-HHMMSS.zip`
+    /// using local wall-clock time precise to the second. Nothing is created until the user
+    /// explicitly exports.
+    fn default_export_path() -> PathBuf {
+        let home = std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        home.join("Documents").join(claude_export::default_archive_file_name())
+    }
+
+    fn export_edits_of(&self) -> [HWND; 4] {
+        [self.h_export_path, self.h_export_pass, self.h_import_path, self.h_import_pass]
+    }
+
+    /// The two native EDITs belonging to the visible direction (path, password).
+    fn active_transfer_edits(&self) -> [HWND; 2] {
+        if self.tools_export_mode == TransferMode::Import {
+            [self.h_import_path, self.h_import_pass]
+        } else {
+            [self.h_export_path, self.h_export_pass]
+        }
+    }
+
+    /// Which transfer field currently owns real keyboard focus (0 path, 1 password), if any.
+    fn tools_export_native_focus(&self) -> Option<usize> {
+        let cur = unsafe { GetFocus() };
+        if cur.is_null() {
+            return None;
+        }
+        self.export_edits_of().iter().position(|h| *h == cur).map(|i| i % 2)
+    }
+
+    /// The native export EDITs only cover the centered text line; the painted rounded chassis
+    /// around them is also a click target that hands focus to the matching child.
+    fn tools_export_native_edit_at(&self, x: f32, y: f32) -> Option<HWND> {
+        if !self.tools_open
+            || self.page != PAGE_MAIN
+            || self.tools_selected != 2
+            || self.transfer_busy()
+            || self.modal.is_some()
+            || self.test_result.is_some()
+            || self.lang_menu_open
+            || self.tpl_menu_open
+            || self.tools_reader.is_some()
+            || y < 0.0
+            || y >= self.client_h
+        {
+            return None;
+        }
+        let vm = self.make_tools_vm();
+        if vm.active_index() != 2 {
+            return None;
+        }
+        let g = tools_layout(self.client_w, self.client_h, &vm);
+        let eg = g.export.as_ref()?;
+        let fields = [eg.path_input, eg.password_input];
+        let index = fields.iter().position(|r| r.contains(x, y))?;
+        let h = self.active_transfer_edits()[index];
+        (!h.is_null()).then_some(h)
+    }
+
+    /// Drop both in-memory passwords and clear all four native fields; return to Export.
+    /// Called whenever the transfer workspace is left or the Tools dialog closes. Nothing is
+    /// persisted, and each password String is zeroized before reuse.
+    fn reset_export_draft(&mut self) {
+        self.tools_export_mode = TransferMode::Export;
+        self.tools_export_path.clear();
+        self.tools_export_auto_path = None;
+        self.tools_export_password.zeroize();
+        self.tools_export_armed = None;
+        self.tools_export_notice = None;
+        self.tools_import_path.clear();
+        self.tools_import_password.zeroize();
+        self.tools_import_notice = None;
+        let empty = to_wide("");
+        for h in self.export_edits_of() {
+            if !h.is_null() {
+                unsafe { SetWindowTextW(h, empty.as_ptr()); }
+            }
+        }
+    }
+
+    /// Pull the authoritative native text into controller state right before an export.
+    fn sync_export_texts_from_controls(&mut self) {
+        if !self.h_export_path.is_null() {
+            self.tools_export_path = read_edit(self.h_export_path);
+        }
+        if !self.h_export_pass.is_null() {
+            let actual = Zeroizing::new(read_edit(self.h_export_pass));
+            self.tools_export_password.zeroize();
+            self.tools_export_password.push_str(&actual);
+        }
+    }
+
+    /// Pull the authoritative native import text into controller state right before importing.
+    fn sync_import_texts_from_controls(&mut self) {
+        if !self.h_import_path.is_null() {
+            self.tools_import_path = read_edit(self.h_import_path);
+        }
+        if !self.h_import_pass.is_null() {
+            let actual = Zeroizing::new(read_edit(self.h_import_pass));
+            self.tools_import_password.zeroize();
+            self.tools_import_password.push_str(&actual);
+        }
+    }
+
+    /// EN_CHANGE from either direction's path or password EDIT. Any edit invalidates that
+    /// direction's stale result, lowers overwrite confirmation and updates hints immediately.
+    fn on_export_control_changed(&mut self, id: usize) {
+        if !self.tools_open {
+            return;
+        }
+        match id {
+            ID_EXPORT_PATH => {
+                let actual = read_edit(self.h_export_path);
+                // Programmatic suggestions already update controller state before calling
+                // SetWindowTextW; its EN_CHANGE must not wipe the fresh success notice.
+                if self.tools_export_path != actual {
+                    self.tools_export_path = actual;
+                    if self.tools_export_auto_path.as_deref() != Some(self.tools_export_path.as_str()) {
+                        self.tools_export_auto_path = None;
+                    }
+                    self.export_draft_changed();
+                }
+                return;
+            }
+            ID_EXPORT_PASS => {
+                let actual = Zeroizing::new(read_edit(self.h_export_pass));
+                self.tools_export_password.zeroize();
+                self.tools_export_password.push_str(&actual);
+            }
+            ID_IMPORT_PATH => self.tools_import_path = read_edit(self.h_import_path),
+            ID_IMPORT_PASS => {
+                let actual = Zeroizing::new(read_edit(self.h_import_pass));
+                self.tools_import_password.zeroize();
+                self.tools_import_password.push_str(&actual);
+            }
+            _ => return,
+        }
+        if matches!(id, ID_IMPORT_PATH | ID_IMPORT_PASS) {
+            self.import_draft_changed();
+        } else {
+            self.export_draft_changed();
+        }
+    }
+
+    /// Editing the import draft clears only the previous import result; it never touches the
+    /// export password or result. Ignored while the committed import is in flight.
+    fn import_draft_changed(&mut self) {
+        if self.tools_import_job.is_some() {
+            return;
+        }
+        self.tools_import_notice = None;
+        self.invalidate();
+    }
+
+    /// Any edit to the path or password invalidates the previous result and lowers the
+    /// overwrite confirmation. Ignored while a committed export is in flight.
+    fn export_draft_changed(&mut self) {
+        if self.tools_export_job.is_some() {
+            return;
+        }
+        self.tools_export_armed = None;
+        self.tools_export_notice = None;
+        self.invalidate();
+    }
+
+    /// Keyboard activation of an export field hands real focus to its native EDIT child.
+    fn on_tools_export_field_clicked(&mut self, hit: Hit) {
+        if !self.tools_open || self.transfer_busy() || self.tools_selected != 2 {
+            return;
+        }
+        let edits = self.active_transfer_edits();
+        let h = match hit {
+            Hit::ToolsExportPath => edits[0],
+            Hit::ToolsExportPassword => edits[1],
+            _ => return,
+        };
+        if !h.is_null() {
+            unsafe { SetFocus(h); }
+        }
+    }
+
+    /// Switch the third tool between Export and Import. Drafts and results are kept per
+    /// direction while the tool stays open; everything is cleared on leaving. Blocked while
+    /// either background transfer is running so the visible form can never change underneath it.
+    fn on_tools_export_mode_clicked(&mut self, mode: TransferMode) {
+        if !self.tools_open || self.tools_selected != 2 || self.tools_install.is_some() || self.transfer_busy() {
+            return;
+        }
+        if self.tools_export_mode == mode {
+            return;
+        }
+        if self.tools_export_native_focus().is_some() && !self.hwnd.is_null() {
+            unsafe { SetFocus(self.hwnd); }
+        }
+        self.tools_export_mode = mode;
+        self.hover = None;
+        self.pressed = None;
+        self.sync_children();
+        self.invalidate();
+    }
+
+    /// "Browse…" opens the standard Windows Save dialog (`comdlg32!GetSaveFileNameW`) owned by
+    /// this window. It starts at the current draft's existing folder (or Documents/home) with
+    /// the current file name, uses the native ZIP filter and extension, and never changes the
+    /// process working directory. Cancel leaves the draft untouched. Choosing a path only
+    /// fills the field: nothing is written until the user explicitly exports.
+    fn on_tools_export_browse_clicked(&mut self) {
+        if !self.tools_open
+            || self.tools_selected != 2
+            || self.tools_export_mode != TransferMode::Export
+            || self.tools_install.is_some()
+            || self.transfer_busy()
+            || self.modal.is_some()
+            || self.tools_reader.is_some()
+            || self.hwnd.is_null()
+        {
+            return;
+        }
+        self.sync_export_texts_from_controls();
+        let fallback = Self::default_export_path();
+        let typed = self.tools_export_path.trim();
+        let candidate = if typed.is_empty() {
+            fallback.clone()
+        } else {
+            claude_export::resolve_target_path(typed).unwrap_or_else(|_| fallback.clone())
+        };
+        let file_name = candidate
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| claude_export::default_archive_file_name());
+        // Prefer the draft's folder when it exists; otherwise fall back to a real user folder.
+        let home = std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let initial_dir = candidate
+            .parent()
+            .filter(|p| p.is_dir())
+            .map(PathBuf::from)
+            .or_else(|| {
+                let docs = home.join("Documents");
+                if docs.is_dir() { Some(docs) } else if home.is_dir() { Some(home.clone()) } else { None }
+            });
+
+        const FILE_CAP: usize = 32_768;
+        let mut file_buf: Vec<u16> = vec![0; FILE_CAP];
+        for (dst, ch) in file_buf.iter_mut().zip(file_name.encode_utf16()) {
+            *dst = ch;
+        }
+        let mut filter: Vec<u16> = Vec::new();
+        let label = to_wide(&tf("export.dialog.filter", &[]));
+        filter.extend_from_slice(&label);
+        filter.extend("*.zip".encode_utf16());
+        filter.push(0);
+        filter.push(0);
+        let title = to_wide(t("export.dialog.title"));
+        let def_ext = to_wide("zip");
+        let initial_dir_w = initial_dir.as_ref().map(|p| to_wide(&p.to_string_lossy()));
+
+        let mut ofn: OPENFILENAMEW = unsafe { zeroed() };
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = self.hwnd;
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.nFilterIndex = 1;
+        ofn.lpstrFile = file_buf.as_mut_ptr();
+        ofn.nMaxFile = FILE_CAP as u32;
+        ofn.lpstrFileTitle = null_mut();
+        ofn.nMaxFileTitle = 0;
+        ofn.lpstrInitialDir = initial_dir_w.as_ref().map_or(null(), |v| v.as_ptr());
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_DONTADDTORECENT;
+        ofn.lpstrDefExt = def_ext.as_ptr();
+        let accepted = unsafe { GetSaveFileNameW(&mut ofn) } != 0;
+        if accepted {
+            let end = file_buf.iter().position(|c| *c == 0).unwrap_or(file_buf.len());
+            let mut chosen = String::from_utf16_lossy(&file_buf[..end]);
+            // The shell dialog may return a name without our extension when the filter has a
+            // default; normalize exactly like typed paths so omitted .zip is still completed.
+            chosen = claude_export::resolve_target_path(&chosen)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or(chosen);
+            self.tools_export_path = chosen.clone();
+            if self.tools_export_auto_path.as_deref() != Some(self.tools_export_path.as_str()) {
+                self.tools_export_auto_path = None;
+            }
+            if !self.h_export_path.is_null() {
+                let wide = to_wide(&chosen);
+                unsafe { SetWindowTextW(self.h_export_path, wide.as_ptr()); }
+            }
+            self.tools_export_armed = None;
+            self.tools_export_notice = None;
+        }
+        self.invalidate();
+    }
+
+    /// "Browse…" in Import opens the standard Windows Open dialog (`GetOpenFileNameW`) owned by
+/// this window. It accepts the GUI's ZIP archives and the CLI's plaintext providers.json,
+/// starts at the current draft's existing folder (or Documents/home), prefills an existing
+/// selected file name, and never changes the working directory. Cancel keeps the draft.
+    fn on_tools_import_browse_clicked(&mut self) {
+        if !self.tools_open
+            || self.tools_selected != 2
+            || self.tools_export_mode != TransferMode::Import
+            || self.tools_install.is_some()
+            || self.transfer_busy()
+            || self.modal.is_some()
+            || self.tools_reader.is_some()
+            || self.hwnd.is_null()
+        {
+            return;
+        }
+        self.sync_import_texts_from_controls();
+        let typed = claude_export::resolve_import_path(&self.tools_import_path).ok();
+        let existing = typed.as_ref().filter(|p| p.is_file());
+        let home = std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let initial_dir = typed
+            .as_ref()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+            .map(PathBuf::from)
+            .or_else(|| {
+                let docs = home.join("Documents");
+                if docs.is_dir() { Some(docs) } else if home.is_dir() { Some(home.clone()) } else { None }
+            });
+
+        const FILE_CAP: usize = 32_768;
+        let mut file_buf: Vec<u16> = vec![0; FILE_CAP];
+        if let Some(name) = existing.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()) {
+            for (dst, ch) in file_buf.iter_mut().zip(name.encode_utf16()) {
+                *dst = ch;
+            }
+        }
+        let mut filter: Vec<u16> = Vec::new();
+        filter.extend_from_slice(&to_wide(t("import.dialog.filter")));
+        filter.extend("*.zip;*.json".encode_utf16());
+        filter.push(0);
+        filter.push(0);
+        let title = to_wide(t("import.dialog.title"));
+        let initial_dir_w = initial_dir.as_ref().map(|p| to_wide(&p.to_string_lossy()));
+
+        let mut ofn: OPENFILENAMEW = unsafe { zeroed() };
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = self.hwnd;
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.nFilterIndex = 1;
+        ofn.lpstrFile = file_buf.as_mut_ptr();
+        ofn.nMaxFile = FILE_CAP as u32;
+        ofn.lpstrFileTitle = null_mut();
+        ofn.nMaxFileTitle = 0;
+        ofn.lpstrInitialDir = initial_dir_w.as_ref().map_or(null(), |v| v.as_ptr());
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_DONTADDTORECENT;
+        ofn.lpstrDefExt = null_mut();
+        let accepted = unsafe { GetOpenFileNameW(&mut ofn) } != 0;
+        if accepted {
+            let end = file_buf.iter().position(|c| *c == 0).unwrap_or(file_buf.len());
+            let chosen = String::from_utf16_lossy(&file_buf[..end]);
+            if !chosen.is_empty() {
+                self.tools_import_path = chosen.clone();
+                if !self.h_import_path.is_null() {
+                    let wide = to_wide(&chosen);
+                    unsafe { SetWindowTextW(self.h_import_path, wide.as_ptr()); }
+                }
+                self.tools_import_notice = None;
+            }
+        }
+        self.invalidate();
+    }
+
+    /// Localize a secret-free import failure. Entry positions only; never a key or payload.
+    fn import_error_text(&self, err: claude_export::ImportError) -> String {
+        use claude_export::ImportError as E;
+        match err {
+            E::EmptyPath => t("import.error.empty_path").to_string(),
+            E::InvalidPath => t("import.error.invalid_path").to_string(),
+            E::NotFound => t("import.error.not_found").to_string(),
+            E::NotAFile => t("import.error.not_file").to_string(),
+            E::PermissionDenied => t("import.error.permission").to_string(),
+            E::TooLarge => t("import.error.too_large").to_string(),
+            E::Read => t("import.error.read").to_string(),
+            E::InvalidJson { .. } => t("import.error.invalid_json").to_string(),
+            E::UnsupportedSchema { found } => tf("import.error.schema", &[("found", &found.to_string())]),
+            E::InvalidProvider { position, .. } => tf("import.error.invalid_provider", &[("position", &position.to_string())]),
+            E::InvalidDefaultModel { position } => tf("import.error.invalid_default", &[("position", &position.to_string())]),
+            E::DefaultModelNotListed { position } => tf("import.error.default_not_listed", &[("position", &position.to_string())]),
+            E::AddProvider { .. } => t("import.error.not_saved").to_string(),
+            E::SaveFailed => t("import.error.vault").to_string(),
+            E::PasswordRequired => t("import.error.password_required").to_string(),
+            E::WrongPassword => t("import.error.wrong_password").to_string(),
+            E::UnsupportedArchive => t("import.error.unsupported_archive").to_string(),
+            E::InvalidArchive => t("import.error.invalid_archive").to_string(),
+        }
+    }
+
+    /// Primary import action. Decoding, decryption and validation happen on a worker thread;
+    /// the decoded entries come back to this thread where the service merges them into a
+    /// cloned vault and saves once. There is no overwrite prompt and no Claude settings write.
+    fn on_tools_import_submit(&mut self) {
+        if !self.tools_open
+            || self.tools_selected != 2
+            || self.tools_export_mode != TransferMode::Import
+            || self.tools_install.is_some()
+            || self.transfer_busy()
+            || self.modal.is_some()
+            || self.tools_reader.is_some()
+        {
+            return;
+        }
+        self.sync_import_texts_from_controls();
+        let path = match claude_export::resolve_import_path(&self.tools_import_path) {
+            Ok(path) => path,
+            Err(err) => {
+                self.tools_import_notice = Some((self.import_error_text(err), Tone::Error));
+                self.invalidate();
+                return;
+            }
+        };
+        let password = Zeroizing::new(self.tools_import_password.clone());
+        let path_for_job = path.clone();
+        let slot: Arc<Mutex<Option<Result<claude_export::ImportDocument, claude_export::ImportError>>>> = Arc::new(Mutex::new(None));
+        let s2 = slot.clone();
+        let spawned = std::thread::Builder::new().name("claude-tools-import".to_string()).spawn(move || {
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let secret = if password.is_empty() { None } else { Some(password.as_str()) };
+                claude_export::load_import_document(&path_for_job, secret)
+            })) {
+                Ok(result) => result,
+                Err(_) => Err(claude_export::ImportError::InvalidArchive),
+            };
+            if let Ok(mut guard) = s2.lock() {
+                *guard = Some(result);
+            }
+        });
+        self.tools_import_notice = None;
+        match spawned {
+            Ok(join) => {
+                self.tools_import_job = Some(ToolsSlotJob { slot, join: Some(join) });
+                self.ensure_tools_timer();
+                self.invalidate();
+            }
+            Err(_) => {
+                self.tools_import_notice = Some((self.import_error_text(claude_export::ImportError::Read), Tone::Error));
+                self.invalidate();
+            }
+        }
+    }
+
+    fn poll_import_job(&mut self) -> bool {
+        let done = self.tools_import_job.as_ref().and_then(|job| match job.slot.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        });
+        let Some(result) = done else { return false };
+        if let Some(job) = self.tools_import_job.take() {
+            if let Some(join) = job.join {
+                let _ = join.join();
+            }
+        }
+        if self.tools_open {
+            match result {
+                Ok(doc) => {
+                    let format = doc.format;
+                    let encrypted = doc.encrypted;
+                    match self.service.import_providers(doc.entries) {
+                        Ok(counts) => {
+                            let imported = counts.imported.to_string();
+                            let skipped = counts.skipped.to_string();
+                            let renamed = counts.renamed.to_string();
+                            let params = [("imported", imported.as_str()), ("skipped", skipped.as_str()), ("renamed", renamed.as_str())];
+                            let (message, tone) = if format == claude_export::ImportFormat::Json {
+                                (tf("import.success.json", &params), Tone::Warning)
+                            } else if encrypted {
+                                (tf("import.success.encrypted", &params), Tone::Success)
+                            } else {
+                                (tf("import.success.plain_zip", &params), Tone::Warning)
+                            };
+                            self.tools_import_notice = Some((message, tone));
+                        }
+                        Err(err) => {
+                            self.tools_import_notice = Some((self.import_error_text(err), Tone::Error));
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.tools_import_notice = Some((self.import_error_text(err), Tone::Error));
+                }
+            }
+        }
+        true
+    }
+
+    fn on_tools_export_focus_gained(&mut self) {
+        if !self.tools_open {
+            return;
+        }
+        let Some(field) = self.tools_export_native_focus() else { return };
+        let vm = self.make_tools_vm();
+        let g = tools_layout(self.client_w, self.client_h, &vm);
+        let hit = if field == 0 { Hit::ToolsExportPath } else { Hit::ToolsExportPassword };
+        if let Some(i) = g.focus_targets(&vm).iter().position(|(h, _)| *h == hit) {
+            self.tools_focus = i;
+        }
+        self.tools_focus_visible = true;
+        self.hover = None;
+        self.pressed = None;
+        self.invalidate();
+    }
+
+    /// Localize a coarse backend failure. No OS error text, path contents or password leak.
+    fn export_error_text(&self, err: claude_export::ExportError) -> String {
+        use claude_export::ExportError as E;
+        match err {
+            E::EmptyPath => t("export.error.empty_path").to_string(),
+            E::InvalidPath => t("export.error.invalid_path").to_string(),
+            E::TargetExists => {
+                let name = claude_export::resolve_target_path(&self.tools_export_path)
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .unwrap_or_default();
+                tf("export.error.exists", &[("name", &name)])
+            }
+            E::PermissionDenied => t("export.error.permission").to_string(),
+            E::CreateDirectory => t("export.error.create_dir").to_string(),
+            E::Write => t("export.error.write").to_string(),
+            E::Encode => t("export.error.encode").to_string(),
+            E::Archive => t("export.error.archive").to_string(),
+        }
+    }
+
+    /// Arm overwrite confirmation for a resolved existing target. The caller must already have
+    /// checked that the path exists and that it is not a directory.
+    fn arm_export_overwrite(&mut self, target: PathBuf) {
+        let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.tools_export_armed = Some(target);
+        self.tools_export_notice = Some((tf("export.confirm.overwrite", &[("name", &name)]), Tone::Warning));
+    }
+
+    /// After a real export to the untouched generated suggestion, offer the next timestamped
+    /// default in the same folder. The completed result still names the archive just written.
+    /// Explicitly typed or Save-dialog-chosen custom names are never rotated.
+    fn rotate_export_default_after_success(&mut self, exported: &std::path::Path) {
+        let Some(auto) = self.tools_export_auto_path.as_deref() else { return };
+        let exported_text = exported.to_string_lossy();
+        if auto != exported_text || self.tools_export_path != exported_text {
+            return;
+        }
+        let Some(file_name) = exported.file_name().and_then(|name| name.to_str()) else { return };
+        let Some(parent) = exported.parent() else { return };
+        let next = parent.join(claude_export::next_default_archive_file_name(file_name));
+        let next_text = next.to_string_lossy().into_owned();
+        if next_text == exported_text {
+            return;
+        }
+        self.tools_export_path = next_text.clone();
+        self.tools_export_auto_path = Some(next_text.clone());
+        if !self.h_export_path.is_null() {
+            let wide = to_wide(&next_text);
+            unsafe { SetWindowTextW(self.h_export_path, wide.as_ptr()); }
+        }
+    }
+
+    /// Primary export action (button, Enter in an export field, or keyboard activation).
+    /// First click on an existing file only arms confirmation; the second click overwrites.
+    fn on_tools_export_submit(&mut self) {
+        if !self.tools_open
+            || self.tools_selected != 2
+            || self.tools_export_mode != TransferMode::Export
+            || self.tools_install.is_some()
+            || self.transfer_busy()
+            || self.modal.is_some()
+            || self.tools_reader.is_some()
+        {
+            return;
+        }
+        self.sync_export_texts_from_controls();
+        let provider_count = visible_providers(self.service.providers()).len();
+        if provider_count == 0 {
+            // The dynamic idle state already carries the empty-provider explanation.
+            self.tools_export_armed = None;
+            self.tools_export_notice = None;
+            self.invalidate();
+            return;
+        }
+        let target = match claude_export::resolve_target_path(&self.tools_export_path) {
+            Ok(path) => path,
+            Err(err) => {
+                self.tools_export_armed = None;
+                self.tools_export_notice = Some((self.export_error_text(err), Tone::Error));
+                self.invalidate();
+                return;
+            }
+        };
+        // Freeze a generated or normalized destination into the draft. In particular, a raw
+        // directory or trailing separator gets its timestamped name now, so overwrite checks
+        // and the background write can never resolve to different seconds.
+        let resolved_text = target.to_string_lossy().into_owned();
+        if self.tools_export_path != resolved_text {
+            self.tools_export_path = resolved_text.clone();
+            if self.tools_export_auto_path.as_deref() != Some(self.tools_export_path.as_str()) {
+                self.tools_export_auto_path = None;
+            }
+            if !self.h_export_path.is_null() {
+                let wide = to_wide(&resolved_text);
+                unsafe { SetWindowTextW(self.h_export_path, wide.as_ptr()); }
+            }
+        }
+        let exists = match std::fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_dir() => {
+                self.tools_export_armed = None;
+                self.tools_export_notice = Some((self.export_error_text(claude_export::ExportError::InvalidPath), Tone::Error));
+                self.invalidate();
+                return;
+            }
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                let kind = if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    claude_export::ExportError::PermissionDenied
+                } else {
+                    claude_export::ExportError::Write
+                };
+                self.tools_export_armed = None;
+                self.tools_export_notice = Some((self.export_error_text(kind), Tone::Error));
+                self.invalidate();
+                return;
+            }
+        };
+        let armed_for_target = self.tools_export_armed.as_ref() == Some(&target);
+        if exists && !armed_for_target {
+            self.arm_export_overwrite(target);
+            self.invalidate();
+            return;
+        }
+        let overwrite = exists && armed_for_target;
+
+        // Freeze the visible provider snapshot into the shared JSON format on this thread;
+        // the worker only compresses/encrypts and writes. Both payload buffers are zeroized.
+        let visible = visible_providers(self.service.providers());
+        let json = match claude_export::encode_visible(&visible) {
+            Ok(json) => json,
+            Err(err) => {
+                self.tools_export_armed = None;
+                self.tools_export_notice = Some((self.export_error_text(err), Tone::Error));
+                self.invalidate();
+                return;
+            }
+        };
+        let count = visible.len();
+        drop(visible);
+        let password = Zeroizing::new(self.tools_export_password.clone());
+        let path_for_job = target.clone();
+        let slot: Arc<Mutex<Option<Result<claude_export::ExportOutcome, claude_export::ExportError>>>> = Arc::new(Mutex::new(None));
+        let s2 = slot.clone();
+        let spawned = std::thread::Builder::new().name("claude-tools-export".to_string()).spawn(move || {
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let encrypted = !password.is_empty();
+                let archive = claude_export::build_archive(&json, if encrypted { Some(password.as_str()) } else { None })?;
+                claude_export::write_atomic(&path_for_job, &archive, overwrite)?;
+                Ok(claude_export::ExportOutcome { path: path_for_job.clone(), providers: count, encrypted })
+            })) {
+                Ok(result) => result,
+                Err(_) => Err(claude_export::ExportError::Archive),
+            };
+            if let Ok(mut guard) = s2.lock() {
+                *guard = Some(result);
+            }
+        });
+        self.tools_export_armed = None;
+        self.tools_export_notice = None;
+        match spawned {
+            Ok(join) => {
+                self.tools_export_job = Some(ToolsSlotJob { slot, join: Some(join) });
+                self.ensure_tools_timer();
+                self.invalidate();
+            }
+            Err(_) => {
+                self.tools_export_notice = Some((self.export_error_text(claude_export::ExportError::Archive), Tone::Error));
+                self.invalidate();
+            }
+        }
+    }
+
+    fn poll_export_job(&mut self) -> bool {
+        let done = self.tools_export_job.as_ref().and_then(|job| match job.slot.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        });
+        let Some(result) = done else { return false };
+        if let Some(job) = self.tools_export_job.take() {
+            if let Some(join) = job.join {
+                let _ = join.join();
+            }
+        }
+        if self.tools_open {
+            match result {
+                Ok(outcome) => {
+                    // The chosen path is already visible in its field. The result names the
+                    // archive file only, keeping the security note legible without clipping.
+                    let name = outcome
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| outcome.path.to_string_lossy().into_owned());
+                    let count = outcome.providers.to_string();
+                    let message = if outcome.encrypted {
+                        tf("export.success.encrypted", &[("count", &count), ("name", &name)])
+                    } else {
+                        tf("export.success.plain", &[("count", &count), ("name", &name)])
+                    };
+                    // Prepare the next suggestion before publishing this completion notice; the
+                    // programmatic EN_CHANGE is a no-op because controller state already matches.
+                    self.rotate_export_default_after_success(&outcome.path);
+                    self.tools_export_armed = None;
+                    // An unencrypted archive is still a completed export, but its result stays
+                    // amber so the plaintext-key risk is visible after the click, not just before.
+                    let tone = if outcome.encrypted { Tone::Success } else { Tone::Warning };
+                    self.tools_export_notice = Some((message, tone));
+                }
+                Err(claude_export::ExportError::TargetExists) => {
+                    // The target appeared after the pre-check: go through explicit confirmation.
+                    match claude_export::resolve_target_path(&self.tools_export_path) {
+                        Ok(target) => self.arm_export_overwrite(target),
+                        Err(err) => self.tools_export_notice = Some((self.export_error_text(err), Tone::Error)),
+                    }
+                }
+                Err(err) => {
+                    self.tools_export_armed = None;
+                    self.tools_export_notice = Some((self.export_error_text(err), Tone::Error));
+                }
+            }
+        }
+        true
+    }
+
+    fn make_export_vm(&self) -> ExportVm {
+        if self.tools_export_mode == TransferMode::Import {
+            return self.make_import_vm();
+        }
+        let count = visible_providers(self.service.providers()).len();
+        let busy = self.tools_export_job.is_some();
+        let password_set = !self.tools_export_password.is_empty();
+        let armed = self.tools_export_armed.is_some();
+        let (summary, summary_tone) = if busy {
+            (t("export.summary.busy").to_string(), Tone::Info)
+        } else if armed {
+            (t("export.summary.confirm").to_string(), Tone::Warning)
+        } else if let Some((_, Tone::Success)) = &self.tools_export_notice {
+            (t("export.summary.success").to_string(), Tone::Success)
+        } else if let Some((_, Tone::Error)) = &self.tools_export_notice {
+            (t("export.summary.failed").to_string(), Tone::Error)
+        } else if let Some((_, Tone::Warning)) = &self.tools_export_notice {
+            // Only a completed plaintext export reaches here: overwrite confirmation was
+            // already handled above by `armed`, and errors use Tone::Error.
+            (t("export.summary.success").to_string(), Tone::Success)
+        } else if count == 0 {
+            (t("export.summary.empty").to_string(), Tone::Neutral)
+        } else {
+            (tf("export.summary.providers", &[("count", &count.to_string())]), Tone::Neutral)
+        };
+        let (message, message_tone) = if let Some((text, tone)) = &self.tools_export_notice {
+            (text.clone(), *tone)
+        } else if count == 0 {
+            (t("export.notice.no_providers").to_string(), Tone::Warning)
+        } else if busy {
+            (t("export.notice.busy").to_string(), Tone::Info)
+        } else if password_set {
+            (t("export.notice.encrypted").to_string(), Tone::Success)
+        } else {
+            (t("export.notice.unencrypted").to_string(), Tone::Warning)
+        };
+        ExportVm {
+            mode: TransferMode::Export,
+            provider_count: count,
+            password_set,
+            busy,
+            overwrite_armed: armed,
+            can_export: count > 0 && !busy,
+            summary,
+            summary_tone,
+            message,
+            message_tone,
+        }
+    }
+
+    /// Import direction of the same workspace. Import is additive and needs no providers to
+    /// already exist; its idle summary is neutral until a result exists. A completed plaintext
+    /// source (unencrypted ZIP or CLI JSON) reports success but keeps an amber security note.
+    fn make_import_vm(&self) -> ExportVm {
+        let busy = self.tools_import_job.is_some();
+        let password_set = !self.tools_import_password.is_empty();
+        let has_path = claude_export::resolve_import_path(&self.tools_import_path).is_ok();
+        let (summary, summary_tone) = if busy {
+            (t("import.summary.busy").to_string(), Tone::Info)
+        } else if let Some((_, Tone::Error)) = &self.tools_import_notice {
+            (t("import.summary.failed").to_string(), Tone::Error)
+        } else if self.tools_import_notice.is_some() {
+            (t("import.summary.success").to_string(), Tone::Success)
+        } else {
+            (t("import.summary.ready").to_string(), Tone::Neutral)
+        };
+        let (message, message_tone) = if let Some((text, tone)) = &self.tools_import_notice {
+            (text.clone(), *tone)
+        } else if busy {
+            (t("import.notice.busy").to_string(), Tone::Info)
+        } else if has_path {
+            (t("import.notice.ready").to_string(), Tone::Info)
+        } else {
+            (t("import.notice.pick").to_string(), Tone::Neutral)
+        };
+        ExportVm {
+            mode: TransferMode::Import,
+            provider_count: visible_providers(self.service.providers()).len(),
+            password_set,
+            busy,
+            overwrite_armed: false,
+            can_export: has_path && !busy,
+            summary,
+            summary_tone,
+            message,
+            message_tone,
+        }
+    }
+
     fn on_tools_copy_path_clicked(&mut self) {
         if !self.tools_open || self.tools_install.is_some() {
             return;
@@ -3007,6 +3947,15 @@ impl UiState {
             }
         }
 
+        // 4) Model-config transfer results: export (success, confirmation or failure) and
+        // import (decoded entries merged by the service, or a classified failure).
+        if self.poll_export_job() {
+            changed = true;
+        }
+        if self.poll_import_job() {
+            changed = true;
+        }
+
         if changed {
             self.update_anim_timer();
             self.invalidate();
@@ -3106,6 +4055,7 @@ impl UiState {
         // Registered tools, in rail order. Future tools append their localized card here and
         // supply their own detail state; the geometry reveals the rail once this has 2+ entries.
         let injector_vm = self.make_injector_vm();
+        let export_vm = self.make_export_vm();
         let catalog = vec![
             ToolCatalogItemVm {
                 name: t("tools.name").to_string(),
@@ -3118,6 +4068,12 @@ impl UiState {
                 tagline: t("tools.inject.tagline").to_string(),
                 summary: injector_vm.summary.clone(),
                 tone: injector_vm.summary_tone,
+            },
+            ToolCatalogItemVm {
+                name: t("tools.export.name").to_string(),
+                tagline: t("tools.export.tagline").to_string(),
+                summary: export_vm.summary.clone(),
+                tone: export_vm.summary_tone,
             },
         ];
         let selected = self.tools_selected.min(catalog.len().saturating_sub(1));
@@ -3132,6 +4088,7 @@ impl UiState {
             selected,
             phase,
             injector: Some(injector_vm),
+            export: Some(export_vm),
             reader,
             hover: self.tools_open.then_some(self.hover).flatten(),
             pressed: self.tools_open.then_some(self.pressed).flatten(),
@@ -3161,6 +4118,48 @@ impl UiState {
         if let Some(hit) = g.focused_hit(&vm) {
             self.perform_click(hit);
         }
+    }
+
+    /// Move the real keyboard focus to an export native EDIT when the logical Tools focus
+    /// lands on one; every self-drawn target keeps focus on the parent window.
+    fn focus_tools_target_for_key(&mut self, hit: Option<Hit>) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let edits = self.active_transfer_edits();
+        let h = match hit {
+            Some(Hit::ToolsExportPath) => edits[0],
+            Some(Hit::ToolsExportPassword) => edits[1],
+            _ => self.hwnd,
+        };
+        if !h.is_null() {
+            unsafe { SetFocus(h); }
+        }
+    }
+
+    fn set_tools_focus_index(&mut self, targets: &[(Hit, Rect)], next: usize) {
+        if targets.is_empty() {
+            return;
+        }
+        let next = next.min(targets.len() - 1);
+        self.tools_focus = next;
+        self.tools_focus_visible = true;
+        self.hover = None;
+        self.pressed = None;
+        self.focus_tools_target_for_key(targets.get(next).map(|(hit, _)| *hit));
+        self.invalidate();
+    }
+
+    fn cycle_tools_focus(&mut self, delta: i32) {
+        let vm = self.make_tools_vm();
+        let g = tools_layout(self.client_w, self.client_h, &vm);
+        let targets = g.focus_targets(&vm);
+        if targets.is_empty() {
+            return;
+        }
+        let cur = self.tools_focus.min(targets.len() - 1) as i32;
+        let next = (cur + delta).rem_euclid(targets.len() as i32) as usize;
+        self.set_tools_focus_index(&targets, next);
     }
 
     // -----------------------------------------------------------------------
@@ -3703,6 +4702,81 @@ impl UiState {
             let _ = (y, ch);
         }
         self.sync_proxy_children();
+        self.sync_export_children();
+    }
+
+    /// Place the active direction's path and password EDIT children over their painted chassis
+    /// only while the transfer workspace is active, uncovered and visible. The inactive pair is
+    /// always hidden. During a transfer the active pair stays visible but disabled so the
+    /// chosen path and masked password can still be read.
+    fn sync_export_children(&mut self) {
+        let hwnds = self.export_edits_of();
+        if hwnds.iter().all(|h| h.is_null()) {
+            return;
+        }
+        let show = self.tools_open
+            && self.page == PAGE_MAIN
+            && self.modal.is_none()
+            && self.test_result.is_none()
+            && !self.lang_menu_open
+            && !self.tpl_menu_open
+            && self.tools_reader.is_none()
+            && self.client_w > 0.0
+            && self.client_h > 0.0;
+        let mut rects = [Rect::default(); 2];
+        let mut visible = show;
+        let mut editable = show;
+        let mut active_pair = 0usize; // index into hwnds: 0 = export pair, 2 = import pair
+        if show {
+            let vm = self.make_tools_vm();
+            if vm.active_index() == 2 {
+                let g = tools_layout(self.client_w, self.client_h, &vm);
+                if let Some(eg) = g.export.as_ref() {
+                    if vm.export.as_ref().is_some_and(|e| e.mode == TransferMode::Import) {
+                        active_pair = 2;
+                    }
+                    rects = [eg.path_input, eg.password_input];
+                    editable = vm.export.as_ref().is_some_and(|e| !e.busy);
+                } else {
+                    visible = false;
+                    editable = false;
+                }
+            } else {
+                visible = false;
+                editable = false;
+            }
+        }
+        for i in 0..4 {
+            let hwnd = hwnds[i];
+            if hwnd.is_null() {
+                continue;
+            }
+            let visible = visible && i / 2 == active_pair / 2;
+            let want_enabled = visible && editable;
+            if self.export_child_enabled[i] != want_enabled {
+                unsafe { EnableWindow(hwnd, want_enabled as i32); }
+                self.export_child_enabled[i] = want_enabled;
+            }
+            if visible {
+                let r = native_edit_rect(0, rects[i % 2]);
+                let x = (r.x * self.scale).round() as i32;
+                let y = (r.y * self.scale).round() as i32;
+                let cw = (r.w * self.scale).round().max(1.0) as i32;
+                let ch = (r.h * self.scale).round().max(1.0) as i32;
+                let rect = (x, y, cw, ch);
+                if !self.export_child_shown[i] || self.export_child_rect[i] != rect {
+                    unsafe {
+                        SetWindowPos(hwnd, null_mut(), x, y, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    }
+                    self.export_child_rect[i] = rect;
+                    self.export_child_shown[i] = true;
+                }
+            } else if self.export_child_shown[i] {
+                unsafe { ShowWindow(hwnd, SW_HIDE); }
+                self.export_child_shown[i] = false;
+                self.export_child_rect[i] = (0, 0, 0, 0);
+            }
+        }
     }
 
     /// Place the four proxy EDIT children over their painted chassis only while Settings is on
@@ -4415,6 +5489,21 @@ impl UiState {
             return;
         }
         if self.tools_open {
+            // Export fields are compact native EDITs centered inside painted rounded chassis.
+            // A click on the padded chassis focuses the child just like the provider form.
+            if let Some(hwnd) = self.tools_export_native_edit_at(x, y) {
+                self.hover = None;
+                self.pressed = None;
+                self.tools_focus_visible = true;
+                unsafe { SetFocus(hwnd); }
+                self.invalidate();
+                return;
+            }
+            // Any other press on the Tools surface takes focus back from an export EDIT so
+            // later typing cannot silently keep editing a path or password.
+            if self.tools_export_native_focus().is_some() && !self.hwnd.is_null() {
+                unsafe { SetFocus(self.hwnd); }
+            }
             // Same topmost reader routing as movement/release; without this the reader X and
             // Copy all never received pressed state and clicks fell through the overlay.
             let h = self.hit_at(x, y);
@@ -4970,6 +6059,13 @@ impl UiState {
             Hit::ToolsInjectRestoreAll => self.on_inject_restore_all_clicked(),
             Hit::ToolsInjectViewer => self.on_inject_viewer_clicked(),
             Hit::ToolsInjectInfo(_) => {}
+            Hit::ToolsExportModeExport => self.on_tools_export_mode_clicked(TransferMode::Export),
+            Hit::ToolsExportModeImport => self.on_tools_export_mode_clicked(TransferMode::Import),
+            Hit::ToolsExportPath | Hit::ToolsExportPassword => self.on_tools_export_field_clicked(hit),
+            Hit::ToolsExportBrowse if self.tools_export_mode == TransferMode::Import => self.on_tools_import_browse_clicked(),
+            Hit::ToolsExportBrowse => self.on_tools_export_browse_clicked(),
+            Hit::ToolsExportSubmit if self.tools_export_mode == TransferMode::Import => self.on_tools_import_submit(),
+            Hit::ToolsExportSubmit => self.on_tools_export_submit(),
             Hit::ReaderCopyAll => self.reader_copy_all(),
             Hit::ReaderClose => self.close_reader(),
             Hit::CopyBaseUrl => self.on_copy_hero_base(),
@@ -6929,6 +8025,23 @@ impl UiState {
             return true;
         }
         if self.tools_open {
+            // While a native export EDIT has real focus, leave characters, arrows, Home/End,
+            // selection and clipboard shortcuts to the EDIT. Intercept only dialog-level keys.
+            if self.tools_export_native_focus().is_some() {
+                match vk {
+                    VK_ESCAPE => self.close_tools(),
+                    VK_TAB => self.cycle_tools_focus(if shift { -1 } else { 1 }),
+                    VK_RETURN => {
+                        if self.tools_export_mode == TransferMode::Import {
+                            self.on_tools_import_submit();
+                        } else {
+                            self.on_tools_export_submit();
+                        }
+                    }
+                    _ => return false,
+                }
+                return true;
+            }
             // Tab/arrows/Enter/Space are keyboard navigation: show the focus ring again even
             // if the dialog was opened or last used with the mouse.
             if matches!(vk, VK_TAB | VK_DOWN | VK_RIGHT | VK_UP | VK_LEFT | VK_RETURN | VK_SPACE) && !self.tools_focus_visible {
@@ -6937,34 +8050,32 @@ impl UiState {
             }
             let vm = self.make_tools_vm();
             let g = tools_layout(self.client_w, self.client_h, &vm);
-            let n = g.focus_targets(&vm).len();
+            let targets = g.focus_targets(&vm);
+            let n = targets.len();
             let dropdown_open = vm.injector.as_ref().is_some_and(|i| i.open_row.is_some()) && g.injector.is_some();
             match vk {
                 VK_ESCAPE if dropdown_open => self.close_inject_dropdown(),
                 VK_ESCAPE => {
-                    if self.tools_install.is_none() {
+                    if self.tools_install.is_none() && !self.transfer_busy() {
                         self.close_tools();
                     }
                 }
                 VK_TAB if shift => {
                     if n > 0 {
-                        self.tools_focus = (self.tools_focus.min(n - 1) + n - 1) % n;
-                        self.hover = None;
-                        self.invalidate();
+                        let next = (self.tools_focus.min(n - 1) + n - 1) % n;
+                        self.set_tools_focus_index(&targets, next);
                     }
                 }
                 VK_TAB | VK_DOWN | VK_RIGHT => {
                     if n > 0 {
-                        self.tools_focus = (self.tools_focus.min(n - 1) + 1) % n;
-                        self.hover = None;
-                        self.invalidate();
+                        let next = (self.tools_focus.min(n - 1) + 1) % n;
+                        self.set_tools_focus_index(&targets, next);
                     }
                 }
                 VK_UP | VK_LEFT => {
                     if n > 0 {
-                        self.tools_focus = (self.tools_focus.min(n - 1) + n - 1) % n;
-                        self.hover = None;
-                        self.invalidate();
+                        let next = (self.tools_focus.min(n - 1) + n - 1) % n;
+                        self.set_tools_focus_index(&targets, next);
                     }
                 }
                 // Only live focus targets exist here: a disabled Recheck is never activated,
@@ -8046,6 +9157,10 @@ impl UiState {
                 (self.h_proxy_port, new_edit),
                 (self.h_proxy_user, new_edit),
                 (self.h_proxy_pass, new_edit),
+                (self.h_export_path, new_edit),
+                (self.h_export_pass, new_edit),
+                (self.h_import_path, new_edit),
+                (self.h_import_pass, new_edit),
                 (self.h_reader, new_mono),
             ] {
                 if !h.is_null() {
@@ -8148,6 +9263,25 @@ impl UiState {
             self.h_proxy_port = make(hinst, self.hwnd, style(ES_AUTOHSCROLL), ID_PROXY_PORT, self.hfont_edit);
             self.h_proxy_user = make(hinst, self.hwnd, style(ES_AUTOHSCROLL), ID_PROXY_USER, self.hfont_edit);
             self.h_proxy_pass = make(hinst, self.hwnd, style(ES_AUTOHSCROLL | ES_PASSWORD), ID_PROXY_PASS, self.hfont_edit);
+            // Tools → model-config export: path plus an optional masked ZIP password. Both
+            // start hidden; sync_export_children places them only on the active workspace.
+            self.h_export_path = make(hinst, self.hwnd, style(ES_AUTOHSCROLL), ID_EXPORT_PATH, self.hfont_edit);
+            self.h_export_pass = make(hinst, self.hwnd, style(ES_AUTOHSCROLL | ES_PASSWORD), ID_EXPORT_PASS, self.hfont_edit);
+            // Import direction: native open-file path plus its own masked archive password.
+            self.h_import_path = make(hinst, self.hwnd, style(ES_AUTOHSCROLL), ID_IMPORT_PATH, self.hfont_edit);
+            self.h_import_pass = make(hinst, self.hwnd, style(ES_AUTOHSCROLL | ES_PASSWORD), ID_IMPORT_PASS, self.hfont_edit);
+            for (h, limit) in [
+                (self.h_export_path, EXPORT_PATH_MAX_CHARS),
+                (self.h_export_pass, EXPORT_PASSWORD_MAX_CHARS),
+                (self.h_import_path, EXPORT_PATH_MAX_CHARS),
+                (self.h_import_pass, EXPORT_PASSWORD_MAX_CHARS),
+            ] {
+                if !h.is_null() {
+                    SendMessageW(h, EM_SETMARGINS, (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize, 0);
+                    SendMessageW(h, EM_LIMITTEXT, limit, 0);
+                    ShowWindow(h, SW_HIDE);
+                }
+            }
             for h in edits_of(self) {
                 SendMessageW(h, EM_SETMARGINS, (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize, 0);
             }
@@ -8341,9 +9475,10 @@ unsafe extern "system" fn wnd_proc(
             EndPaint(hwnd, &ps);
             0
         }
-        WM_CLOSE if state.tools_install.is_some() => {
-            // Installation cannot be cancelled safely after the official installer is spawned.
-            // Keep the window alive; ignore user/system close requests until verification ends.
+        WM_CLOSE if state.tools_install.is_some() || state.transfer_busy() => {
+            // Installation cannot be cancelled safely after the official installer is spawned;
+            // an export is already flushing its private temp file. Keep the window alive until
+            // the worker has reported its result.
             0
         }
         WM_TIMER => {
@@ -8430,7 +9565,8 @@ unsafe extern "system" fn wnd_proc(
                 let lx = pt.x as f32 / state.scale;
                 let ly = pt.y as f32 / state.scale;
                 let over_single_line = state.native_edit_at(lx, ly).is_some()
-                    || state.proxy_native_edit_at(lx, ly).is_some();
+                    || state.proxy_native_edit_at(lx, ly).is_some()
+                    || state.tools_export_native_edit_at(lx, ly).is_some();
                 let cur = if over_single_line {
                     LoadCursorW(null_mut(), IDC_IBEAM)
                 } else if state.is_clickable_hover() {
@@ -8457,6 +9593,17 @@ unsafe extern "system" fn wnd_proc(
                     state.focus = Some(Focus::EditKey);
                     state.on_key_edit_focused();
                     state.invalidate();
+                }
+                (ID_EXPORT_PATH | ID_EXPORT_PASS | ID_IMPORT_PATH | ID_IMPORT_PASS, EN_SETFOCUS) => {
+                    state.on_tools_export_focus_gained();
+                }
+                (ID_EXPORT_PATH | ID_EXPORT_PASS | ID_IMPORT_PATH | ID_IMPORT_PASS, EN_KILLFOCUS) => {
+                    if state.tools_open {
+                        state.invalidate();
+                    }
+                }
+                (ID_EXPORT_PATH | ID_EXPORT_PASS | ID_IMPORT_PATH | ID_IMPORT_PASS, EN_CHANGE) => {
+                    state.on_export_control_changed(id);
                 }
                 (_, EN_SETFOCUS) => {
                     if let Some(index) = proxy_focus_for_command(id) {
@@ -10630,7 +11777,7 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         assert!(st.handle_pre_key(VK_TAB, true));
         assert_eq!(st.tools_focus, 0, "Shift+Tab reverses to the installer card");
         assert!(st.handle_pre_key(VK_LEFT, false));
-        assert_eq!(st.tools_focus, 4, "Left wraps to Done past rail, Copy path and Recheck");
+        assert_eq!(st.tools_focus, 5, "Left wraps to Done past the three rail cards, Copy path and Recheck");
         assert!(st.handle_pre_key(VK_DOWN, false));
         assert_eq!(st.tools_focus, 0, "Down wraps to the first rail card");
         assert!(st.handle_pre_key(VK_RIGHT, false));
@@ -10641,7 +11788,7 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         // A background recheck removes Recheck from the live targets. With focus on Done, Enter
         // must still close the panel; a blocked key handler used to strand keyboard users here.
         st.tools_release_result = None;
-        st.tools_focus = 3;
+        st.tools_focus = 4;
         st.tools_release = Some(ToolsReleaseJob { cancel: Arc::new(AtomicBool::new(false)), slot: Arc::new(Mutex::new(None)), join: None });
         assert!(st.handle_pre_key(VK_RETURN, false));
         assert!(!st.tools_open, "Done activates during update check");
@@ -10661,17 +11808,22 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         st.tools_status = Some(tools_test_status(vec![], None));
         assert!(matches!(st.make_tools_vm().phase, ToolsPhase::NotInstalled));
         let vm = st.make_tools_vm();
-        assert_eq!(vm.catalog.len(), 2, "installer and settings injector are registered");
+        assert_eq!(vm.catalog.len(), 3, "installer, settings injector and model-config export are registered");
         assert_eq!(vm.catalog[1].name, t("tools.inject.name"));
         assert_eq!(vm.catalog[1].summary, t("tools.inject.summary.error"), "missing sandbox settings is reported honestly");
+        assert_eq!(vm.catalog[2].name, t("tools.export.name"));
+        assert_eq!(vm.catalog[2].tagline, t("tools.export.tagline"));
+        let export = vm.export.as_ref().expect("third tool VM");
+        assert_eq!(vm.catalog[2].summary, export.summary);
+        assert_eq!(vm.catalog[2].tone, export.summary_tone);
         let card = vm.active_tool().expect("the registry exposes the active card");
         assert_eq!(card.name, t("tools.name"));
         assert_eq!(card.tagline, t("tools.tagline"));
         assert_eq!(card.summary, t("tools.status.not_installed"));
         assert_eq!(card.tone, Tone::Neutral);
-        assert_eq!(tools_layout(1252.0, 920.0, &vm).rail_items.len(), 2, "two registered tools reveal the rail");
+        assert_eq!(tools_layout(1252.0, 920.0, &vm).rail_items.len(), 3, "three registered tools reveal the rail");
         st.tools_selected = 7;
-        assert_eq!(st.make_tools_vm().active_index(), 1, "a stale selection clamps to the last registered tool");
+        assert_eq!(st.make_tools_vm().active_index(), 2, "a stale selection clamps to the last registered tool");
         st.tools_selected = 0;
 
         st.tools_status = Some(tools_test_status(vec![good_native.clone()], Some(0)));
@@ -10888,7 +12040,7 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         let g = tools_layout(st.client_w, st.client_h, &vm);
         assert_eq!(vm.active_index(), 0);
         assert_eq!(g.focused_hit(&vm), Some(Hit::ToolsItem(0)));
-        assert_eq!(g.rail_items.len(), 2);
+        assert_eq!(g.rail_items.len(), 3);
 
         // Pointer click the lower, unselected injector rail card through real mouse events.
         let target = g.rail_items[1];
@@ -10912,7 +12064,12 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         assert_eq!(vm.focus, Some(1));
         assert_eq!(g.focused_hit(&vm), Some(Hit::ToolsItem(1)));
         assert_ne!(g.focused_hit(&vm), Some(Hit::ToolsItem(0)), "ring must never jump back to the unselected tool");
-        // Tab advances from the selected rail card to the first injector control, still not installer.
+        // Tab walks the rail in order (injector -> export card) before reaching the first
+        // injector control; it never jumps back to the unselected installer.
+        assert!(st.handle_pre_key(VK_TAB, false));
+        let vm = st.make_tools_vm();
+        let g = tools_layout(st.client_w, st.client_h, &vm);
+        assert_eq!(g.focused_hit(&vm), Some(Hit::ToolsItem(2)));
         assert!(st.handle_pre_key(VK_TAB, false));
         let vm = st.make_tools_vm();
         let g = tools_layout(st.client_w, st.client_h, &vm);
@@ -10936,13 +12093,13 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         st.tools_status = Some(tools_test_status(vec![], None));
         st.refresh_injector(true);
         let vm = st.make_tools_vm();
-        assert_eq!(vm.catalog.len(), 2);
+        assert_eq!(vm.catalog.len(), 3);
         assert_eq!(vm.catalog[1].name, t("tools.inject.name"));
         assert_eq!(vm.catalog[1].summary, t("tools.inject.summary.idle"));
         assert_eq!(vm.catalog[1].tone, Tone::Neutral);
         assert_eq!(vm.active_index(), 0);
         let g = tools_layout(1252.0, 920.0, &vm);
-        assert_eq!(g.rail_items.len(), 2, "second real tool reveals the rail");
+        assert_eq!(g.rail_items.len(), 3, "additional real tools reveal the rail");
 
         // Switch to the injector through its rail card. Fresh state is all "do not inject".
         st.perform_click(Hit::ToolsItem(1));
@@ -11257,4 +12414,857 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         drop(st);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn export_test_add_provider(st: &mut UiState, name: &str, key: &str) -> u64 {
+        st.service
+            .save_provider(
+                None,
+                ProviderDraft {
+                    name: name.into(),
+                    base_url: "https://api.example.test".into(),
+                    models_url: String::new(),
+                    auth: AuthMode::Bearer,
+                    api_key: key.into(),
+                    models: vec![format!("{name}-model")],
+                },
+            )
+            .unwrap()
+    }
+
+    fn export_test_wait(st: &mut UiState) {
+        for _ in 0..2000 {
+            if st.tools_export_job.is_none() && st.tools_import_job.is_none() {
+                return;
+            }
+            st.poll_tools();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("transfer worker did not finish");
+    }
+
+    #[test]
+    fn export_controller_is_empty_inert_without_providers_and_reports_invalid_drafts() {
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        st.tools_open = true;
+        st.tools_status = Some(tools_test_status(vec![], None));
+        st.perform_click(Hit::ToolsItem(2));
+        assert_eq!(st.tools_selected, 2);
+        let default_path = std::path::Path::new(&st.tools_export_path);
+        let default_name = default_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        assert!(claude_export::is_default_archive_file_name(default_name), "default is a local second-precision timestamped name under Documents: {}", st.tools_export_path);
+        assert_eq!(default_path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()), Some("Documents"));
+        assert_eq!(st.tools_export_auto_path.as_deref(), Some(st.tools_export_path.as_str()), "an untouched suggestion may rotate after a real export");
+        assert!(st.tools_export_password.is_empty());
+
+        // No visible providers: honest empty state, disabled primary, no file or worker.
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert_eq!((exp.provider_count, exp.password_set, exp.busy, exp.can_export), (0, false, false, false));
+        assert_eq!(exp.summary, t("export.summary.empty"));
+        assert_eq!(exp.summary_tone, Tone::Neutral);
+        assert_eq!(exp.message, t("export.notice.no_providers"));
+        assert_eq!(exp.message_tone, Tone::Warning);
+        assert_eq!(vm.catalog.len(), 3);
+        assert_eq!(vm.catalog[2].summary, exp.summary);
+        assert_eq!(vm.catalog[2].tone, exp.summary_tone);
+        let g = tools_layout(st.client_w, st.client_h, &vm);
+        let submit = g.export.as_ref().unwrap().submit_btn.unwrap();
+        assert_eq!(g.hit(submit.cx(), submit.cy(), &vm), None, "empty export button is inert");
+        st.perform_click(Hit::ToolsExportSubmit);
+        assert!(st.tools_export_job.is_none());
+        assert_eq!(st.make_tools_vm().export.unwrap().summary, t("export.summary.empty"));
+
+        // With a provider the idle VM warns about plaintext until a password is present.
+        let fake_key = "sk-ant-test-not-real-export-ui-0123456789";
+        let _id = export_test_add_provider(&mut st, "Work", fake_key);
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert_eq!((exp.provider_count, exp.password_set, exp.can_export), (1, false, true));
+        assert_eq!(exp.summary, tf("export.summary.providers", &[("count", "1")]));
+        assert_eq!(exp.summary_tone, Tone::Neutral);
+        assert_eq!(exp.message, t("export.notice.unencrypted"));
+        assert_eq!(exp.message_tone, Tone::Warning);
+
+        // Whitespace path is rejected before any worker starts.
+        st.tools_export_path = "   ".into();
+        st.perform_click(Hit::ToolsExportSubmit);
+        assert!(st.tools_export_job.is_none());
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert_eq!(exp.summary, t("export.summary.failed"));
+        assert_eq!(exp.summary_tone, Tone::Error);
+        assert_eq!(exp.message, t("export.error.empty_path"));
+        assert_eq!(exp.message_tone, Tone::Error);
+        assert_eq!(exp.summary, vm.catalog[2].summary);
+        assert_eq!(exp.summary_tone, vm.catalog[2].tone);
+        let written: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert!(!written.iter().any(|n| n.ends_with(".zip") || n.ends_with(".tmp")), "invalid drafts write nothing: {written:?}");
+
+        // Typing in either field clears the stale failure and returns to the live security hint.
+        st.tools_export_path = dir.join("ok.zip").to_string_lossy().into_owned();
+        st.export_draft_changed();
+        assert!(st.tools_export_notice.is_none());
+        st.tools_export_password = "fake-pass-for-hint".into();
+        st.export_draft_changed();
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert!(exp.password_set);
+        assert_eq!(exp.summary_tone, Tone::Neutral);
+        assert_eq!(exp.message, t("export.notice.encrypted"));
+        assert_eq!(exp.message_tone, Tone::Success);
+        assert!(!vm.export.as_ref().unwrap().busy);
+
+        // Leaving the export workspace wipes the password and both drafts.
+        st.tools_export_armed = Some(dir.join("ok.zip"));
+        st.tools_export_notice = Some(("stale".into(), Tone::Error));
+        st.perform_click(Hit::ToolsItem(1));
+        assert_eq!(st.tools_selected, 1);
+        assert!(st.tools_export_path.is_empty());
+        assert!(st.tools_export_password.is_empty(), "password is zeroized and dropped on leave");
+        assert!(st.tools_export_armed.is_none() && st.tools_export_notice.is_none());
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_controller_keyboard_walks_rail_fields_and_submit_and_blocks_closing_while_busy() {
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        st.tools_open = true;
+        st.tools_status = Some(tools_test_status(vec![], None));
+        export_test_add_provider(&mut st, "Work", "sk-ant-test-not-real-export-ui-keyboard");
+        st.perform_click(Hit::ToolsItem(2));
+        st.tools_export_path = dir.join("keyboard.zip").to_string_lossy().into_owned();
+        st.tools_focus = 2;
+        st.tools_focus_visible = false;
+        assert!(st.handle_pre_key(VK_TAB, false));
+        assert!(st.tools_focus_visible);
+        // After the rail cards come the two header mode segments, then the form.
+        assert_eq!(tools_layout(st.client_w, st.client_h, &st.make_tools_vm()).focused_hit(&st.make_tools_vm()), Some(Hit::ToolsExportModeExport));
+        for expected in [Hit::ToolsExportModeImport, Hit::ToolsExportPath, Hit::ToolsExportBrowse, Hit::ToolsExportPassword, Hit::ToolsExportSubmit] {
+            assert!(st.handle_pre_key(VK_TAB, false));
+            let vm = st.make_tools_vm();
+            assert_eq!(tools_layout(st.client_w, st.client_h, &vm).focused_hit(&vm), Some(expected));
+        }
+        // Shift+Tab walks back through password and Browse without starting anything.
+        assert!(st.handle_pre_key(VK_TAB, true));
+        let vm = st.make_tools_vm();
+        assert_eq!(tools_layout(st.client_w, st.client_h, &vm).focused_hit(&vm), Some(Hit::ToolsExportPassword));
+        assert!(st.handle_pre_key(VK_TAB, false));
+        // Enter on the focused primary action starts the real export.
+        assert!(st.handle_pre_key(VK_RETURN, false));
+        assert!(st.tools_export_job.is_some());
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert!(exp.busy && !exp.can_export);
+        assert_eq!(exp.summary, t("export.summary.busy"));
+        assert_eq!(exp.message, t("export.notice.busy"));
+        let g = tools_layout(st.client_w, st.client_h, &vm);
+        assert!(!g.close_enabled);
+        assert!(g.focus_targets(&vm).is_empty(), "no control is focusable while export is in flight");
+        assert_eq!(g.hit(g.close_btn.cx(), g.close_btn.cy(), &vm), None);
+        st.perform_click(Hit::ToolsClose);
+        st.perform_click(Hit::ToolsItem(0));
+        assert!(st.tools_open && st.tools_selected == 2, "closing and switching are refused until the worker finishes");
+        assert!(st.handle_pre_key(VK_ESCAPE, false));
+        assert!(st.tools_open);
+        export_test_wait(&mut st);
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert!(!exp.busy && exp.summary_tone == Tone::Success);
+        assert!(dir.join("keyboard.zip").is_file());
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_controller_confirms_overwrite_and_writes_plain_and_aes_archives_end_to_end() {
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        st.tools_open = true;
+        st.tools_status = Some(tools_test_status(vec![], None));
+        let fake_key = "sk-ant-test-not-real-export-ui-000";
+        let fake_key_2 = "sk-ant-test-not-real-export-ui-111";
+        export_test_add_provider(&mut st, "Work", fake_key);
+        export_test_add_provider(&mut st, "Lab", fake_key_2);
+        st.perform_click(Hit::ToolsItem(2));
+        let target = dir.join("nested").join("models.zip");
+        st.tools_export_path = target.to_string_lossy().into_owned();
+        st.tools_export_password.clear();
+        st.export_draft_changed();
+
+        // 1) Nothing exists yet: one explicit click exports an unencrypted archive.
+        st.perform_click(Hit::ToolsExportSubmit);
+        assert!(st.tools_export_job.is_some());
+        assert!(!target.exists() || st.tools_export_job.is_some());
+        export_test_wait(&mut st);
+        assert!(st.tools_export_job.is_none());
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert_eq!(vm.catalog[2].summary, t("export.summary.success"));
+        assert_eq!(vm.catalog[2].tone, Tone::Success);
+        let expected = tf("export.success.plain", &[("count", "2"), ("name", "models.zip")]);
+        assert_eq!(exp.message, expected);
+        assert_eq!(exp.message_tone, Tone::Warning, "a plaintext archive is done but stays visibly cautionary");
+        assert!(st.tools_export_armed.is_none());
+        let first_bytes = std::fs::read(&target).unwrap();
+        {
+            use std::io::Read as _;
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&first_bytes)).unwrap();
+            let mut entry = zip.by_name("providers.json").unwrap();
+            assert!(!entry.encrypted(), "blank password leaves the ZIP unencrypted");
+            let mut json = String::new();
+            entry.read_to_string(&mut json).unwrap();
+            assert!(json.contains("Work") && json.contains("Lab"));
+            assert!(json.contains(fake_key) && json.contains(fake_key_2));
+            assert!(!json.contains("\"id\""), "internal provider ids never leave the vault");
+        }
+
+        // 2) Existing target: first click only arms confirmation and leaves the file untouched.
+        st.tools_export_password = "fake-zip-password-123-中文".into();
+        st.export_draft_changed();
+        assert_eq!(make_tone(&st), (t("export.notice.encrypted").to_string(), Tone::Success));
+        st.perform_click(Hit::ToolsExportSubmit);
+        assert!(st.tools_export_job.is_none());
+        assert_eq!(st.tools_export_armed.as_deref(), Some(target.as_path()));
+        assert_eq!(std::fs::read(&target).unwrap(), first_bytes, "confirmation click never overwrites");
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert!(exp.overwrite_armed && exp.can_export);
+        assert_eq!(exp.summary, t("export.summary.confirm"));
+        assert_eq!(exp.summary_tone, Tone::Warning);
+        assert_eq!(exp.message, tf("export.confirm.overwrite", &[("name", "models.zip")]));
+        assert_eq!(exp.message_tone, Tone::Warning);
+        assert_eq!(vm.catalog[2].summary, exp.summary);
+        let g = tools_layout(st.client_w, st.client_h, &vm);
+        let submit = g.export.as_ref().unwrap().submit_btn.unwrap();
+        assert_eq!(g.hit(submit.cx(), submit.cy(), &vm), Some(Hit::ToolsExportSubmit));
+
+        // Editing after arming lowers the confirmation; the next click asks once more.
+        st.tools_export_password.push('x');
+        st.export_draft_changed();
+        assert!(st.tools_export_armed.is_none() && st.tools_export_notice.is_none());
+        let vm = st.make_tools_vm();
+        assert_eq!(vm.export.as_ref().unwrap().message, t("export.notice.encrypted"));
+        assert_eq!(vm.export.as_ref().unwrap().summary_tone, Tone::Neutral);
+        st.tools_export_password = "fake-zip-password-123-中文".into();
+        st.export_draft_changed();
+        st.perform_click(Hit::ToolsExportSubmit);
+        assert!(st.tools_export_job.is_none(), "re-armed only, still not overwritten");
+        assert_eq!(std::fs::read(&target).unwrap(), first_bytes);
+
+        // 3) Explicit second click overwrites with AES-256. Close stays blocked until it ends.
+        st.perform_click(Hit::ToolsExportSubmit);
+        assert!(st.tools_export_job.is_some());
+        st.perform_click(Hit::ToolsClose);
+        assert!(st.tools_open);
+        export_test_wait(&mut st);
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert_eq!(exp.message_tone, Tone::Success);
+        assert!(exp.message.contains("AES-256"));
+        assert_eq!(exp.message, tf("export.success.encrypted", &[("count", "2"), ("name", "models.zip")]));
+        assert!(exp.password_set, "masked password stays available for an intentional repeat export until leave");
+        let second_bytes = std::fs::read(&target).unwrap();
+        assert_ne!(second_bytes, first_bytes);
+        {
+            use std::io::Read as _;
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&second_bytes)).unwrap();
+            assert_eq!(zip.len(), 1);
+            assert_eq!(zip.by_index_raw(0).unwrap().name(), "providers.json");
+            assert!(zip.by_index_raw(0).unwrap().encrypted());
+            assert!(zip.by_index(0).is_err(), "no unencrypted read of the protected entry");
+            assert!(zip.by_index_decrypt(0, b"wrong-password").is_err());
+            let mut entry = zip.by_index_decrypt(0, st.tools_export_password.as_bytes()).unwrap();
+            assert!(entry.encrypted());
+            let mut json = String::new();
+            entry.read_to_string(&mut json).unwrap();
+            assert!(json.contains("Work") && json.contains("Lab") && json.contains(fake_key_2));
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(target.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(leftovers.len(), 1, "atomic export leaves no temporary sibling: {leftovers:?}");
+
+        // Closing wipes the in-memory password and drafts; the exported archive stays on disk.
+        st.perform_click(Hit::ToolsClose);
+        assert!(!st.tools_open);
+        assert!(st.tools_export_password.is_empty());
+        assert!(st.tools_export_path.is_empty());
+        assert!(st.tools_export_armed.is_none() && st.tools_export_notice.is_none());
+        assert!(target.is_file());
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CJK folders, file names and passphrases survive the controller's UTF-8 strings, the
+    /// worker's PathBuf/std::fs path handling and the AES-256 password byte slice unchanged.
+    #[test]
+    fn export_controller_handles_chinese_folders_names_and_passwords() {
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        st.tools_open = true;
+        st.tools_status = Some(tools_test_status(vec![], None));
+        let fake_key = "sk-ant-test-not-real-export-ui-cjk-000";
+        export_test_add_provider(&mut st, "中文供应商", fake_key);
+        st.perform_click(Hit::ToolsItem(2));
+        // No extension typed: the controller resolves the same Chinese name with .zip.
+        let names = ["导出备份", "季度配置", "供应商配置 导出.zip"];
+        let target = dir.join(names[0]).join(names[1]).join(names[2]);
+        st.tools_export_path = dir.join(names[0]).join(names[1]).join("供应商配置 导出").to_string_lossy().into_owned();
+        st.tools_export_password.clear();
+        st.export_draft_changed();
+        st.perform_click(Hit::ToolsExportSubmit);
+        assert!(st.tools_export_job.is_some(), "Chinese directory path is accepted and dispatched");
+        export_test_wait(&mut st);
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert_eq!(vm.catalog[2].summary, t("export.summary.success"));
+        assert_eq!(exp.message, tf("export.success.plain", &[("count", "1"), ("name", names[2])]));
+        assert_eq!(exp.message_tone, Tone::Warning);
+        let plain = std::fs::read(&target).unwrap_or_else(|e| panic!("Chinese archive missing at {}: {e}", target.display()));
+        {
+            use std::io::Read as _;
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&plain)).unwrap();
+            let mut entry = zip.by_name("providers.json").unwrap();
+            assert!(!entry.encrypted());
+            let mut json = String::new();
+            entry.read_to_string(&mut json).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed["providers"][0]["name"], "中文供应商");
+            assert_eq!(parsed["providers"][0]["api_key"], fake_key);
+        }
+        // A Chinese passphrase encrypts the same-named archive after explicit overwrite.
+        let passphrase = "假密码-咖啡工坊-AES256-勿用";
+        st.tools_export_password = passphrase.to_string();
+        st.export_draft_changed();
+        st.perform_click(Hit::ToolsExportSubmit);
+        assert!(st.tools_export_job.is_none(), "existing archive must be confirmed first");
+        st.perform_click(Hit::ToolsExportSubmit);
+        assert!(st.tools_export_job.is_some());
+        export_test_wait(&mut st);
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert_eq!(exp.message, tf("export.success.encrypted", &[("count", "1"), ("name", names[2])]));
+        assert_eq!(exp.message_tone, Tone::Success);
+        let encrypted = std::fs::read(&target).unwrap();
+        assert_ne!(encrypted, plain);
+        {
+            use std::io::Read as _;
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&encrypted)).unwrap();
+            assert_eq!(zip.len(), 1);
+            assert_eq!(zip.by_index_raw(0).unwrap().name(), "providers.json");
+            assert!(zip.by_index(0).is_err());
+            assert!(zip.by_index_decrypt(0, b"wrong-passphrase").is_err());
+            let mut entry = zip.by_index_decrypt(0, passphrase.as_bytes()).unwrap();
+            assert!(entry.encrypted());
+            let mut json = String::new();
+            entry.read_to_string(&mut json).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed["providers"][0]["name"], "中文供应商");
+            assert_eq!(parsed["providers"][0]["api_key"], fake_key);
+        }
+        let siblings: Vec<_> = std::fs::read_dir(target.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(siblings.len(), 1, "no temporary files next to the Chinese archive: {siblings:?}");
+        // The resolved Chinese path is what the success view received, not a lossy placeholder.
+        assert!(target.file_name().unwrap().to_str().unwrap().ends_with("供应商配置 导出.zip"));
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Import lives in the same Tools card as export. This drives the controller through an
+    /// encrypted Chinese-named archive it exported itself: password errors write nothing, the
+    /// right passphrase restores the provider into the encrypted vault, and the busy worker
+    /// locks the whole workspace. Claude's settings and switch history are never touched.
+    #[test]
+    fn import_controller_decrypts_own_export_with_chinese_paths_and_locks_workspace_while_busy() {
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        st.tools_open = true;
+        st.tools_status = Some(tools_test_status(vec![], None));
+        let original_key = "sk-ant-test-not-real-import-ui-roundtrip-000";
+        let id = export_test_add_provider(&mut st, "Work", original_key);
+        let settings_before = std::fs::read(dir.join("settings.json")).unwrap();
+        st.perform_click(Hit::ToolsItem(2));
+        let folder = dir.join("中文目录").join("备份 归档");
+        let target = folder.join("模型配置.zip");
+        let passphrase = "假密码-导入导出-中文-AES256";
+        st.tools_export_path = target.to_string_lossy().into_owned();
+        st.tools_export_password = passphrase.into();
+        st.export_draft_changed();
+        st.perform_click(Hit::ToolsExportSubmit);
+        assert!(st.tools_export_job.is_some());
+        export_test_wait(&mut st);
+        assert!(target.is_file(), "the controller produced a real encrypted archive at {}", target.display());
+        assert_eq!(st.make_tools_vm().export.as_ref().unwrap().message_tone, Tone::Success);
+        st.service.delete_provider(id).unwrap();
+        assert!(st.service.providers().is_empty());
+        let vault_before = std::fs::read(dir.join("state.dat")).unwrap();
+
+        // Same card, other direction: neutral empty import state, independent drafts.
+        st.perform_click(Hit::ToolsExportModeImport);
+        assert_eq!(st.tools_export_mode, TransferMode::Import);
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert_eq!(exp.mode, TransferMode::Import);
+        assert_eq!((exp.provider_count, exp.password_set, exp.busy, exp.can_export), (0, false, false, false));
+        assert_eq!((exp.summary.as_str(), exp.summary_tone), (t("import.summary.ready"), Tone::Neutral));
+        assert_eq!((exp.message.as_str(), exp.message_tone), (t("import.notice.pick"), Tone::Neutral));
+        assert_eq!(vm.catalog.len(), 3, "import is a mode of the third tool, not a fourth card");
+        assert_eq!((vm.catalog[2].summary.as_str(), vm.catalog[2].tone), (exp.summary.as_str(), Tone::Neutral));
+        assert_eq!(st.tools_export_path, target.to_string_lossy());
+        assert_eq!(st.tools_export_password, passphrase, "switching direction keeps the export draft");
+        assert!(st.tools_import_path.is_empty() && st.tools_import_password.is_empty());
+
+        // Submitting without a file is rejected before any worker starts.
+        st.perform_click(Hit::ToolsExportSubmit);
+        assert!(st.tools_import_job.is_none());
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert_eq!((exp.summary.as_str(), exp.summary_tone), (t("import.summary.failed"), Tone::Error));
+        assert_eq!((exp.message.as_str(), exp.message_tone), (t("import.error.empty_path"), Tone::Error));
+        assert!(st.service.providers().is_empty());
+
+        // Typing the archive path clears the stale error and warns what the import will do.
+        st.tools_import_path = target.to_string_lossy().into_owned();
+        st.import_draft_changed();
+        assert!(st.tools_import_notice.is_none());
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert!(exp.can_export && !exp.password_set && !exp.busy);
+        assert_eq!((exp.summary.as_str(), exp.summary_tone), (t("import.summary.ready"), Tone::Neutral));
+        assert_eq!((exp.message.as_str(), exp.message_tone), (t("import.notice.ready"), Tone::Info));
+
+        // Encrypted archive with a blank password: busy lock first, then an editable failure.
+        st.tools_import_password.clear();
+        st.perform_click(Hit::ToolsExportSubmit);
+        assert!(st.tools_import_job.is_some());
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert!(exp.busy && !exp.can_export && !exp.password_set);
+        assert_eq!((exp.summary.as_str(), exp.summary_tone), (t("import.summary.busy"), Tone::Info));
+        assert_eq!((exp.message.as_str(), exp.message_tone), (t("import.notice.busy"), Tone::Info));
+        let g = tools_layout(st.client_w, st.client_h, &vm);
+        assert!(!g.close_enabled);
+        assert!(g.focus_targets(&vm).is_empty(), "no control is focusable while import is in flight");
+        assert_eq!(g.hit(g.close_btn.cx(), g.close_btn.cy(), &vm), None);
+        st.perform_click(Hit::ToolsClose);
+        st.perform_click(Hit::ToolsItem(0));
+        st.perform_click(Hit::ToolsExportModeExport);
+        assert!(st.tools_open && st.tools_selected == 2 && st.tools_export_mode == TransferMode::Import, "closing, switching cards and changing mode are refused until the worker finishes");
+        assert!(st.handle_pre_key(VK_ESCAPE, false));
+        assert!(st.tools_open && st.tools_selected == 2);
+        export_test_wait(&mut st);
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert!(!exp.busy && exp.can_export, "after a failure the controls unlock and the chosen file can be retried after entering a password");
+        assert_eq!((exp.summary.as_str(), exp.summary_tone), (t("import.summary.failed"), Tone::Error));
+        assert_eq!((exp.message.as_str(), exp.message_tone), (t("import.error.password_required"), Tone::Error));
+        assert!(st.service.providers().is_empty());
+        assert_eq!(std::fs::read(dir.join("state.dat")).unwrap(), vault_before, "a missing password writes nothing");
+
+        // The two directions keep separate drafts, results and passwords.
+        st.perform_click(Hit::ToolsExportModeExport);
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert_eq!(exp.mode, TransferMode::Export);
+        assert!(exp.password_set, "the export direction still owns its own passphrase");
+        assert_eq!(st.tools_export_password, passphrase);
+        st.perform_click(Hit::ToolsExportModeImport);
+        let exp_vm = st.make_tools_vm();
+        let exp = exp_vm.export.as_ref().unwrap();
+        assert_eq!(exp.mode, TransferMode::Import);
+        assert_eq!(exp.message, t("import.error.password_required"), "the import failure stayed with the import draft");
+
+        // Wrong password: localized, secret-free, and nothing is written.
+        let wrong = "错误密码-假-不应出现";
+        st.tools_import_password = wrong.into();
+        st.import_draft_changed();
+        let exp = st.make_tools_vm().export.unwrap();
+        assert!(exp.password_set && exp.can_export && exp.summary_tone == Tone::Neutral, "typing clears the failure");
+        st.perform_click(Hit::ToolsExportSubmit);
+        assert!(st.tools_import_job.is_some());
+        export_test_wait(&mut st);
+        let exp = st.make_tools_vm().export.unwrap();
+        assert_eq!((exp.summary.as_str(), exp.summary_tone), (t("import.summary.failed"), Tone::Error));
+        assert_eq!((exp.message.as_str(), exp.message_tone), (t("import.error.wrong_password"), Tone::Error));
+        assert!(!exp.message.contains(wrong) && !exp.message.contains(passphrase) && !exp.message.contains(original_key));
+        assert!(st.service.providers().is_empty());
+        assert_eq!(std::fs::read(dir.join("state.dat")).unwrap(), vault_before, "a wrong password leaves the vault byte-identical");
+
+        // Correct passphrase: restore, persist encrypted, and report the encrypted source in green.
+        st.tools_import_password = passphrase.into();
+        st.import_draft_changed();
+        st.perform_click(Hit::ToolsExportSubmit);
+        assert!(st.tools_import_job.is_some());
+        export_test_wait(&mut st);
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert!(!exp.busy && exp.can_export && exp.password_set);
+        assert_eq!((exp.summary.as_str(), exp.summary_tone), (t("import.summary.success"), Tone::Success));
+        assert_eq!(exp.message, tf("import.success.encrypted", &[("imported", "1"), ("skipped", "0"), ("renamed", "0")]));
+        assert_eq!(exp.message_tone, Tone::Success);
+        assert_eq!((vm.catalog[2].summary.as_str(), vm.catalog[2].tone), (t("import.summary.success"), Tone::Success));
+        assert!(!exp.message.contains(passphrase) && !exp.message.contains(original_key));
+        let providers = st.service.providers();
+        assert_eq!(providers.len(), 1);
+        assert_eq!((providers[0].name.as_str(), providers[0].base_url.as_str(), providers[0].auth), ("Work", "https://api.example.test", AuthMode::Bearer));
+        assert_eq!(providers[0].api_key, original_key);
+        assert_eq!(providers[0].models, vec!["Work-model".to_string()]);
+        assert!(st.service.last_record().is_none() && !st.service.pending());
+        assert_eq!(std::fs::read(dir.join("settings.json")).unwrap(), settings_before, "import never writes Claude's settings");
+        let saved = std::fs::read(dir.join("state.dat")).unwrap();
+        assert_ne!(saved, vault_before);
+        assert!(!saved.windows(original_key.len()).any(|w| w == original_key.as_bytes()), "imported keys are saved encrypted, never as plaintext");
+        let reloaded = AppService::with_paths(dir.join("settings.json"), dir.join("state.dat")).unwrap();
+        assert_eq!(reloaded.providers().len(), 1);
+        assert_eq!((reloaded.providers()[0].name.as_str(), reloaded.providers()[0].api_key.as_str()), ("Work", original_key));
+        drop(reloaded);
+
+        // Leaving the card drops both directions' drafts, passwords and results; re-entry is Export.
+        st.perform_click(Hit::ToolsItem(1));
+        assert_eq!(st.tools_selected, 1);
+        assert_eq!(st.tools_export_mode, TransferMode::Export);
+        assert!(st.tools_export_path.is_empty() && st.tools_import_path.is_empty());
+        assert!(st.tools_export_password.is_empty() && st.tools_import_password.is_empty(), "both passwords are zeroized on leave");
+        assert!(st.tools_export_notice.is_none() && st.tools_import_notice.is_none() && st.tools_export_armed.is_none());
+        st.perform_click(Hit::ToolsItem(2));
+        let exp = st.make_tools_vm().export.unwrap();
+        assert_eq!(exp.mode, TransferMode::Export);
+        assert_eq!((exp.provider_count, exp.password_set, exp.can_export), (1, false, true));
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Real controller outcomes for combined archives, plaintext ZIP, CLI JSON and a batch
+    /// whose second entry is invalid: CLI merge rules, amber warnings for plaintext sources,
+    /// idempotent re-import, and all-or-nothing validation against the actual vault file.
+    #[test]
+    fn import_controller_applies_merge_rules_warns_on_plaintext_and_never_partially_saves() {
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        st.tools_open = true;
+        st.tools_status = Some(tools_test_status(vec![], None));
+        let original_key = "sk-ant-test-not-real-import-ui-base-000";
+        export_test_add_provider(&mut st, "Work", original_key);
+        let settings_before = std::fs::read(dir.join("settings.json")).unwrap();
+        st.perform_click(Hit::ToolsItem(2));
+        st.perform_click(Hit::ToolsExportModeImport);
+
+        // One archive with an identical entry, a same-name/different-key entry and a new one.
+        let base: Provider = st.service.providers()[0].clone();
+        let different_key = "sk-ant-test-not-real-import-ui-different-000";
+        let same_name_different_key = Provider {
+            id: 0,
+            name: base.name.clone(),
+            base_url: base.base_url.clone(),
+            models_url: base.models_url.clone(),
+            auth: base.auth,
+            api_key: different_key.into(),
+            models: base.models.clone(),
+        };
+        let other_key = "sk-ant-test-not-real-import-ui-other-000";
+        let other = Provider {
+            id: 0,
+            name: "其他节点".into(),
+            base_url: "https://other.example.test/anthropic".into(),
+            models_url: None,
+            auth: AuthMode::ApiKey,
+            api_key: other_key.into(),
+            models: vec!["other-opus".into(), "other-sonnet".into()],
+        };
+        let json = claude_export::encode_visible(&[&base, &same_name_different_key, &other]).unwrap();
+        let batch_pass = "假密码-组合导入-中文";
+        let archive = claude_export::build_archive(&json, Some(batch_pass)).unwrap();
+        let batch_path = dir.join("批次 组合加密.zip");
+        std::fs::write(&batch_path, archive.as_slice()).unwrap();
+        st.tools_import_path = batch_path.to_string_lossy().into_owned();
+        st.tools_import_password = batch_pass.into();
+        st.import_draft_changed();
+        st.perform_click(Hit::ToolsExportSubmit);
+        assert!(st.tools_import_job.is_some());
+        export_test_wait(&mut st);
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert_eq!((exp.summary.as_str(), exp.summary_tone), (t("import.summary.success"), Tone::Success));
+        assert_eq!(exp.message, tf("import.success.encrypted", &[("imported", "2"), ("skipped", "1"), ("renamed", "1")]));
+        assert_eq!(exp.message_tone, Tone::Success);
+        let providers = st.service.providers();
+        assert_eq!(providers.len(), 3);
+        assert_eq!((providers[0].name.as_str(), providers[0].api_key.as_str()), ("Work", original_key));
+        assert_eq!((providers[1].name.as_str(), providers[1].api_key.as_str()), ("Work (2)", different_key));
+        assert_eq!((providers[2].name.as_str(), providers[2].api_key.as_str(), providers[2].auth), ("其他节点", other_key, AuthMode::ApiKey));
+        assert_eq!(providers[2].models, vec!["other-opus".to_string(), "other-sonnet".to_string()]);
+        assert!(st.service.last_record().is_none());
+        assert_eq!(std::fs::read(dir.join("settings.json")).unwrap(), settings_before);
+
+        // An unencrypted ZIP still imports with a leftover password, but reports amber.
+        let plain_key = "sk-ant-test-not-real-import-ui-plainzip-000";
+        let plain = Provider {
+            id: 0,
+            name: "明文节点".into(),
+            base_url: "https://plain.example.test/anthropic".into(),
+            models_url: None,
+            auth: AuthMode::Bearer,
+            api_key: plain_key.into(),
+            models: vec!["plain-model".into()],
+        };
+        let plain_json = claude_export::encode_visible(&[&plain]).unwrap();
+        let plain_archive = claude_export::build_archive(&plain_json, None).unwrap();
+        let plain_zip_path = dir.join("旧版 未加密导出.zip");
+        std::fs::write(&plain_zip_path, plain_archive.as_slice()).unwrap();
+        let leftover = "用户残留密码-明文归档应忽略";
+        st.tools_import_path = plain_zip_path.to_string_lossy().into_owned();
+        st.tools_import_password = leftover.into();
+        st.import_draft_changed();
+        st.perform_click(Hit::ToolsExportSubmit);
+        export_test_wait(&mut st);
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert!(exp.password_set, "a leftover password makes the source look protected; the result must warn it was not");
+        assert_eq!((exp.summary.as_str(), exp.summary_tone), (t("import.summary.success"), Tone::Success));
+        assert_eq!((exp.message.as_str(), exp.message_tone), (tf("import.success.plain_zip", &[("imported", "1"), ("skipped", "0"), ("renamed", "0")]).as_str(), Tone::Warning));
+        assert!(!exp.message.contains(leftover) && !exp.message.contains(plain_key));
+        assert_eq!(st.service.providers().len(), 4);
+        assert_eq!((st.service.providers()[3].name.as_str(), st.service.providers()[3].api_key.as_str()), ("明文节点", plain_key));
+
+        // CLI plaintext JSON is accepted by the same form and also carries the amber warning.
+        let json_key = "sk-ant-test-not-real-import-ui-clijson-000";
+        let json_only = Provider {
+            id: 0,
+            name: "JSON节点".into(),
+            base_url: "https://json.example.test/anthropic".into(),
+            models_url: None,
+            auth: AuthMode::ApiKey,
+            api_key: json_key.into(),
+            models: vec!["json-model".into()],
+        };
+        let cli_json = claude_export::encode_visible(&[&json_only]).unwrap();
+        let json_path = dir.join("CLI 明文导出.json");
+        std::fs::write(&json_path, cli_json.as_slice()).unwrap();
+        st.tools_import_path = json_path.to_string_lossy().into_owned();
+        st.import_draft_changed();
+        st.perform_click(Hit::ToolsExportSubmit);
+        export_test_wait(&mut st);
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert_eq!((exp.summary.as_str(), exp.summary_tone), (t("import.summary.success"), Tone::Success));
+        assert_eq!(exp.message, tf("import.success.json", &[("imported", "1"), ("skipped", "0"), ("renamed", "0")]));
+        assert_eq!(exp.message_tone, Tone::Warning);
+        assert!(!exp.message.contains(leftover) && !exp.message.contains(json_key));
+        assert_eq!(st.service.providers().len(), 5);
+        assert_eq!((st.service.providers()[4].name.as_str(), st.service.providers()[4].auth), ("JSON节点", AuthMode::ApiKey));
+
+        // Importing the same plaintext document again is a no-op on the encrypted vault.
+        let vault_after_import = std::fs::read(dir.join("state.dat")).unwrap();
+        assert!(!vault_after_import.windows(json_key.len()).any(|w| w == json_key.as_bytes()));
+        st.perform_click(Hit::ToolsExportSubmit);
+        export_test_wait(&mut st);
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert_eq!(exp.message, tf("import.success.json", &[("imported", "0"), ("skipped", "1"), ("renamed", "0")]));
+        assert_eq!(exp.message_tone, Tone::Warning);
+        assert_eq!((exp.summary.as_str(), exp.summary_tone), (t("import.summary.success"), Tone::Success));
+        assert_eq!(st.service.providers().len(), 5);
+        assert_eq!(std::fs::read(dir.join("state.dat")).unwrap(), vault_after_import, "an import that adds nothing does not rewrite the vault");
+
+        // A valid first entry followed by an invalid second one: the whole batch is rejected,
+        // the position is localized, and neither memory nor disk gains the first provider.
+        let new_key = "sk-ant-test-not-real-import-ui-notwritten-000";
+        let valid_first = Provider {
+            id: 0,
+            name: "不应写入".into(),
+            base_url: "https://atomic.example.test/anthropic".into(),
+            models_url: None,
+            auth: AuthMode::Bearer,
+            api_key: new_key.into(),
+            models: vec!["should-not-exist-model".into()],
+        };
+        let invalid_second = Provider {
+            id: 0,
+            name: String::new(),
+            base_url: valid_first.base_url.clone(),
+            models_url: valid_first.models_url.clone(),
+            auth: valid_first.auth,
+            api_key: valid_first.api_key.clone(),
+            models: valid_first.models.clone(),
+        };
+        let bad_json = claude_export::encode_visible(&[&valid_first, &invalid_second]).unwrap();
+        let bad_path = dir.join("部分无效.json");
+        std::fs::write(&bad_path, bad_json.as_slice()).unwrap();
+        let vault_before_bad = std::fs::read(dir.join("state.dat")).unwrap();
+        let listed_before_bad: Vec<String> = st.service.providers().iter().map(|p| p.name.clone()).collect();
+        st.tools_import_path = bad_path.to_string_lossy().into_owned();
+        st.import_draft_changed();
+        st.perform_click(Hit::ToolsExportSubmit);
+        assert!(st.tools_import_job.is_some());
+        export_test_wait(&mut st);
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert!(!exp.busy && exp.can_export);
+        assert_eq!((exp.summary.as_str(), exp.summary_tone), (t("import.summary.failed"), Tone::Error));
+        assert_eq!((exp.message.as_str(), exp.message_tone), (tf("import.error.invalid_provider", &[("position", "2")]).as_str(), Tone::Error));
+        assert!(!exp.message.contains(new_key) && !exp.message.contains(json_key));
+        let listed_after_bad: Vec<String> = st.service.providers().iter().map(|p| p.name.clone()).collect();
+        assert_eq!(listed_after_bad, listed_before_bad);
+        assert!(!listed_after_bad.iter().any(|n| n == "不应写入"));
+        assert_eq!(std::fs::read(dir.join("state.dat")).unwrap(), vault_before_bad, "a partly invalid batch never reaches disk");
+        assert_eq!(std::fs::read(dir.join("settings.json")).unwrap(), settings_before);
+        assert!(st.service.last_record().is_none());
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mouse-free path through the same card: Tab reaches Export then Import, Enter activates
+    /// the segment, and editing the import draft cannot change the export direction's state.
+    #[test]
+    fn transfer_controller_keyboard_switches_modes_and_directions_keep_separate_results() {
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        st.tools_open = true;
+        st.tools_status = Some(tools_test_status(vec![], None));
+        st.perform_click(Hit::ToolsItem(2));
+        st.tools_export_password = "导出方向独立密码-假".into();
+        st.export_draft_changed();
+        st.tools_focus = 2;
+        st.tools_focus_visible = true;
+        assert!(st.handle_pre_key(VK_TAB, false));
+        let vm = st.make_tools_vm();
+        assert_eq!(tools_layout(st.client_w, st.client_h, &vm).focused_hit(&vm), Some(Hit::ToolsExportModeExport));
+        assert_eq!(vm.export.as_ref().unwrap().mode, TransferMode::Export);
+        assert!(st.handle_pre_key(VK_TAB, false));
+        let vm = st.make_tools_vm();
+        assert_eq!(tools_layout(st.client_w, st.client_h, &vm).focused_hit(&vm), Some(Hit::ToolsExportModeImport));
+        assert!(st.handle_pre_key(VK_RETURN, false));
+        assert_eq!(st.tools_export_mode, TransferMode::Import);
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert_eq!(exp.mode, TransferMode::Import);
+        assert_eq!((exp.summary.as_str(), exp.message.as_str(), exp.message_tone), (t("import.summary.ready"), t("import.notice.pick"), Tone::Neutral));
+        assert_eq!(st.tools_export_password, "导出方向独立密码-假", "the export direction keeps its own draft while Import is shown");
+        // Editing the import direction leaves the export password and overwrite state alone.
+        st.tools_export_armed = Some(dir.join("armed.zip"));
+        st.tools_import_notice = Some((t("import.error.empty_path").to_string(), Tone::Error));
+        st.import_draft_changed();
+        assert!(st.tools_import_notice.is_none());
+        assert!(st.tools_export_armed.is_some(), "clearing an import error does not lower export's overwrite confirmation");
+        assert_eq!(st.tools_export_password, "导出方向独立密码-假");
+        // Enter on the focused Import segment again is a no-op; walking forward lands on Path.
+        assert!(st.handle_pre_key(VK_RETURN, false));
+        assert_eq!(st.tools_export_mode, TransferMode::Import);
+        assert!(st.handle_pre_key(VK_TAB, false));
+        let vm = st.make_tools_vm();
+        assert_eq!(tools_layout(st.client_w, st.client_h, &vm).focused_hit(&vm), Some(Hit::ToolsExportPath), "Tab continues into the Import form's path field");
+        let exp = vm.export.as_ref().unwrap();
+        assert!(exp.mode == TransferMode::Import && !exp.can_export, "an empty import path cannot be submitted from the keyboard");
+        // Closing and reopening always starts in Export with empty drafts.
+        st.perform_click(Hit::ToolsClose);
+        assert!(!st.tools_open);
+        assert_eq!(st.tools_export_mode, TransferMode::Export);
+        assert!(st.tools_export_password.is_empty() && st.tools_import_password.is_empty() && st.tools_export_armed.is_none());
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Generated export destinations use `ClaudeSwitch-export-YYYYMMDD-HHMMSS.zip`. A completed
+/// export to the untouched suggestion rotates it to a fresh timestamp for the next export;
+/// explicit file names are left exactly as chosen; a directory-only target is frozen to its
+/// generated timestamped name before any existence check or worker starts.
+    #[test]
+    fn export_controller_timestamps_default_suggestions_rotate_and_keep_explicit_names() {
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        st.tools_open = true;
+        st.tools_status = Some(tools_test_status(vec![], None));
+        export_test_add_provider(&mut st, "Work", "sk-ant-test-not-real-export-ui-timestamp-000");
+        st.perform_click(Hit::ToolsItem(2));
+        let original_default = PathBuf::from(&st.tools_export_path);
+        let original_name = original_default.file_name().and_then(|n| n.to_str()).unwrap();
+        assert!(claude_export::is_default_archive_file_name(original_name), "fresh default is timestamped: {}", st.tools_export_path);
+        assert_eq!(original_default.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()), Some("Documents"));
+        assert_eq!(st.tools_export_auto_path.as_deref(), Some(st.tools_export_path.as_str()));
+        assert!(!original_default.exists(), "suggesting a name creates nothing");
+
+        // Keep the real export inside the test sandbox by pointing the untouched suggestion at
+        // a generated name in the temp directory. No real Documents folder is ever written.
+        let first = dir.join(claude_export::default_archive_file_name());
+        let first_text = first.to_string_lossy().into_owned();
+        let first_name = first.file_name().unwrap().to_str().unwrap().to_string();
+        st.tools_export_path = first_text.clone();
+        st.tools_export_auto_path = Some(first_text.clone());
+        st.export_draft_changed();
+        st.perform_click(Hit::ToolsExportSubmit);
+        assert!(st.tools_export_job.is_some());
+        export_test_wait(&mut st);
+        assert!(first.is_file(), "the untouched generated suggestion is exported at that exact path");
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        assert_eq!((exp.summary.as_str(), exp.summary_tone), (t("export.summary.success"), Tone::Success));
+        assert_eq!((exp.message.as_str(), exp.message_tone), (tf("export.success.plain", &[("count", "1"), ("name", &first_name)]).as_str(), Tone::Warning));
+        let second_text = st.tools_export_path.clone();
+        assert_ne!(second_text, first_text, "a real export to the generated default advances the suggestion");
+        let second = PathBuf::from(&second_text);
+        assert_eq!(second.parent(), Some(dir.as_path()));
+        let second_name = second.file_name().unwrap().to_str().unwrap();
+        assert!(claude_export::is_default_archive_file_name(second_name), "rotated name keeps the exact timestamp format: {second_name}");
+        assert!(!second.exists(), "the next timestamped name is only suggested, not pre-created");
+        assert_eq!(st.tools_export_auto_path.as_deref(), Some(second_text.as_str()));
+        assert!(!exp.message.contains(second_name), "the completed result still names the file actually written");
+
+        // Repeating Export immediately writes the next timestamped file, without an overwrite
+        // prompt, even when both exports happen in the same wall-clock second.
+        st.perform_click(Hit::ToolsExportSubmit);
+        assert!(st.tools_export_job.is_some(), "the rotated suggestion is new, so the second export starts directly");
+        export_test_wait(&mut st);
+        assert!(second.is_file());
+        let exp = st.make_tools_vm().export.unwrap();
+        assert_eq!((exp.summary.as_str(), exp.summary_tone), (t("export.summary.success"), Tone::Success));
+        assert_eq!(exp.message, tf("export.success.plain", &[("count", "1"), ("name", second_name)]));
+        let third_text = st.tools_export_path.clone();
+        assert_ne!(third_text, second_text);
+        assert!(claude_export::is_default_archive_file_name(PathBuf::from(&third_text).file_name().unwrap().to_str().unwrap()));
+        assert_eq!(st.tools_export_auto_path.as_deref(), Some(third_text.as_str()));
+
+        // A user-chosen name (including Chinese) is neither timestamp-renamed nor rotated.
+        let explicit = dir.join("我的备份.zip");
+        let explicit_text = explicit.to_string_lossy().into_owned();
+        st.tools_export_path = explicit_text.clone();
+        st.tools_export_auto_path = None;
+        st.export_draft_changed();
+        st.perform_click(Hit::ToolsExportSubmit);
+        assert!(st.tools_export_job.is_some());
+        export_test_wait(&mut st);
+        assert!(explicit.is_file());
+        assert_eq!(st.tools_export_path, explicit_text, "explicit names stay exactly as entered after success");
+        let exp = st.make_tools_vm().export.unwrap();
+        assert_eq!((exp.summary.as_str(), exp.summary_tone), (t("export.summary.success"), Tone::Success));
+        assert!(exp.message.contains("我的备份.zip") && !exp.message.contains("ClaudeSwitch-export-"), "the result names the explicit file, not a generated suggestion: {}", exp.message);
+
+        // Typing only a directory (or a trailing separator) generates one timestamped name,
+        // writes it, and shows that exact normalized path in the draft afterwards.
+        let chosen_dir = dir.join("指定导出目录");
+        std::fs::create_dir_all(&chosen_dir).unwrap();
+        st.tools_export_path = format!("{}\\", chosen_dir.display());
+        st.tools_export_auto_path = None;
+        st.export_draft_changed();
+        st.perform_click(Hit::ToolsExportSubmit);
+        assert!(st.tools_export_job.is_some());
+        export_test_wait(&mut st);
+        let frozen = PathBuf::from(&st.tools_export_path);
+        assert_eq!(frozen.parent(), Some(chosen_dir.as_path()));
+        let frozen_name = frozen.file_name().unwrap().to_str().unwrap();
+        assert!(claude_export::is_default_archive_file_name(frozen_name), "a directory target uses the timestamped naming rule: {frozen_name}");
+        assert!(frozen.is_file(), "the archive was written at the timestamp frozen into the draft");
+        let exp = st.make_tools_vm().export.unwrap();
+        assert_eq!(exp.message, tf("export.success.plain", &[("count", "1"), ("name", frozen_name)]));
+        assert_eq!(std::fs::read_dir(&chosen_dir).unwrap().count(), 1, "one archive and no temporary leftovers");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_tone(st: &UiState) -> (String, Tone) {
+        let vm = st.make_tools_vm();
+        let exp = vm.export.as_ref().unwrap();
+        (exp.message.clone(), exp.message_tone)
+    }
+
 }

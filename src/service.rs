@@ -380,6 +380,34 @@ impl AppService {
         Ok(saved_id)
     }
 
+    /// Merge already-decoded import entries into the provider vault (GUI Tools import).
+    /// Validation and merge run on a clone; the encrypted vault is saved once and replaces
+    /// memory only on success. A call that adds nothing skips the write entirely. Like the
+    /// CLI import this touches only this tool's vault — never Claude's settings, no session
+    /// guard, no history rewrite — and logs counts only, never names, keys or payload bytes.
+    pub fn import_providers(
+        &mut self,
+        entries: Vec<crate::export::ImportEntry>,
+    ) -> Result<crate::export::ImportCounts, crate::export::ImportError> {
+        let mut new_data = self.data.clone();
+        let counts = crate::export::merge_imported(&mut new_data, entries)?;
+        if counts.imported > 0 {
+            if self.vault.save(&new_data).is_err() {
+                self.log_line("WARN", "导入供应商配置失败：无法保存本地供应商库");
+                return Err(crate::export::ImportError::SaveFailed);
+            }
+            self.data = new_data;
+        }
+        self.log_line(
+            "INFO",
+            &format!(
+                "已导入供应商配置：imported={} skipped={} renamed={}",
+                counts.imported, counts.skipped, counts.renamed
+            ),
+        );
+        Ok(counts)
+    }
+
     /// 删除供应商（先在克隆上删除并成功落库，才替换内存）。
     pub fn delete_provider(&mut self, id: u64) -> Result<(), String> {
         let mut new_data = self.data.clone();

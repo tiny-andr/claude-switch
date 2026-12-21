@@ -148,6 +148,14 @@ pub enum Hit {
     ToolsInjectViewer,
     /// Injector: hover-only target over a row's status text for its full explanation.
     ToolsInjectInfo(usize),
+    /// Model-config transfer workspace: export/import segmented mode and the active form's
+    /// native EDIT chassis, file picker and primary action.
+    ToolsExportModeExport,
+    ToolsExportModeImport,
+    ToolsExportPath,
+    ToolsExportBrowse,
+    ToolsExportPassword,
+    ToolsExportSubmit,
     /// Read-only settings.json reader: its only two controls.
     ReaderCopyAll,
     ReaderClose,
@@ -2358,6 +2366,56 @@ pub struct InjectorGeometry {
     pub apply_btn: Option<Rect>,
 }
 
+/// Direction of the third tool's single form. Export is the default; Import reuses the same
+/// header, fields, result lane and bottom action with import wording and colors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TransferMode {
+    #[default]
+    Export,
+    Import,
+}
+
+/// Desktop model-config transfer workspace (export or import). The path and password
+/// themselves live in the controller and its native EDIT children; the view model only carries
+/// what painting and layout need, so no secret is copied into a repaint snapshot.
+#[derive(Clone, Debug, Default)]
+pub struct ExportVm {
+    pub mode: TransferMode,
+    pub provider_count: usize,
+    /// A non-empty password is present; its value is deliberately not part of this VM.
+    pub password_set: bool,
+    pub busy: bool,
+    pub overwrite_armed: bool,
+    /// True when at least one provider exists and no export is already running.
+    pub can_export: bool,
+    pub summary: String,
+    pub summary_tone: Tone,
+    pub message: String,
+    pub message_tone: Tone,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ExportGeometry {
+    /// Two equal segments in the header, right-aligned above the status pill.
+    pub mode_track: Rect,
+    pub mode_export_btn: Rect,
+    pub mode_import_btn: Rect,
+    pub path_label: Rect,
+    /// Full painted input chassis; the native path EDIT sits inset inside it.
+    pub path_input: Rect,
+    /// Native Save-dialog trigger, aligned with the path input on its right.
+    pub browse_btn: Option<Rect>,
+    pub password_label: Rect,
+    pub password_hint: Rect,
+    /// Full painted input chassis; the native masked password EDIT sits inset inside it.
+    pub password_input: Rect,
+    /// Status/security message lane under the fields (icon in the leading 23 px).
+    pub message: Rect,
+    pub message_lines: usize,
+    pub action_sep: Option<Rect>,
+    pub submit_btn: Option<Rect>,
+}
+
 /// Raw settings reader. `text` is an Arc so repainting does not duplicate a possibly large
 /// sensitive file; the controller drops it as soon as the window closes.
 #[derive(Clone, Debug, Default)]
@@ -2410,6 +2468,8 @@ pub struct ToolsVm {
     /// Present in the production VM as the second registered tool. Old synthetic fixtures
     /// that only exercise the installer leave this `None` and keep the full-width surface.
     pub injector: Option<InjectorVm>,
+    /// Present in the production VM as the third registered tool (model-config import/export).
+    pub export: Option<ExportVm>,
     /// Topmost read-only raw settings window, if open.
     pub reader: Option<SettingsReaderVm>,
     pub hover: Option<Hit>,
@@ -2601,6 +2661,8 @@ pub struct ToolsGeometry {
     pub done_btn: Option<Rect>,
     /// Present when the second tool (settings injector) is the active workspace.
     pub injector: Option<InjectorGeometry>,
+    /// Present when the third tool (model-config import/export) is the active workspace.
+    pub export: Option<ExportGeometry>,
 }
 
 /// Closed, localized label for one preset value. The raw JSON string is always shown next
@@ -2660,8 +2722,13 @@ impl ToolsGeometry {
                 }
             }
         }
-        for (i, r) in self.rail_items.iter().enumerate() {
-            out.push((Hit::ToolsItem(i), *r));
+        // An in-flight transfer (export or import) locks the dialog — no tool or mode switching,
+        // typing or closing — so no inert control stays in the keyboard focus order while it runs.
+        let export_locked = self.export.is_some() && vm.export.as_ref().is_some_and(|v| v.busy);
+        if !export_locked {
+            for (i, r) in self.rail_items.iter().enumerate() {
+                out.push((Hit::ToolsItem(i), *r));
+            }
         }
         if let Some(inj) = &self.injector {
             if vm.reader.is_none() {
@@ -2680,6 +2747,27 @@ impl ToolsGeometry {
                 }
                 if let Some(r) = inj.viewer_btn {
                     out.push((Hit::ToolsInjectViewer, r));
+                }
+            }
+            return out;
+        }
+        if let Some(eg) = &self.export {
+            if vm.reader.is_none() {
+                // While a transfer is in flight the native fields, mode segments and primary
+                // action all leave the focus order (the controller also refuses to switch).
+                if !vm.export.as_ref().is_some_and(|v| v.busy) {
+                    out.push((Hit::ToolsExportModeExport, eg.mode_export_btn));
+                    out.push((Hit::ToolsExportModeImport, eg.mode_import_btn));
+                    out.push((Hit::ToolsExportPath, eg.path_input));
+                    if let Some(r) = eg.browse_btn {
+                        out.push((Hit::ToolsExportBrowse, r));
+                    }
+                    out.push((Hit::ToolsExportPassword, eg.password_input));
+                }
+                if let Some(r) = eg.submit_btn {
+                    if vm.export.as_ref().is_some_and(|v| v.can_export) {
+                        out.push((Hit::ToolsExportSubmit, r));
+                    }
                 }
             }
             return out;
@@ -2737,6 +2825,22 @@ impl ToolsGeometry {
             if self.close_enabled && self.close_btn.contains(x, y) {
                 return Some(Hit::ToolsClose);
             }
+            return None;
+        }
+        if self.export.is_some() {
+            if vm.reader.is_some() {
+                return None;
+            }
+            if let Some((hit, _)) = self.focus_targets(vm).into_iter().find(|(_, r)| r.contains(x, y)) {
+                return Some(hit);
+            }
+            if !self.panel.contains(x, y) {
+                return None;
+            }
+            if self.close_enabled && self.close_btn.contains(x, y) {
+                return Some(Hit::ToolsClose);
+            }
+            // A disabled Export button still belongs to the dialog visually but is inert.
             return None;
         }
         if !self.panel.contains(x, y) {
@@ -2895,6 +2999,72 @@ pub fn tools_layout(width: f32, height: f32, vm: &ToolsVm) -> ToolsGeometry {
         let viewer_w = tools_button_width(t("inject.action.viewer"), Some(16.0), 14.0, 13.5, 7.0, 132.0);
         ig.viewer_btn = Some(Rect::new(cx, action_y, viewer_w, footer_h));
         g.injector = Some(ig);
+        return g;
+    }
+
+    if let Some(exp) = vm.export.as_ref().filter(|_| vm.selected == 2) {
+        // The export workspace keeps the shared dialog size and owns the full-height card, with
+        // its primary action pinned to the same bottom bar position as the injector.
+        g.close_enabled = !exp.busy;
+        g.tile = Rect::new(cx, card_y + 24.0, 48.0, 48.0);
+        g.name_y = card_y + 22.0;
+        g.tagline_y = card_y + 48.0;
+        let pill_label = &exp.summary;
+        let pill_w = tools_button_width(pill_label, None, 12.0, 12.5, 0.0, 66.0)
+            .max(est_width(pill_label, 12.5).ceil() + 26.0);
+        // Header controls stack at the right: a recessed two-segment mode switch above the
+        // tinted status pill. Both right-align to the card; the wider of the two bounds the
+        // title/tagline lane, which stays over 400px at the minimum supported window.
+        let seg_text = est_width(t("export.mode.export"), 13.0).max(est_width(t("export.mode.import"), 13.0)).ceil();
+        let seg_w = (seg_text + 32.0).max(62.0);
+        let track_w = seg_w * 2.0;
+        let cluster_top = g.tile.cy() - 30.0;
+        let mode_track = Rect::new(card_x + card_w - 24.0 - track_w, cluster_top, track_w, 30.0);
+        g.status_pill = Rect::new(card_x + card_w - 24.0 - pill_w, cluster_top + 36.0, pill_w, 24.0);
+        g.divider_y = card_y + 96.0;
+        g.card.h = (y + h - 20.0 - g.card.y).max(120.0);
+
+        let mut eg = ExportGeometry::default();
+        eg.mode_track = mode_track;
+        eg.mode_export_btn = Rect::new(mode_track.x, mode_track.y, seg_w, mode_track.h);
+        eg.mode_import_btn = Rect::new(mode_track.x + seg_w, mode_track.y, seg_w, mode_track.h);
+        let label_h = 20.0f32;
+        let input_h = control::INPUT;
+        // Compact vertical rhythm: the result lane below the password field is the only
+        // elastic area, and it must hold a complete result even for a 255-unit file name.
+        let top = g.divider_y + 16.0;
+        eg.path_label = Rect::new(cx, top, cw, label_h);
+        let browse_w = tools_button_width(t("export.action.browse"), None, 14.0, 13.0, 8.0, 96.0);
+        eg.browse_btn = Some(Rect::new(cx + cw - browse_w, top + 28.0, browse_w, input_h));
+        eg.path_input = Rect::new(cx, top + 28.0, (cw - browse_w - 10.0).max(80.0), input_h);
+
+        let password_top = eg.path_input.bottom() + 18.0;
+        let pw_label = t("export.field.password");
+        let pw_label_w = (est_width(pw_label, 13.0).ceil() + 10.0).min(cw * 0.6).max(48.0);
+        eg.password_label = Rect::new(cx, password_top, pw_label_w, label_h);
+        eg.password_hint = Rect::new(cx + pw_label_w, password_top, (cw - pw_label_w).max(40.0), label_h);
+        eg.password_input = Rect::new(cx, password_top + 28.0, cw, input_h);
+
+        let action_y = g.card.bottom() - 16.0 - footer_h;
+        let sep_y = action_y - 14.0;
+        let message_top = eg.password_input.bottom() + 14.0;
+        // The result lane is elastic: hand the paragraph every line that still clears the
+        // bottom action bar. Width estimates underestimate real GDI advances for mixed
+        // CJK/Latin (and word wrapping leaves ragged tails), so sizing this rect from an
+        // estimate silently ellipsized results. An empty box paints nothing, and a long
+        // result now wraps in full — up to a 255-unit file name in either script.
+        let line_h = 19.0f32;
+        let max_lines = (((sep_y - 8.0 - message_top) / line_h).floor() as usize).max(1);
+        eg.message = Rect::new(cx, message_top, cw, max_lines as f32 * line_h);
+        eg.message_lines = max_lines;
+
+        eg.action_sep = Some(Rect::new(cx, sep_y, cw, 1.0));
+        let widest = ["export.action.export", "export.action.overwrite", "export.action.exporting", "import.action.import", "import.action.importing"]
+            .into_iter()
+            .map(|key| tools_button_width(t(key), None, 18.0, 14.0, 8.0, 112.0))
+            .fold(0.0f32, f32::max);
+        eg.submit_btn = Some(Rect::new(card_x + card_w - 24.0 - widest, action_y, widest, footer_h));
+        g.export = Some(eg);
         return g;
     }
 

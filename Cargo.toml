@@ -18,6 +18,10 @@ path = "src/bin/ClaudeSwitchCli.rs"
 
 [dependencies]
 base64 = "0.22"
+# GUI model-config export: single-entry ZIP writer with WinZip AES-256 and raw DEFLATE.
+# Only these two features are enabled; compression backends we do not use stay out.
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+zip = { version = "2.6.1", default-features = false, features = ["aes-crypto", "deflate-flate2", "flate2"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 zeroize = "1.9"
@@ -46,6 +50,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
