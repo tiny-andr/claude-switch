@@ -118,6 +118,8 @@ pub enum Hit {
     SettingsClose,
     SettingsLanguage,
     SettingsAutostart,
+    /// Subordinate "minimize to tray on start" row; only emitted while autostart is on.
+    SettingsTray,
     SettingsMask,
     SettingsProxyToggle,
     SettingsProxySocks5,
@@ -1935,21 +1937,25 @@ pub fn toast_layout(width: f32, height: f32, vm: &ToastVm, avoid: &[Rect]) -> (R
 /// share one list so Tab / Shift+Tab walks the whole dialog in visual order.
 pub const SETTINGS_FOCUS_LANGUAGE: usize = 0;
 pub const SETTINGS_FOCUS_AUTOSTART: usize = 1;
-pub const SETTINGS_FOCUS_MASK: usize = 2;
-pub const SETTINGS_FOCUS_PROXY_ENABLE: usize = 3;
-pub const SETTINGS_FOCUS_PROXY_SCHEME: usize = 4;
-pub const SETTINGS_FOCUS_PROXY_HOST: usize = 5;
-pub const SETTINGS_FOCUS_PROXY_PORT: usize = 6;
-pub const SETTINGS_FOCUS_PROXY_USERNAME: usize = 7;
-pub const SETTINGS_FOCUS_PROXY_PASSWORD: usize = 8;
-pub const SETTINGS_FOCUS_PROXY_TEST: usize = 9;
-pub const SETTINGS_FOCUS_UPDATE: usize = 10;
-pub const SETTINGS_FOCUS_DONE: usize = 11;
-pub const SETTINGS_FOCUS_COUNT: usize = 12;
+/// Directly below autostart; skipped by Tab and inert while `autostart_on` is false.
+pub const SETTINGS_FOCUS_TRAY: usize = 2;
+pub const SETTINGS_FOCUS_MASK: usize = 3;
+pub const SETTINGS_FOCUS_PROXY_ENABLE: usize = 4;
+pub const SETTINGS_FOCUS_PROXY_SCHEME: usize = 5;
+pub const SETTINGS_FOCUS_PROXY_HOST: usize = 6;
+pub const SETTINGS_FOCUS_PROXY_PORT: usize = 7;
+pub const SETTINGS_FOCUS_PROXY_USERNAME: usize = 8;
+pub const SETTINGS_FOCUS_PROXY_PASSWORD: usize = 9;
+pub const SETTINGS_FOCUS_PROXY_TEST: usize = 10;
+pub const SETTINGS_FOCUS_UPDATE: usize = 11;
+pub const SETTINGS_FOCUS_DONE: usize = 12;
+pub const SETTINGS_FOCUS_COUNT: usize = 13;
 
 #[derive(Clone, Debug, Default)]
 pub struct SettingsVm {
     pub autostart_on: bool,
+    /// Stored choice for starting hidden in the tray. Kept visible (greyed) when autostart is off.
+    pub minimize_to_tray: bool,
     pub mask_keys: bool,
     pub proxy_enabled: bool,
     pub proxy_scheme: ProxyScheme,
@@ -1976,9 +1982,12 @@ pub struct SettingsGeometry {
     pub title_y: f32,
     pub close_btn: Rect,
     pub group: Rect,
-    pub rows: [Rect; 3],
+    /// General preferences, top to bottom: language, autostart, tray-on-start, mask keys.
+    pub rows: [Rect; 4],
     pub language_select: Rect,
     pub autostart_toggle: Rect,
+    /// Subordinate to `autostart_toggle`: disabled and non-interactive while that switch is off.
+    pub tray_toggle: Rect,
     pub mask_toggle: Rect,
     /// Whether the proxy detail controls below the switch are expanded. When collapsed,
     /// `proxy_card` is only header-high and every detail rect below is `Rect::default()`.
@@ -2005,8 +2014,12 @@ pub struct SettingsGeometry {
 }
 
 pub const SETTINGS_W: f32 = 560.0;
-pub const SETTINGS_H: f32 = 640.0;
+/// General group rows: language, launch at sign-in, minimize to tray on start, mask keys.
+pub const SETTINGS_ROW_COUNT: usize = 4;
 pub const SETTINGS_ROW_H: f32 = 54.0;
+/// 640px for the original three general rows and everything below, plus the subordinate
+/// tray row directly under autostart. Still fits the 1000×720 minimum client area.
+pub const SETTINGS_H: f32 = 694.0;
 pub const SETTINGS_TOGGLE_W: f32 = 40.0;
 pub const SETTINGS_TOGGLE_H: f32 = 22.0;
 pub const SETTINGS_PROXY_CARD_H: f32 = 282.0;
@@ -2034,8 +2047,8 @@ pub fn settings_layout(width: f32, height: f32, proxy_enabled: bool) -> Settings
     let close_btn = Rect::new(x + w - pad - 8.0 - 32.0, y + pad - 4.0, 32.0, 32.0);
     let title_y = y + pad + 1.0;
     let icon = Rect::new(inner_x, title_y, 22.0, 24.0);
-    let group = Rect::new(inner_x, y + 68.0, inner_w, SETTINGS_ROW_H * 3.0);
-    let mut rows = [Rect::default(); 3];
+    let group = Rect::new(inner_x, y + 68.0, inner_w, SETTINGS_ROW_H * SETTINGS_ROW_COUNT as f32);
+    let mut rows = [Rect::default(); SETTINGS_ROW_COUNT];
     for (i, row) in rows.iter_mut().enumerate() {
         *row = Rect::new(group.x, group.y + i as f32 * SETTINGS_ROW_H, group.w, SETTINGS_ROW_H);
     }
@@ -2044,7 +2057,8 @@ pub fn settings_layout(width: f32, height: f32, proxy_enabled: bool) -> Settings
     let language_select = Rect::new(ctrl_x - lang_w, rows[0].cy() - control::BUTTON_COMPACT / 2.0, lang_w, control::BUTTON_COMPACT);
     let toggle_at = |right_top: Rect| Rect::new(right_top.x - SETTINGS_TOGGLE_W, right_top.y, SETTINGS_TOGGLE_W, SETTINGS_TOGGLE_H);
     let autostart_toggle = toggle_at(Rect::new(ctrl_x, rows[1].cy() - SETTINGS_TOGGLE_H / 2.0, 0.0, 0.0));
-    let mask_toggle = toggle_at(Rect::new(ctrl_x, rows[2].cy() - SETTINGS_TOGGLE_H / 2.0, 0.0, 0.0));
+    let tray_toggle = toggle_at(Rect::new(ctrl_x, rows[2].cy() - SETTINGS_TOGGLE_H / 2.0, 0.0, 0.0));
+    let mask_toggle = toggle_at(Rect::new(ctrl_x, rows[3].cy() - SETTINGS_TOGGLE_H / 2.0, 0.0, 0.0));
 
     // Proxy card geometry is shared by the painter, native EDIT placement and hit testing.
     let proxy_expanded = proxy_enabled;
@@ -2098,7 +2112,7 @@ pub fn settings_layout(width: f32, height: f32, proxy_enabled: bool) -> Settings
     let done_w = btn_width(t("settings.done"), None, 16.0, 14.0, 8.0).max(76.0);
     let done_btn = Rect::new(inner_x + inner_w - done_w, footer_y, done_w, control::BUTTON_PRIMARY);
     let mut g = SettingsGeometry {
-        panel: Rect::new(x, y, w, h), icon, title_y, close_btn, group, rows, language_select, autostart_toggle, mask_toggle,
+        panel: Rect::new(x, y, w, h), icon, title_y, close_btn, group, rows, language_select, autostart_toggle, tray_toggle, mask_toggle,
         proxy_expanded, proxy_card, proxy_toggle, proxy_socks5_btn, proxy_http_btn, proxy_host_label, proxy_port_label, proxy_host, proxy_port,
         proxy_username_label, proxy_password_label, proxy_username, proxy_password, proxy_test_btn, proxy_test_result,
         update_btn, update_result, version, done_btn,
@@ -2123,10 +2137,19 @@ impl SettingsGeometry {
     }
 
     pub fn hit_with_proxy(&self, x: f32, y: f32, update_busy: bool, proxy_enabled: bool, proxy_busy: bool) -> Option<Hit> {
+        self.hit_with_state(x, y, update_busy, proxy_enabled, proxy_busy, true)
+    }
+
+    /// Complete hit test. `tray_enabled` mirrors the autostart switch: when false the
+    /// subordinate tray row is greyed out and consumes no pointer input at all.
+    pub fn hit_with_state(&self, x: f32, y: f32, update_busy: bool, proxy_enabled: bool, proxy_busy: bool, tray_enabled: bool) -> Option<Hit> {
         if !self.panel.contains(x, y) { return None; }
         if self.close_btn.contains(x, y) { return Some(Hit::SettingsClose); }
         if self.language_select.contains(x, y) { return Some(Hit::SettingsLanguage); }
         if self.autostart_toggle.inset(-6.0, -8.0).contains(x, y) { return Some(Hit::SettingsAutostart); }
+        if self.tray_toggle.inset(-6.0, -8.0).contains(x, y) {
+            return tray_enabled.then_some(Hit::SettingsTray);
+        }
         if self.mask_toggle.inset(-6.0, -8.0).contains(x, y) { return Some(Hit::SettingsMask); }
         if self.proxy_toggle.inset(-6.0, -8.0).contains(x, y) { return Some(Hit::SettingsProxyToggle); }
         if proxy_enabled && self.proxy_expanded {
@@ -2140,9 +2163,17 @@ impl SettingsGeometry {
     }
 
     pub fn focus_rect(&self, focus: Option<usize>) -> Option<Rect> {
+        self.focus_rect_with_tray(focus, true)
+    }
+
+    /// Focus bounds for the live dialog. The tray row has no keyboard stop or focus ring
+    /// while autostart is off, matching its greyed-out, non-interactive state.
+    pub fn focus_rect_with_tray(&self, focus: Option<usize>, tray_enabled: bool) -> Option<Rect> {
         match focus? {
             SETTINGS_FOCUS_LANGUAGE => Some(self.language_select),
             SETTINGS_FOCUS_AUTOSTART => Some(self.autostart_toggle.inset(-4.0, -4.0)),
+            SETTINGS_FOCUS_TRAY if !tray_enabled => None,
+            SETTINGS_FOCUS_TRAY => Some(self.tray_toggle.inset(-4.0, -4.0)),
             SETTINGS_FOCUS_MASK => Some(self.mask_toggle.inset(-4.0, -4.0)),
             SETTINGS_FOCUS_PROXY_ENABLE => Some(self.proxy_toggle.inset(-4.0, -4.0)),
             // Collapsed proxy details have no focus ring or keyboard stop.
@@ -3324,11 +3355,17 @@ mod tests {
             assert!(g.panel.w <= SETTINGS_W && g.panel.h <= SETTINGS_H);
             assert!(g.proxy_expanded);
             assert_eq!((g.panel.h, g.proxy_card.h), (SETTINGS_H, SETTINGS_PROXY_CARD_H));
+            assert_eq!(g.rows.len(), 4);
             assert_eq!(g.rows[0].bottom(), g.rows[1].y);
             assert_eq!(g.rows[1].bottom(), g.rows[2].y);
+            assert_eq!(g.rows[2].bottom(), g.rows[3].y, "tray row sits directly beneath autostart and above mask keys");
             for row in g.rows { assert!(row.x >= g.panel.x && row.right() <= g.panel.right()); }
             assert!(g.language_select.right() <= g.group.right() - space::S12 + 0.01);
             assert!(g.autostart_toggle.right() == g.mask_toggle.right());
+            assert_eq!((g.tray_toggle.w, g.tray_toggle.h), (g.autostart_toggle.w, g.autostart_toggle.h), "subordinate switch matches its siblings");
+            assert_eq!(g.tray_toggle.right(), g.autostart_toggle.right());
+            assert_eq!(g.tray_toggle.x, g.autostart_toggle.x);
+            assert!(g.tray_toggle.y > g.autostart_toggle.bottom() && g.tray_toggle.bottom() < g.mask_toggle.y);
             assert_eq!(g.proxy_card.y, g.group.bottom() + 12.0);
             assert!(g.proxy_toggle.right() == g.proxy_card.right() - 12.0);
             assert!(g.proxy_toggle.right() == g.mask_toggle.right());
@@ -3347,6 +3384,7 @@ mod tests {
                 ((g.close_btn.cx(), g.close_btn.cy()), Hit::SettingsClose),
                 ((g.language_select.cx(), g.language_select.cy()), Hit::SettingsLanguage),
                 ((g.autostart_toggle.cx(), g.autostart_toggle.cy()), Hit::SettingsAutostart),
+                ((g.tray_toggle.cx(), g.tray_toggle.cy()), Hit::SettingsTray),
                 ((g.mask_toggle.cx(), g.mask_toggle.cy()), Hit::SettingsMask),
                 ((g.proxy_toggle.cx(), g.proxy_toggle.cy()), Hit::SettingsProxyToggle),
                 ((g.proxy_socks5_btn.cx(), g.proxy_socks5_btn.cy()), Hit::SettingsProxySocks5),
@@ -3361,7 +3399,17 @@ mod tests {
             assert_eq!(g.hit_with_proxy(g.proxy_socks5_btn.cx(), g.proxy_socks5_btn.cy(), false, false, false), None);
             assert_eq!(g.hit_with_proxy(g.proxy_test_btn.cx(), g.proxy_test_btn.cy(), false, false, false), None);
             assert_eq!(g.hit_with_proxy(g.proxy_test_btn.cx(), g.proxy_test_btn.cy(), false, true, true), None, "in-flight proxy test cannot be restarted");
+            // Autostart off greys the tray row: no hit target, no keyboard stop, no focus ring.
+            let (tx, ty) = (g.tray_toggle.cx(), g.tray_toggle.cy());
+            assert_eq!(g.hit_with_state(tx, ty, false, true, false, false), None, "greyed tray row ignores clicks");
+            assert_eq!(g.hit_with_state(tx, ty, false, true, false, true), Some(Hit::SettingsTray));
+            assert_eq!(g.focus_rect_with_tray(Some(SETTINGS_FOCUS_TRAY), false), None);
+            assert_eq!(g.focus_rect_with_tray(Some(SETTINGS_FOCUS_TRAY), true), Some(g.tray_toggle.inset(-4.0, -4.0)));
+            // Neighbouring rows remain interactive regardless of autostart.
+            assert_eq!(g.hit_with_state(g.autostart_toggle.cx(), g.autostart_toggle.cy(), false, true, false, false), Some(Hit::SettingsAutostart));
+            assert_eq!(g.hit_with_state(g.mask_toggle.cx(), g.mask_toggle.cy(), false, true, false, false), Some(Hit::SettingsMask));
             for (index, r) in [
+                (SETTINGS_FOCUS_TRAY, g.tray_toggle),
                 (SETTINGS_FOCUS_PROXY_ENABLE, g.proxy_toggle),
                 (SETTINGS_FOCUS_PROXY_SCHEME, g.proxy_socks5_btn),
                 (SETTINGS_FOCUS_PROXY_HOST, g.proxy_host),
@@ -3373,7 +3421,7 @@ mod tests {
                 (SETTINGS_FOCUS_DONE, g.done_btn),
             ] {
                 let fr = g.focus_rect(Some(index)).unwrap();
-                let r = if index == SETTINGS_FOCUS_PROXY_ENABLE {
+                let r = if index == SETTINGS_FOCUS_PROXY_ENABLE || index == SETTINGS_FOCUS_TRAY {
                     r.inset(-4.0, -4.0)
                 } else if index == SETTINGS_FOCUS_PROXY_SCHEME {
                     // The ring follows the selected half; bounds cover both segments.
@@ -3459,7 +3507,7 @@ mod tests {
             assert_eq!(settings_layout(w, h, true), open);
         }
         // Even a viewport shorter than the expanded dialog still fits the collapsed one whole.
-        for h in [480.0f32, 600.0] {
+        for h in [SETTINGS_H_COLLAPSED + 24.0, 600.0] {
             let small = settings_layout(1252.0, h, false);
             assert_eq!(small.panel.h, SETTINGS_H_COLLAPSED);
             assert!(small.panel.y >= 8.0 && small.panel.bottom() <= h);

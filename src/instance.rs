@@ -17,11 +17,18 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Threading::CreateMutexW;
 #[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    FindWindowW, IsIconic, IsWindowVisible, SendMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    SW_SHOW, WM_APP,
 };
 
 #[cfg(windows)]
 pub const MAIN_WINDOW_CLASS: &str = "ClaudeSwitch.Ui.Main";
+
+/// Private message sent by a second instance to a primary window that is hidden in the tray.
+/// The owner restores itself with the same path as a tray click and keeps its persistent icon.
+/// Cross-process `WM_APP`-range messages carry no pointers or handles and need no marshalling.
+#[cfg(windows)]
+pub const WM_RESTORE_FROM_TRAY: u32 = WM_APP + 0x71;
 
 #[cfg(windows)]
 const INSTANCE_MUTEX_NAME: &str = "Local\\ClaudeSwitch.SingleInstance.v1";
@@ -116,7 +123,11 @@ pub fn activate_existing_window() -> bool {
         if hwnd.is_null() {
             return false;
         }
-        if IsIconic(hwnd) != 0 {
+        if IsWindowVisible(hwnd) == 0 {
+            // Hidden in the notification area: let the owner run its normal reveal path
+            // (show, update, foreground) while keeping the persistent tray icon installed.
+            SendMessageW(hwnd, WM_RESTORE_FROM_TRAY, 0, 0);
+        } else if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
         } else {
             ShowWindow(hwnd, SW_SHOW);

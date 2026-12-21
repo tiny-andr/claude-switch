@@ -111,10 +111,13 @@ pub enum ToggleKind {
     Autostart = 0,
     Mask = 1,
     Proxy = 2,
+    /// Subordinate "minimize to tray on start" switch; only travels while autostart is on.
+    Tray = 3,
 }
 
 impl ToggleKind {
-    pub const ALL: [ToggleKind; 3] = [ToggleKind::Autostart, ToggleKind::Mask, ToggleKind::Proxy];
+    pub const ALL: [ToggleKind; 4] =
+        [ToggleKind::Autostart, ToggleKind::Tray, ToggleKind::Mask, ToggleKind::Proxy];
 }
 
 /// Small UI-owned state for directly-interpolated controls. Free of Win32 handles so it is
@@ -122,12 +125,12 @@ impl ToggleKind {
 #[derive(Clone, Debug)]
 pub struct MotionState {
     pub reduced: bool,
-    toggles: [Option<ToggleTween>; 3],
+    toggles: [Option<ToggleTween>; 4],
 }
 
 impl MotionState {
     pub fn new(reduced: bool) -> Self {
-        Self { reduced, toggles: [None, None, None] }
+        Self { reduced, toggles: [None, None, None, None] }
     }
 
     /// Current animated 0..=1 value for a toggle, or `None` when it is at rest.
@@ -155,7 +158,7 @@ impl MotionState {
     }
 
     pub fn stop_all_tweens(&mut self) {
-        self.toggles = [None, None, None];
+        self.toggles = [None, None, None, None];
     }
 
     /// Update the accessibility preference. Turning reduced motion on cancels travel so the
@@ -201,14 +204,17 @@ impl MotionState {
 pub struct SettingsFx {
     /// Knob travel 0 = off, 1 = on. Always the target value when reduced motion is requested.
     pub autostart: f32,
+    /// Travel of the subordinate tray switch (drawn only while autostart is on).
+    pub tray: f32,
     pub mask: f32,
     pub proxy: f32,
 }
 
 impl SettingsFx {
-    pub fn settled(autostart_on: bool, mask_keys: bool, proxy_enabled: bool) -> Self {
+    pub fn settled(autostart_on: bool, minimize_to_tray: bool, mask_keys: bool, proxy_enabled: bool) -> Self {
         Self {
             autostart: if autostart_on { 1.0 } else { 0.0 },
+            tray: if minimize_to_tray { 1.0 } else { 0.0 },
             mask: if mask_keys { 1.0 } else { 0.0 },
             proxy: if proxy_enabled { 1.0 } else { 0.0 },
         }
@@ -297,8 +303,8 @@ mod tests {
         assert_eq!(lerp(4.0, 8.0, -3.0), 4.0);
         assert_eq!(lerp(4.0, 8.0, 2.0), 8.0);
         assert_eq!(lerp(4.0, 8.0, f32::NAN), 8.0);
-        let fx = SettingsFx::settled(true, false, true);
-        assert_eq!((fx.autostart, fx.mask, fx.proxy), (1.0, 0.0, 1.0));
+        let fx = SettingsFx::settled(true, true, false, true);
+        assert_eq!((fx.autostart, fx.tray, fx.mask, fx.proxy), (1.0, 1.0, 0.0, 1.0));
     }
 
     #[test]

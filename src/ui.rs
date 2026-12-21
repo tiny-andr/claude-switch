@@ -17,6 +17,7 @@ pub mod icons;
 pub mod motion;
 pub mod paint;
 pub mod theme;
+pub mod tray;
 pub mod view;
 pub mod view_caption;
 pub mod view_common;
@@ -37,7 +38,7 @@ use std::time::{Duration, Instant};
 use crate::clipboard;
 use claude_switch::autostart;
 use claude_switch::i18n::{self, t, tf, tnf, Lang};
-use claude_switch::instance::MAIN_WINDOW_CLASS;
+use claude_switch::instance::{MAIN_WINDOW_CLASS, WM_RESTORE_FROM_TRAY};
 use claude_switch::guard;
 use claude_switch::model::{
     mask_key, normalize_models_list_url, AuthMode, Provider, ProviderDraft,
@@ -64,6 +65,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     UpdateWindow, HBRUSH, HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::Controls::{
     EM_GETPASSWORDCHAR, EM_SETMARGINS, EM_SETPASSWORDCHAR, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
 };
@@ -77,17 +79,18 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMessageW, GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, KillTimer,
-    LoadCursorW, LoadImageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
-    SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsWindowVisible, KillTimer,
+    LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage,
     EC_LEFTMARGIN, EC_RIGHTMARGIN, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_LEFT,
     ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
     IDC_IBEAM, IMAGE_ICON, LR_DEFAULTCOLOR, MINMAXINFO, MSG, SC_KEYMENU, SM_CXICON, SM_CXSMICON,
-    SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWDEFAULT, WM_CHAR,
-    WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS,
+    SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA, SwitchToThisWindow, SWP_NOACTIVATE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, IsIconic, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWDEFAULT, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
+    WM_ENDSESSION, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_QUERYENDSESSION,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONUP, WM_RBUTTONDOWN,
     WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETICON, WM_SETCURSOR, WM_SIZE,
     WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
@@ -411,6 +414,95 @@ fn default_autostart_action(applied: bool, status: Option<&autostart::StartupSta
     }
 }
 
+/// Whether this GUI launch should begin hidden in the notification area.
+///
+/// All three conditions are required: this process was started by Windows from our Run entry
+/// (the `--autostart` marker), the user left the tray switch checked, and the registry confirms
+/// autostart is enabled. A manual double-click has no marker and therefore always opens the
+/// window normally, even when the stored preference is on. The tray itself exists in every
+/// case; this decision only controls whether the first frame is shown.
+fn should_start_in_tray(launched_by_autostart: bool, minimize_to_tray: bool, autostart_on: bool) -> bool {
+    launched_by_autostart && minimize_to_tray && autostart_on
+}
+
+/// What a tray "open" request should do to the main window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayReveal {
+    /// Minimised (possibly also hidden): restore its previous normal/maximised placement.
+    RestoreMinimized,
+    /// Hidden with no saved minimise state: show it again at its current placement.
+    ShowHidden,
+    /// Already visible: only bring it to the foreground.
+    Foreground,
+}
+
+fn tray_reveal(visible: bool, iconic: bool) -> TrayReveal {
+    if iconic {
+        TrayReveal::RestoreMinimized
+    } else if !visible {
+        TrayReveal::ShowHidden
+    } else {
+        TrayReveal::Foreground
+    }
+}
+
+/// What a close request means while the app owns a notification-area icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseDisposition {
+    /// The X button / Alt+F4 hides the window; the process and tray icon stay alive.
+    HideToTray,
+    /// Tray Exit, session shutdown, or a missing tray icon really closes the process.
+    CloseWindow,
+}
+
+fn close_disposition(tray_installed: bool, exit_requested: bool) -> CloseDisposition {
+    if tray_installed && !exit_requested {
+        CloseDisposition::HideToTray
+    } else {
+        CloseDisposition::CloseWindow
+    }
+}
+
+/// Make the already shown/restored main window the foreground window.
+///
+/// A plain `SetForegroundWindow` is not reliable here: by the time Explorer delivers the tray
+/// click, the taskbar (`Shell_TrayWnd`) or another app can own the foreground lock, and the
+/// request is then refused even though the user just clicked our icon. Attaching to the
+/// foreground thread's input queue for the duration of the activation lets `BringWindowToTop`
+/// raise and activate the window; the attachment is always undone. `SwitchToThisWindow` is a
+/// last-resort fallback for shells that hand focus elsewhere between those calls.
+fn activate_main_window(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        if GetForegroundWindow() == hwnd {
+            return;
+        }
+        if SetForegroundWindow(hwnd) != 0 && GetForegroundWindow() == hwnd {
+            return;
+        }
+        let foreground = GetForegroundWindow();
+        let foreground_thread = if foreground.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(foreground, null_mut())
+        };
+        let own_thread = GetCurrentThreadId();
+        let attached = foreground_thread != 0
+            && foreground_thread != own_thread
+            && AttachThreadInput(foreground_thread, own_thread, 1) != 0;
+        BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(foreground_thread, own_thread, 0);
+        }
+        if GetForegroundWindow() != hwnd {
+            SwitchToThisWindow(hwnd, 1);
+        }
+    }
+}
+
 static STATE: AtomicPtr<UiState> = AtomicPtr::new(null_mut());
 
 
@@ -489,6 +581,15 @@ struct UiState {
     /// Non-secret GUI preferences (prefs.json).
     mask_keys: bool,
     autostart_default_applied: bool,
+    /// Subordinate to `autostart_on`: when both are on, a Windows sign-in launch starts hidden
+    /// in the tray. Stored independently so the greyed-out switch keeps the user's choice.
+    minimize_to_tray: bool,
+    /// Notification-area icon. Installed once at startup for the whole process lifetime;
+    /// restoring or closing the window never removes it.
+    tray: Option<tray::TrayIcon>,
+    /// Set only by the tray's Exit command or a Windows session ending. Until then WM_CLOSE
+    /// hides to the tray instead of destroying the window.
+    exit_requested: bool,
     settings_open: bool,
     settings_focus: usize,
     /// Focus-visible modality for Settings' self-drawn controls. Keyboard traversal and native
@@ -595,6 +696,7 @@ fn settings_focus_for_hit(hit: Hit) -> Option<usize> {
     match hit {
         Hit::SettingsLanguage => Some(SETTINGS_FOCUS_LANGUAGE),
         Hit::SettingsAutostart => Some(SETTINGS_FOCUS_AUTOSTART),
+        Hit::SettingsTray => Some(SETTINGS_FOCUS_TRAY),
         Hit::SettingsMask => Some(SETTINGS_FOCUS_MASK),
         Hit::SettingsProxyToggle => Some(SETTINGS_FOCUS_PROXY_ENABLE),
         Hit::SettingsProxySocks5 | Hit::SettingsProxyHttp => Some(SETTINGS_FOCUS_PROXY_SCHEME),
@@ -780,6 +882,9 @@ impl UiState {
             autostart_on: false,
             mask_keys: true,
             autostart_default_applied: false,
+            minimize_to_tray: true,
+            tray: None,
+            exit_requested: false,
             settings_open: false,
             settings_focus: SETTINGS_FOCUS_LANGUAGE,
             settings_focus_visible: true,
@@ -871,6 +976,7 @@ impl UiState {
             Hit::SettingsClose => Some(pad(settings_layout(self.client_w, self.client_h, self.proxy.enabled).close_btn)),
             Hit::SettingsLanguage => Some(pad(settings_layout(self.client_w, self.client_h, self.proxy.enabled).language_select)),
             Hit::SettingsAutostart => Some(pad(settings_layout(self.client_w, self.client_h, self.proxy.enabled).autostart_toggle)),
+            Hit::SettingsTray => Some(pad(settings_layout(self.client_w, self.client_h, self.proxy.enabled).tray_toggle)),
             Hit::SettingsMask => Some(pad(settings_layout(self.client_w, self.client_h, self.proxy.enabled).mask_toggle)),
             Hit::SettingsProxyToggle => Some(pad(settings_layout(self.client_w, self.client_h, self.proxy.enabled).proxy_toggle)),
             Hit::SettingsProxySocks5 => Some(pad(settings_layout(self.client_w, self.client_h, self.proxy.enabled).proxy_socks5_btn)),
@@ -979,6 +1085,7 @@ impl UiState {
         }
         match kind {
             ToggleKind::Autostart => if self.autostart_on { 1.0 } else { 0.0 },
+            ToggleKind::Tray => if self.minimize_to_tray { 1.0 } else { 0.0 },
             ToggleKind::Mask => if self.mask_keys { 1.0 } else { 0.0 },
             ToggleKind::Proxy => if self.proxy.enabled { 1.0 } else { 0.0 },
         }
@@ -987,6 +1094,7 @@ impl UiState {
     fn settings_fx(&self, now: Instant) -> SettingsFx {
         SettingsFx {
             autostart: self.toggle_fraction(ToggleKind::Autostart, now),
+            tray: self.toggle_fraction(ToggleKind::Tray, now),
             mask: self.toggle_fraction(ToggleKind::Mask, now),
             proxy: self.toggle_fraction(ToggleKind::Proxy, now),
         }
@@ -1010,6 +1118,7 @@ impl UiState {
         let g = settings_layout(self.client_w, self.client_h, self.proxy.enabled);
         let r = match kind {
             ToggleKind::Autostart => g.autostart_toggle,
+            ToggleKind::Tray => g.tray_toggle,
             ToggleKind::Mask => g.mask_toggle,
             ToggleKind::Proxy => g.proxy_toggle,
         };
@@ -1439,6 +1548,7 @@ impl UiState {
         };
         SettingsVm {
             autostart_on: self.autostart_on,
+            minimize_to_tray: self.minimize_to_tray,
             mask_keys: self.mask_keys,
             proxy_enabled: self.proxy.enabled,
             proxy_scheme: self.proxy.scheme,
@@ -2522,8 +2632,26 @@ impl UiState {
 
     fn persist_prefs(&self) {
         let path = i18n::prefs_path_for_vault(self.service.vault_path());
-        let prefs = i18n::UiPrefs { mask_keys: self.mask_keys, autostart_default_applied: self.autostart_default_applied };
+        let prefs = i18n::UiPrefs {
+            mask_keys: self.mask_keys,
+            autostart_default_applied: self.autostart_default_applied,
+            minimize_to_tray: self.minimize_to_tray,
+        };
         let _ = i18n::save_prefs(&path, i18n::current_lang(), &prefs);
+    }
+
+    /// Toggle the subordinate "minimize to tray on start" preference. It is inert while
+    /// autostart is off: the greyed switch neither animates nor changes its stored choice.
+    fn toggle_minimize_to_tray(&mut self) {
+        if !self.autostart_on {
+            return;
+        }
+        let now = Instant::now();
+        let from = self.toggle_fraction(ToggleKind::Tray, now);
+        self.minimize_to_tray = !self.minimize_to_tray;
+        self.animate_toggle(ToggleKind::Tray, from, self.minimize_to_tray, now);
+        self.persist_prefs();
+        self.repaint_after_toggle_changed(ToggleKind::Tray);
     }
 
     /// Startup: keep a registered path pointed at this exe. On the first launch after this
@@ -2552,6 +2680,11 @@ impl UiState {
 
     /// 从注册表重新读取「系统登录时是否会启动」，返回是否与当前绘制状态不同。
     fn refresh_autostart_state(&mut self) -> bool {
+        // Headless fixtures have no window and no registry access; they set `autostart_on`
+        // explicitly. Only a live controller reads the real startup entry back.
+        if self.hwnd.is_null() {
+            return false;
+        }
         let on = autostart::status().map(|s| s.enabled).unwrap_or(false);
         let changed = on != self.autostart_on;
         self.autostart_on = on;
@@ -2597,7 +2730,82 @@ impl UiState {
         // optimistic target. An unchanged result simply stays put.
         self.animate_toggle(ToggleKind::Autostart, from, self.autostart_on, now);
         self.persist_prefs();
-        self.repaint_after_toggle_changed(ToggleKind::Autostart);
+        // The tray row below is subordinate: turning autostart off greys it out and turning
+        // it on re-enables it. That is a structural repaint of the dialog, not a local pill
+        // damage; the autostart knob still travels through the live fx overlay on rebuilds.
+        self.invalidate();
+    }
+
+    /// Bring the main window back or to the foreground from the tray. The icon is owned for
+    /// the whole process lifetime and deliberately stays in place. A hidden window is shown
+    /// again, a minimised one is restored to its previous placement, and an already visible
+    /// one is only brought forward (never resized or un-maximised).
+    fn restore_from_tray(&mut self) {
+        if self.hwnd.is_null() || self.exit_requested {
+            return;
+        }
+        let visible = unsafe { IsWindowVisible(self.hwnd) != 0 };
+        let iconic = unsafe { IsIconic(self.hwnd) != 0 };
+        match tray_reveal(visible, iconic) {
+            TrayReveal::RestoreMinimized => unsafe {
+                ShowWindow(self.hwnd, SW_RESTORE);
+            },
+            TrayReveal::ShowHidden => {
+                self.invalidate();
+                unsafe {
+                    ShowWindow(self.hwnd, SW_SHOW);
+                    UpdateWindow(self.hwnd);
+                }
+            }
+            TrayReveal::Foreground => {}
+        }
+        activate_main_window(self.hwnd);
+    }
+
+    /// Hide the main window to the tray without touching the icon, timers, workers, open
+    /// dialog state or unsaved form contents. Only called while `tray` is installed.
+    fn hide_in_tray(&mut self) {
+        if self.hwnd.is_null() || self.exit_requested || self.tray.is_none() {
+            return;
+        }
+        unsafe {
+            ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
+    /// Notification-area callback: left/keyboard select restores or fronts the window, right
+    /// click opens the native Open / Exit menu at the cursor.
+    fn on_tray_callback(&mut self, wparam: WPARAM, lparam: LPARAM) {
+        if self.exit_requested || self.tray.is_none() {
+            return;
+        }
+        match tray::tray_event(tray::WM_TRAY_CALLBACK, wparam, lparam) {
+            Some(tray::TrayEvent::Activate) => self.restore_from_tray(),
+            Some(tray::TrayEvent::ContextMenu) => {
+                match tray::show_context_menu(self.hwnd, t("tray.open"), t("tray.exit")) {
+                    Some(tray::TrayMenuAction::Open) => self.restore_from_tray(),
+                    Some(tray::TrayMenuAction::Exit) => self.exit_from_tray(),
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Exit from the tray menu without flashing the window. Only this command (or Windows
+    /// ending the session) authorises WM_CLOSE to destroy rather than hide. The icon is
+    /// removed before the asynchronous close so it never lingers while teardown runs.
+    fn exit_from_tray(&mut self) {
+        if self.exit_requested {
+            return;
+        }
+        self.exit_requested = true;
+        self.tray.take();
+        if !self.hwnd.is_null() {
+            unsafe {
+                PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
+            }
+        }
     }
 
     /// 切换到指定语言：立即更新全局语言、原子写入 prefs、重建字体/占位文案/几何并整窗重绘。
@@ -2657,7 +2865,7 @@ impl UiState {
         }
         if self.settings_open {
             let g = settings_layout(self.client_w, self.client_h, self.proxy.enabled);
-            return g.hit_with_proxy(x, y, self.update_in_flight.is_some(), self.proxy.enabled, self.proxy_test_in_flight.is_some());
+            return g.hit_with_state(x, y, self.update_in_flight.is_some(), self.proxy.enabled, self.proxy_test_in_flight.is_some(), self.autostart_on);
         }
         if self.modal.is_some() { return None; }
         if let Some((ax, ay)) = self.ctx_menu {
@@ -2784,12 +2992,20 @@ impl UiState {
         }
         if self.settings_open {
             let g = settings_layout(self.client_w, self.client_h, self.proxy.enabled);
-            let next = g.hit_with_proxy(x, y, self.update_in_flight.is_some(), self.proxy.enabled, self.proxy_test_in_flight.is_some());
+            let next = g.hit_with_state(x, y, self.update_in_flight.is_some(), self.proxy.enabled, self.proxy_test_in_flight.is_some(), self.autostart_on);
             let old = self.hover;
-            let pointer_changed = old != next || self.toast_hover_close;
             // The registry can change behind our back; only a real value change invalidates
             // cached pixels. Ordinary hover/language-list movement is a localized repaint.
-            let state_changed = next == Some(Hit::SettingsAutostart) && self.refresh_autostart_state();
+            // The tray row follows the same live autostart state (including while greyed).
+            let watches_autostart = next == Some(Hit::SettingsAutostart)
+                || g.tray_toggle.inset(-6.0, -8.0).contains(x, y);
+            let state_changed = watches_autostart && self.refresh_autostart_state();
+            let next = if state_changed {
+                g.hit_with_state(x, y, self.update_in_flight.is_some(), self.proxy.enabled, self.proxy_test_in_flight.is_some(), self.autostart_on)
+            } else {
+                next
+            };
+            let pointer_changed = old != next || self.toast_hover_close;
             self.hover = next;
             self.toast_hover_close = false;
             if state_changed {
@@ -2894,7 +3110,7 @@ impl UiState {
                 return;
             }
             let g = settings_layout(self.client_w, self.client_h, self.proxy.enabled);
-            let h = g.hit_with_proxy(x, y, self.update_in_flight.is_some(), self.proxy.enabled, self.proxy_test_in_flight.is_some());
+            let h = g.hit_with_state(x, y, self.update_in_flight.is_some(), self.proxy.enabled, self.proxy_test_in_flight.is_some(), self.autostart_on);
             if h.is_none() {
                 if self.proxy_native_focus().is_some() && !self.hwnd.is_null() {
                     unsafe { SetFocus(self.hwnd); }
@@ -3336,6 +3552,7 @@ impl UiState {
             Hit::ModalButton(i) => self.activate_modal(i),
             Hit::Language | Hit::SettingsLanguage => self.toggle_lang_menu(),
             Hit::Autostart | Hit::SettingsAutostart => self.on_autostart_clicked(),
+            Hit::SettingsTray => self.toggle_minimize_to_tray(),
             Hit::LanguageItem(i) => {
                 if let Some(lang) = Lang::ALL.get(i).copied() {
                     self.select_language(lang);
@@ -5091,12 +5308,13 @@ impl UiState {
     }
 
     fn settings_focusable(&self) -> Vec<usize> {
-        let mut list = vec![
-            SETTINGS_FOCUS_LANGUAGE,
-            SETTINGS_FOCUS_AUTOSTART,
-            SETTINGS_FOCUS_MASK,
-            SETTINGS_FOCUS_PROXY_ENABLE,
-        ];
+        let mut list = vec![SETTINGS_FOCUS_LANGUAGE, SETTINGS_FOCUS_AUTOSTART];
+        // The tray row sits between autostart and mask keys. While autostart is off it is
+        // greyed out, so it also leaves the keyboard traversal order.
+        if self.autostart_on {
+            list.push(SETTINGS_FOCUS_TRAY);
+        }
+        list.extend([SETTINGS_FOCUS_MASK, SETTINGS_FOCUS_PROXY_ENABLE]);
         if self.proxy.enabled {
             // The collapsed card hides the scheme selector together with its fields and test.
             list.extend([
@@ -5159,6 +5377,7 @@ impl UiState {
                 self.invalidate();
             }
             SETTINGS_FOCUS_AUTOSTART => self.on_autostart_clicked(),
+            SETTINGS_FOCUS_TRAY if self.autostart_on => self.toggle_minimize_to_tray(),
             SETTINGS_FOCUS_MASK => self.toggle_mask_keys(),
             SETTINGS_FOCUS_PROXY_ENABLE => self.on_proxy_enable_clicked(),
             SETTINGS_FOCUS_PROXY_SCHEME if self.proxy.enabled => {
@@ -5498,7 +5717,7 @@ impl UiState {
             // highlight or pressed tint (including after a rebuild requested between down and up).
             let actual_hover = self.hover.take();
             let actual_pressed = self.pressed.take();
-            let settled = SettingsFx::settled(self.autostart_on, self.mask_keys, self.proxy.enabled);
+            let settled = SettingsFx::settled(self.autostart_on, self.minimize_to_tray, self.mask_keys, self.proxy.enabled);
             self.paint_settings_overlay(&mut frame, &settled);
             self.hover = actual_hover;
             self.pressed = actual_pressed;
@@ -5703,6 +5922,8 @@ impl UiState {
 
 impl Drop for UiState {
     fn drop(&mut self) {
+        // Safety net for paths that never reached WM_DESTROY; idempotent after the take there.
+        self.tray.take();
         if self.motion_timer_boosted {
             unsafe { timeEndPeriod(MOTION_TIMER_PERIOD_MS); }
             self.motion_timer_boosted = false;
@@ -6478,6 +6699,41 @@ unsafe extern "system" fn wnd_proc(
             state.on_timer(wparam);
             0
         }
+        // Closing the main window (X button, Alt+F4, taskbar Close) only hides it while the
+        // daily tray icon is installed. The same window, its open state and its workers stay
+        // alive; the tray Open command or a second launch reveals it again. Only the tray's
+        // Exit command or Windows ending the session lets the close reach DefWindowProc.
+        WM_CLOSE => {
+            if close_disposition(state.tray.is_some(), state.exit_requested)
+                == CloseDisposition::HideToTray
+            {
+                state.hide_in_tray();
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        // Shutdown / logoff must never be intercepted as a request to hide in the tray.
+        // Authorise close for the duration of the session-end handshake; if Windows cancels
+        // it (WM_ENDSESSION with FALSE) ordinary close-to-tray behaviour resumes.
+        WM_QUERYENDSESSION => {
+            state.exit_requested = true;
+            1
+        }
+        WM_ENDSESSION => {
+            if wparam == 0 {
+                state.exit_requested = false;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        tray::WM_TRAY_CALLBACK => {
+            state.on_tray_callback(wparam, lparam);
+            0
+        }
+        WM_RESTORE_FROM_TRAY => {
+            state.restore_from_tray();
+            0
+        }
         WM_MOUSEMOVE => {
             let (x, y) = state.logical_pos(lparam);
             state.on_mouse_move(x, y);
@@ -6625,6 +6881,8 @@ unsafe extern "system" fn wnd_proc(
             }
         }
         WM_DESTROY => {
+            // Remove the notification-area icon while the window handle is still valid.
+            state.tray.take();
             unsafe {
                 for id in [
                     TIMER_CHECK_ID,
@@ -6642,6 +6900,14 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(inf) = state.update_in_flight.take() { inf.cancel.store(true, Ordering::SeqCst); }
             }
             PostQuitMessage(0);
+            0
+        }
+        // Explorer restarted and forgot every notification icon: put ours back, whether the
+        // main window is visible, minimised or hidden at the time.
+        _ if msg == tray::taskbar_created_message() && state.tray.is_some() => {
+            if let Some(icon) = state.tray.as_mut() {
+                icon.readd();
+            }
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -6676,6 +6942,7 @@ pub fn run_ui() -> Result<(), String> {
         let prefs = i18n::UiPrefs::load(&i18n::prefs_path_for_vault(state.service.vault_path()));
         state.mask_keys = prefs.mask_keys;
         state.autostart_default_applied = prefs.autostart_default_applied;
+        state.minimize_to_tray = prefs.minimize_to_tray;
         // Load the protected proxy preferences before any native child is created. Existing
         // installations without proxy.dat adopt the new local default once and persist it.
         let proxy_path = proxy::proxy_path_for_vault(state.service.vault_path());
@@ -6753,6 +7020,10 @@ pub fn run_ui() -> Result<(), String> {
         if !big_icon.is_null() {
             SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big_icon as isize);
         }
+        // Only the Run entry written by autostart::enable_current carries this marker. A
+        // manual double-click / shell launch has no arguments and always opens normally.
+        let launched_by_autostart = autostart::args_request_autostart(std::env::args_os().skip(1));
+        let started_in_tray;
         {
             let state = &mut *ptr;
             state.hwnd = hwnd;
@@ -6765,9 +7036,27 @@ pub fn run_ui() -> Result<(), String> {
             // 启动时校准开机自启：已登记则把旧路径改写为当前 exe，并读回真实开关状态。
             state.init_autostart();
             state.compute_geometries();
+            // The daily tray exists for every launch, regardless of how it was started or
+            // whether the autostart switches are on. It is the only way back after closing
+            // the window and the only place to exit, so it is never tied to first-frame
+            // visibility. If the shell rejects the icon, the app still opens normally and
+            // WM_CLOSE keeps standard exit semantics because `tray` is None.
+            state.tray = tray::TrayIcon::install(hwnd, hinst, t("app.title"));
+            // Subordinate to the live registry state read above. The window was created
+            // without WS_VISIBLE, so a hidden sign-in start never shows even one frame.
+            // Only stay hidden when the tray icon really exists; otherwise fall back to the
+            // normal visible startup so the app can never become unreachable.
+            started_in_tray = state.tray.is_some()
+                && should_start_in_tray(
+                    launched_by_autostart,
+                    state.minimize_to_tray,
+                    state.autostart_on,
+                );
         }
-        ShowWindow(hwnd, SW_SHOWDEFAULT);
-        UpdateWindow(hwnd);
+        if !started_in_tray {
+            ShowWindow(hwnd, SW_SHOWDEFAULT);
+            UpdateWindow(hwnd);
+        }
 
         let mut msg: MSG = zeroed();
         loop {
@@ -7861,9 +8150,184 @@ mod tests {
         st.client_h = 920.0;
         st.page = PAGE_MAIN;
         st.settings_open = true;
-        // Match the live registry snapshot so moving onto autostart is a pure hover change.
-        st.autostart_on = autostart::status().map(|s| s.enabled).unwrap_or(false);
+        // Synthetic, deterministic registry snapshot: headless fixtures never read or write
+        // the real startup entry. Autostart on makes the subordinate tray row interactive.
+        st.autostart_on = true;
         (st, dir)
+    }
+
+    /// Only a real sign-in launch (marker from the Run entry) with the preference checked and
+    /// autostart enabled in the registry may start hidden. A manual double-click must always
+    /// show the window, even when every stored switch is on.
+    #[test]
+    fn startup_hides_only_for_marked_sign_in_launch_with_preference_and_autostart_on() {
+        assert!(should_start_in_tray(true, true, true));
+        for minimize in [false, true] {
+            for autostart in [false, true] {
+                assert!(
+                    !should_start_in_tray(false, minimize, autostart),
+                    "manual launch must stay visible (pref={minimize}, autostart={autostart})"
+                );
+            }
+        }
+        assert!(!should_start_in_tray(true, true, false), "autostart off greys out and disables hidden sign-in startup");
+        assert!(!should_start_in_tray(true, false, true), "unchecked tray option shows the window at sign-in");
+        assert!(!should_start_in_tray(true, false, false));
+        // Both switches are on by default for a fresh installation.
+        let prefs = i18n::UiPrefs::default();
+        assert!(prefs.minimize_to_tray && prefs.mask_keys);
+        assert!(should_start_in_tray(true, prefs.minimize_to_tray, true));
+        assert!(!should_start_in_tray(false, prefs.minimize_to_tray, true));
+    }
+
+    /// The daily tray lives for the whole process: restoring reveals or fronts the window
+    /// without changing its placement, and close hides only until an explicit exit request.
+    #[test]
+    fn daily_tray_restore_and_close_semantics_are_independent_of_startup_preferences() {
+        assert_eq!(tray_reveal(true, false), TrayReveal::Foreground, "a visible window is only brought forward");
+        assert_eq!(tray_reveal(false, false), TrayReveal::ShowHidden, "hidden window is shown at its current placement");
+        assert_eq!(tray_reveal(true, true), TrayReveal::RestoreMinimized, "normal minimise is restored, not merely shown");
+        assert_eq!(tray_reveal(false, true), TrayReveal::RestoreMinimized, "hidden while minimised still restores");
+
+        assert_eq!(close_disposition(true, false), CloseDisposition::HideToTray, "X hides while the tray owns the app");
+        assert_eq!(close_disposition(true, true), CloseDisposition::CloseWindow, "tray Exit / session end really closes");
+        assert_eq!(close_disposition(false, false), CloseDisposition::CloseWindow, "without a tray icon closing falls back to a real exit");
+        assert_eq!(close_disposition(false, true), CloseDisposition::CloseWindow);
+    }
+
+    /// The tray row is directly under autostart, starts checked, toggles and persists through
+    /// mouse and keyboard, and becomes completely inert (greyed) while autostart is off.
+    #[test]
+    fn tray_toggle_is_checked_by_default_persists_and_is_inert_when_autostart_is_off() {
+        let (mut st, dir) = settings_test_state(1.0);
+        let prefs_path = i18n::prefs_path_for_vault(st.service.vault_path());
+        assert!(st.minimize_to_tray, "new state defaults the tray option to checked");
+        let g = settings_layout(st.client_w, st.client_h, st.proxy.enabled);
+        let (tx, ty) = (g.tray_toggle.cx(), g.tray_toggle.cy());
+        assert!(g.tray_toggle.y > g.autostart_toggle.y && g.tray_toggle.bottom() < g.mask_toggle.y);
+
+        // Pointer path while autostart is on: hover, press, release flips and saves.
+        st.on_mouse_move(tx, ty);
+        assert_eq!(st.hover, Some(Hit::SettingsTray));
+        st.on_lbutton_down(tx, ty);
+        assert_eq!(st.pressed, Some(Hit::SettingsTray));
+        assert_eq!(st.settings_focus, SETTINGS_FOCUS_TRAY);
+        st.on_lbutton_up(tx, ty);
+        assert!(!st.minimize_to_tray, "click unchecks the tray option");
+        assert!(!st.make_settings_vm().minimize_to_tray);
+        assert!(!should_start_in_tray(true, st.minimize_to_tray, st.autostart_on));
+        let saved = i18n::UiPrefs::load(&prefs_path);
+        assert!(!saved.minimize_to_tray, "unchecking persists immediately");
+        assert!(saved.mask_keys, "saving the tray choice keeps unrelated preferences");
+
+        // Keyboard activation flips it back on and persists true.
+        st.settings_focus = SETTINGS_FOCUS_TRAY;
+        st.settings_focus_visible = true;
+        st.settings_activate_focus();
+        assert!(st.minimize_to_tray);
+        assert!(i18n::UiPrefs::load(&prefs_path).minimize_to_tray);
+        assert!(should_start_in_tray(true, st.minimize_to_tray, st.autostart_on));
+
+        // Autostart off (as read back from the registry): the row stays visible with its
+        // stored checked value but is greyed, not hoverable, not clickable, not focusable.
+        st.autostart_on = false;
+        st.hover = None;
+        st.pressed = None;
+        st.settings_focus_visible = false;
+        st.settings_focus = SETTINGS_FOCUS_MASK;
+        let vm = st.make_settings_vm();
+        assert!(vm.minimize_to_tray && !vm.autostart_on, "stored choice remains visible under the greyed switch");
+        assert!(!st.settings_focusable().contains(&SETTINGS_FOCUS_TRAY), "greyed tray row leaves the Tab order");
+        st.on_mouse_move(tx, ty);
+        assert_eq!(st.hover, None, "greyed tray row shows no hover state");
+        st.on_lbutton_down(tx, ty);
+        assert_eq!(st.pressed, None, "greyed tray row cannot be pressed");
+        assert_eq!(st.settings_focus, SETTINGS_FOCUS_MASK, "clicking the greyed row does not even move focus onto it");
+        st.on_lbutton_up(tx, ty);
+        assert!(st.minimize_to_tray, "clicking the greyed row leaves the stored choice untouched");
+        st.settings_focus = SETTINGS_FOCUS_TRAY;
+        st.settings_activate_focus();
+        st.toggle_minimize_to_tray();
+        assert!(st.minimize_to_tray, "keyboard/direct activation is also inert while greyed");
+        assert!(i18n::UiPrefs::load(&prefs_path).minimize_to_tray, "greyed state does not rewrite prefs");
+        // The greyed neighbour still leaves its siblings interactive.
+        st.settings_focus = SETTINGS_FOCUS_AUTOSTART;
+        let g = settings_layout(st.client_w, st.client_h, st.proxy.enabled);
+        st.on_mouse_move(g.mask_toggle.cx(), g.mask_toggle.cy());
+        assert_eq!(st.hover, Some(Hit::SettingsMask));
+
+        // Autostart back on: the previously stored choice is active again and clickable.
+        st.autostart_on = true;
+        st.on_mouse_move(tx, ty);
+        assert_eq!(st.hover, Some(Hit::SettingsTray));
+        st.on_lbutton_down(tx, ty);
+        st.on_lbutton_up(tx, ty);
+        assert!(!st.minimize_to_tray);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rendered pixels: enabled tray switch uses the accent/muted palette; disabled keeps the
+    /// knob at the stored side but both tracks are neutral warm greys with no accent pixels.
+    #[test]
+    fn tray_toggle_renders_accent_when_enabled_and_greyed_when_autostart_is_off() {
+        let (mut st, dir) = settings_test_state(1.0);
+        let (cw, ch) = (1252usize, 920usize);
+        st.focus = Some(Focus::Settings);
+        let render = |st: &mut UiState| -> Vec<u32> {
+            let mut c = Canvas::new(cw as i32, ch as i32, st.scale);
+            st.render_frame(&mut c);
+            unsafe { windows_sys::Win32::Graphics::Gdi::GdiFlush(); }
+            c.pixels().to_vec()
+        };
+        let g = settings_layout(cw as f32, ch as f32, st.proxy.enabled);
+        let r = g.tray_toggle;
+        let rgb = |frame: &[u32], x: f32, y: f32| frame[y as usize * cw + x as usize] & 0x00FF_FFFF;
+        let left_track = (r.x + 6.0, r.cy());
+        let right_track = (r.right() - 6.0, r.cy());
+        let right_knob = (r.right() - 11.0, r.cy());
+        let left_knob = (r.x + 11.0, r.cy());
+
+        // Enabled, checked (default): accent track on the left, white knob on the right.
+        let enabled_on = render(&mut st);
+        assert_eq!(rgb(&enabled_on, left_track.0, left_track.1), ACCENT & 0x00FF_FFFF);
+        assert_eq!(rgb(&enabled_on, right_knob.0, right_knob.1), SURFACE & 0x00FF_FFFF);
+
+        // Enabled, unchecked: muted track on the right, knob on the left.
+        st.minimize_to_tray = false;
+        let enabled_off = render(&mut st);
+        assert_eq!(rgb(&enabled_off, right_track.0, right_track.1), MUTED & 0x00FF_FFFF);
+        assert_eq!(rgb(&enabled_off, left_knob.0, left_knob.1), SURFACE & 0x00FF_FFFF);
+        assert_ne!(rgb(&enabled_off, right_track.0, right_track.1), TOGGLE_DISABLED_OFF & 0x00FF_FFFF);
+
+        // Autostart off, stored value still checked: no accent, neutral disabled-on track.
+        st.autostart_on = false;
+        st.minimize_to_tray = true;
+        let disabled_on = render(&mut st);
+        assert_eq!(rgb(&disabled_on, left_track.0, left_track.1), TOGGLE_DISABLED_ON & 0x00FF_FFFF);
+        assert_eq!(rgb(&disabled_on, right_knob.0, right_knob.1), SURFACE & 0x00FF_FFFF);
+        assert_ne!(rgb(&disabled_on, left_track.0, left_track.1), ACCENT & 0x00FF_FFFF);
+        assert_ne!(TOGGLE_DISABLED_ON, ACCENT);
+
+        // Autostart off, stored value unchecked: lighter disabled-off track, knob stays left.
+        st.minimize_to_tray = false;
+        let disabled_off = render(&mut st);
+        assert_eq!(rgb(&disabled_off, right_track.0, right_track.1), TOGGLE_DISABLED_OFF & 0x00FF_FFFF);
+        assert_eq!(rgb(&disabled_off, left_knob.0, left_knob.1), SURFACE & 0x00FF_FFFF);
+        assert_ne!(TOGGLE_DISABLED_OFF, MUTED);
+        assert_ne!(TOGGLE_DISABLED_ON, TOGGLE_DISABLED_OFF, "checked and unchecked stay distinguishable while greyed");
+        // Hovering the greyed row renders exactly the same pixels as the neutral disabled frame.
+        st.on_mouse_move(r.cx(), r.cy());
+        assert_eq!(render(&mut st), disabled_off, "disabled toggle has no hover highlight");
+        // Every pixel inside the greyed pill is neutral; the accent never leaks through.
+        for y in r.y as usize..r.bottom() as usize {
+            for x in r.x as usize..r.right() as usize {
+                let px = disabled_off[y * cw + x] & 0x00FF_FFFF;
+                assert!(px != ACCENT & 0x00FF_FFFF && px != ACCENT_HOVER & 0x00FF_FFFF && px != ACCENT_ACTIVE & 0x00FF_FFFF, "accent pixel at ({x},{y})");
+            }
+        }
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7872,7 +8336,7 @@ fn proxy_controls_persist_choices_validate_before_testing_and_render_results() {
     let path = proxy::proxy_path_for_vault(st.service.vault_path());
     assert_eq!(proxy::load_proxy(&path).unwrap(), None, "UiState alone performs no disk writes");
     assert!(st.proxy.enabled && st.proxy.scheme == ProxyScheme::Http);
-    assert_eq!(st.settings_focusable(), (0..=11).collect::<Vec<_>>(), "all proxy controls are keyboard reachable when enabled");
+    assert_eq!(st.settings_focusable(), (0..=12).collect::<Vec<_>>(), "all proxy controls and the active tray row are keyboard reachable when enabled");
 
     // Switching the master toggle off persists immediately, collapses the detail card and
 // moves focus off a field that has just disappeared.
@@ -7896,7 +8360,7 @@ fn proxy_controls_persist_choices_validate_before_testing_and_render_results() {
     assert!(!saved.enabled && saved.scheme == ProxyScheme::Http && saved.host == proxy::DEFAULT_HOST && saved.port == proxy::DEFAULT_PORT);
     assert!(saved.username.is_empty() && saved.password.is_empty());
     assert!(!st.make_settings_vm().proxy_enabled);
-    assert_eq!(st.settings_focusable(), vec![SETTINGS_FOCUS_LANGUAGE, SETTINGS_FOCUS_AUTOSTART, SETTINGS_FOCUS_MASK, SETTINGS_FOCUS_PROXY_ENABLE, SETTINGS_FOCUS_UPDATE, SETTINGS_FOCUS_DONE], "collapsed scheme, fields and test leave the Tab order");
+    assert_eq!(st.settings_focusable(), vec![SETTINGS_FOCUS_LANGUAGE, SETTINGS_FOCUS_AUTOSTART, SETTINGS_FOCUS_TRAY, SETTINGS_FOCUS_MASK, SETTINGS_FOCUS_PROXY_ENABLE, SETTINGS_FOCUS_UPDATE, SETTINGS_FOCUS_DONE], "collapsed scheme, fields and test leave the Tab order");
     // Scheme and Test are inert while disabled.
     st.select_proxy_scheme(ProxyScheme::Socks5);
     st.on_proxy_test_clicked();
@@ -8139,7 +8603,7 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         assert!(!st.repaint_full && st.settings_retained && !st.page_backdrop_dirty);
         check(&mut st, "initial neutral");
         let g = settings_layout(1252.0, 920.0, true);
-        for (name, r) in [("language", g.language_select), ("autostart", g.autostart_toggle), ("mask", g.mask_toggle), ("update", g.update_btn), ("done", g.done_btn), ("close", g.close_btn)] {
+        for (name, r) in [("language", g.language_select), ("autostart", g.autostart_toggle), ("tray", g.tray_toggle), ("mask", g.mask_toggle), ("update", g.update_btn), ("done", g.done_btn), ("close", g.close_btn)] {
             st.on_mouse_move(r.cx(), r.cy());
             assert!(!st.repaint_full, "{name}: hover must not request a full-page rebuild");
             assert!(!st.pending_damage.is_empty(), "{name}: hover must damage its own region");
@@ -8458,4 +8922,4 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-}
+    }

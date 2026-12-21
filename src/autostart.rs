@@ -3,7 +3,9 @@
 //! 采用每个用户一份的注册表 `Run` 启动项，不需要管理员权限，也没有后台服务：
 //!
 //! - 启动项：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，值名 [`VALUE_NAME`]，
-//!   类型 `REG_SZ`，数据是带双引号的当前 exe 绝对路径。注册表字符串原生为 UTF-16，
+//!   类型 `REG_SZ`，数据是带双引号的当前 exe 绝对路径，后接登录启动标记 [`LAUNCH_FLAG`]。
+//!   该参数只用于区分「Windows 按启动项拉起」与「用户手动运行 exe」：只有前者才允许
+//!   按偏好直接隐藏到托盘，双击 exe 永远不会带这个参数。注册表字符串原生为 UTF-16，
 //!   所以路径里的空格、中文等非 ASCII 字符都能原样保存。
 //! - 任务管理器「启动」页和「设置 → 应用 → 启动」还会参考
 //!   `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run` 下同名值
@@ -19,7 +21,7 @@
 //!   就把命令改写为当前正在运行的 exe 路径，因此程序被移动目录或新版解压到新位置后，
 //!   运行一次新版即可修复失效的旧路径；若用户曾在任务管理器里停用它，只修路径、不改停用状态。
 
-use std::ffi::c_void;
+use std::ffi::{c_void, OsStr};
 use std::fmt;
 use std::path::Path;
 use std::ptr;
@@ -41,6 +43,20 @@ pub const APPROVED_SUBKEY: &str =
 pub const VALUE_NAME: &str = "ClaudeSwitch";
 /// Microsoft 文档给出的 `Run` 命令长度上限（字符）。
 pub const MAX_RUN_COMMAND_CHARS: usize = 260;
+/// Appended to the `Run` command only. Windows passes it to the process it starts at sign-in;
+/// a double-click or any other manual launch has no arguments and never matches it.
+pub const LAUNCH_FLAG: &str = "--autostart";
+
+/// Whether a process argument list contains the sign-in launch marker. Pure and testable;
+/// callers pass `std::env::args_os().skip(1)` so the executable name is never inspected.
+pub fn args_request_autostart<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let flag = OsStr::new(LAUNCH_FLAG);
+    args.into_iter().any(|arg| arg.as_ref() == flag)
+}
 
 /// 自启动操作失败的原因。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -261,10 +277,18 @@ pub fn command_for_path(path: &Path) -> Result<String, StartupError> {
     Ok(command)
 }
 
-/// 当前进程的 exe 路径对应的 `Run` 命令（带引号、已校验长度）。
+/// 带登录启动标记的完整 `Run` 命令：`"<绝对路径>" --autostart`。总长度同样受
+/// [`MAX_RUN_COMMAND_CHARS`] 限制，因此留给路径本身的额度比不带参数时少 12 个 UTF-16 单元。
+pub fn launch_command_for_path(path: &Path) -> Result<String, StartupError> {
+    let command = format!("{} {LAUNCH_FLAG}", command_for_path(path)?);
+    validate_command(&command)?;
+    Ok(command)
+}
+
+/// 当前进程的 exe 路径对应的 `Run` 命令（带引号、末尾带 [`LAUNCH_FLAG`]、已校验长度）。
 pub fn current_exe_command() -> Result<String, StartupError> {
     let exe = std::env::current_exe().map_err(|e| StartupError::CurrentExe(e.to_string()))?;
-    command_for_path(&exe)
+    launch_command_for_path(&exe)
 }
 
 /// 读取当前真实的自启动状态（不写注册表）。
@@ -297,8 +321,8 @@ pub fn disable() -> Result<(), StartupError> {
     }
 }
 
-/// 图形界面启动时调用：若自启动已登记但命令不是当前 exe，则改写为当前路径。
-/// 未开启自启动时不会偷偷创建启动项。
+/// 图形界面启动时调用：若自启动已登记但命令不是当前 exe 的带标记命令（位置变化，或升级前
+/// 写入的不带 `--autostart` 的旧格式），则改写为当前路径加标记。未开启自启动时不会偷偷创建启动项。
 pub fn sync_current_exe() -> Result<SyncOutcome, StartupError> {
     let command = current_exe_command()?;
     app_entry().sync_command(&command)
@@ -542,13 +566,62 @@ mod tests {
             command_for_path(Path::new(&wide)),
             Err(StartupError::CommandTooLong { .. })
         ));
+
+        // The Run command also has to carry the sign-in marker: " --autostart" is 12
+        // UTF-16 units, so the maximum quoted path shrinks from 260 to 248 units.
+        let flag_units = format!(" {LAUNCH_FLAG}").encode_utf16().count();
+        assert_eq!(flag_units, 12);
+        let launch_exact_name = "a".repeat(MAX_RUN_COMMAND_CHARS - 9 - flag_units);
+        let launch_exact = format!(r"C:\{launch_exact_name}.exe");
+        let launched = launch_command_for_path(Path::new(&launch_exact)).unwrap();
+        assert_eq!(launched.encode_utf16().count(), MAX_RUN_COMMAND_CHARS);
+        let launch_over_name = "a".repeat(MAX_RUN_COMMAND_CHARS - 8 - flag_units);
+        let launch_over = format!(r"C:\{launch_over_name}.exe");
+        // The bare quoted path fits, but the registered command with the marker does not.
+        assert!(command_for_path(Path::new(&launch_over)).is_ok());
+        assert_eq!(
+            launch_command_for_path(Path::new(&launch_over)),
+            Err(StartupError::CommandTooLong {
+                chars: MAX_RUN_COMMAND_CHARS + 1,
+                max: MAX_RUN_COMMAND_CHARS
+            })
+        );
     }
 
     #[test]
-    fn current_exe_command_is_quoted_absolute_and_registrable() {
+    fn launch_command_quotes_the_path_and_appends_the_marker() {
+        let spaced = Path::new(r"C:\Program Files\Claude Switch Pro\ClaudeSwitch.exe");
+        assert_eq!(
+            launch_command_for_path(spaced).unwrap(),
+            r#""C:\Program Files\Claude Switch Pro\ClaudeSwitch.exe" --autostart"#
+        );
+        assert_eq!(
+            launch_command_for_path(Path::new(r"\\?\C:\Tools\ClaudeSwitch.exe")).unwrap(),
+            r#""C:\Tools\ClaudeSwitch.exe" --autostart"#
+        );
+        assert!(launch_command_for_path(Path::new(r"ClaudeSwitch.exe")).is_err());
+    }
+
+    #[test]
+    fn only_the_exact_sign_in_argument_requests_an_autostart_launch() {
+        assert!(args_request_autostart(["ClaudeSwitch.exe", "--autostart"]));
+        assert!(args_request_autostart(["--autostart"]));
+        // Manual double-click passes no arguments at all.
+        assert!(!args_request_autostart(["ClaudeSwitch.exe"]));
+        assert!(!args_request_autostart(std::iter::empty::<&str>()));
+        // Lookalikes are not the marker written into Run.
+        assert!(!args_request_autostart(["ClaudeSwitch.exe", "--autostart=1"]));
+        assert!(!args_request_autostart(["ClaudeSwitch.exe", "autostart"]));
+        assert!(!args_request_autostart(["ClaudeSwitch.exe", "--AUTOSTART"]));
+    }
+
+    #[test]
+    fn current_exe_command_is_quoted_absolute_marked_and_registrable() {
         let exe = std::env::current_exe().unwrap();
-        let expected = command_for_path(&exe).unwrap();
-        assert!(expected.starts_with('"') && expected.ends_with('"'));
+        let bare = command_for_path(&exe).unwrap();
+        let expected = format!("{bare} {LAUNCH_FLAG}");
+        assert!(bare.starts_with('"') && bare.ends_with('"'));
+        assert_eq!(launch_command_for_path(&exe).unwrap(), expected);
         assert_eq!(current_exe_command().unwrap(), expected);
         assert!(expected.encode_utf16().count() <= MAX_RUN_COMMAND_CHARS);
     }
@@ -684,6 +757,27 @@ mod tests {
         assert_eq!(entry.sync_command(&new_cmd).unwrap(), SyncOutcome::Unchanged);
         entry.disable().unwrap();
         assert!(!entry.status().unwrap().registered);
+    }
+
+    #[test]
+    fn sync_upgrades_a_legacy_run_value_without_the_sign_in_marker() {
+        let key = TestKey::new();
+        let entry = key.entry();
+        let path = Path::new(r"C:\Portable Apps\Claude Switch\ClaudeSwitch.exe");
+        let legacy = command_for_path(path).unwrap();
+        let upgraded = launch_command_for_path(path).unwrap();
+        assert_eq!(upgraded, format!("{legacy} {LAUNCH_FLAG}"));
+        entry.enable_command(&legacy).unwrap();
+        assert_eq!(entry.read_run().unwrap().as_deref(), Some(legacy.as_str()));
+
+        // The first launch of the fixed version repairs the old format in place, keeping
+        // the user's enabled state; later launches see the marked value and leave it alone.
+        assert_eq!(entry.sync_command(&upgraded).unwrap(), SyncOutcome::Updated);
+        let after = entry.status().unwrap();
+        assert!(after.enabled && after.registered && !after.approval_present);
+        assert_eq!(after.command.as_deref(), Some(upgraded.as_str()));
+        assert_eq!(entry.sync_command(&upgraded).unwrap(), SyncOutcome::Unchanged);
+        entry.disable().unwrap();
     }
 
     #[test]

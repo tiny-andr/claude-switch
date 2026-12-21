@@ -112,6 +112,10 @@ pub const HERO_MUTED: u32 = argb(150, 0xFFFFFDF8);
 
 pub const ACCENT_SOFT: u32 = argb(36, 0xFF9B5B32);
 pub const FOCUS_RING: u32 = argb(62, 0xFF9B5B32);
+/// A subordinate switch whose prerequisite is off keeps its stored knob position but drops
+/// the accent entirely: neutral warm-grey tracks for the on and off states.
+pub const TOGGLE_DISABLED_ON: u32 = mix(MUTED, SURFACE_WARM, 130);
+pub const TOGGLE_DISABLED_OFF: u32 = mix(MUTED, SURFACE_WARM, 55);
 pub const WARM_HOVER: u32 = 0xFFE9D7BE;
 pub const WARM_ACTIVE: u32 = 0xFFE0CBAE;
 pub const PANEL_SHADOW: u32 = argb(30, 0xFF201914);

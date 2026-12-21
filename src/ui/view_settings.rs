@@ -25,8 +25,20 @@ fn shadow(c: &mut Canvas, p: Rect, radius: f32, layers: usize) {
 
 /// Pill switch. `on` selects the semantic palette; `t` (0..=1) is the directly drawn knob
 /// travel and track-colour blend. At rest `t` equals `on`, producing the settled pixels.
-fn paint_toggle(c: &mut Canvas, r: Rect, on: bool, hover: bool, pressed: bool, focused: bool, t: f32) {
+/// A disabled switch (`enabled == false`) ignores hover, press, focus and any tween: it keeps
+/// the stored choice readable through knob position but uses neutral warm-grey tracks and
+/// never shows the accent or a focus ring.
+#[allow(clippy::too_many_arguments)]
+fn paint_toggle(c: &mut Canvas, r: Rect, on: bool, enabled: bool, hover: bool, pressed: bool, focused: bool, t: f32) {
     let radius = r.h / 2.0;
+    let knob_r = (r.h - 6.0) / 2.0;
+    if !enabled {
+        let track = if on { TOGGLE_DISABLED_ON } else { TOGGLE_DISABLED_OFF };
+        c.fill_round_rect(r, radius, track);
+        let knob_x = if on { r.right() - 3.0 - knob_r } else { r.x + 3.0 + knob_r };
+        c.fill_circle(knob_x, r.cy(), knob_r, SURFACE);
+        return;
+    }
     let t = if t.is_finite() { t.clamp(0.0, 1.0) } else if on { 1.0 } else { 0.0 };
     let on_col = if pressed { ACCENT_ACTIVE } else if hover { ACCENT_HOVER } else { ACCENT };
     let off_col = if hover || pressed {
@@ -43,7 +55,6 @@ fn paint_toggle(c: &mut Canvas, r: Rect, on: bool, hover: bool, pressed: bool, f
         mix(on_col, off_col, (t * 255.0).round() as u8)
     };
     c.fill_round_rect(r, radius, track);
-    let knob_r = (r.h - 6.0) / 2.0;
     let x_off = r.x + 3.0 + knob_r;
     let x_on = r.right() - 3.0 - knob_r;
     let knob_x = motion::lerp(x_off, x_on, t);
@@ -53,9 +64,16 @@ fn paint_toggle(c: &mut Canvas, r: Rect, on: bool, hover: bool, pressed: bool, f
     }
 }
 
-fn row_label(c: &mut Canvas, row: Rect, title: &str, desc: &str) {
-    c.text(title, Rect::new(row.x + 16.0, row.y + 8.0, row.w - 180.0, 19.0), body(14.0, Weight::Medium), FG, HAlign::Left, VAlign::Middle);
-    c.text_ellipsis(desc, Rect::new(row.x + 16.0, row.y + 27.0, row.w - 180.0, 16.0), body(11.5, Weight::Regular), MUTED, HAlign::Left, VAlign::Middle);
+fn row_label(c: &mut Canvas, row: Rect, title: &str, desc: &str, enabled: bool, under: u32) {
+    // Disabled rows drop both lines below the enabled secondary ink into the warmed group
+    // surface, so the greyed state reads as inactive even before comparing the switch.
+    let (title_col, desc_col) = if enabled {
+        (FG, MUTED)
+    } else {
+        (mix(MUTED, under, 190), mix(MUTED, under, 140))
+    };
+    c.text(title, Rect::new(row.x + 16.0, row.y + 8.0, row.w - 180.0, 19.0), body(14.0, Weight::Medium), title_col, HAlign::Left, VAlign::Middle);
+    c.text_ellipsis(desc, Rect::new(row.x + 16.0, row.y + 27.0, row.w - 180.0, 16.0), body(11.5, Weight::Regular), desc_col, HAlign::Left, VAlign::Middle);
 }
 
 /// Complete Settings overlay (scrim + dialog), for standalone callers and tests.
@@ -67,7 +85,7 @@ pub fn paint_settings(c: &mut Canvas, vm: &SettingsVm, g: &SettingsGeometry, wid
 /// Dialog pixels only, without the full-window scrim. The controller composites this above
 /// its cached dimmed page and repaints only damaged control regions while the pointer moves.
 pub fn paint_settings_surface(c: &mut Canvas, vm: &SettingsVm, g: &SettingsGeometry) {
-    let fx = SettingsFx::settled(vm.autostart_on, vm.mask_keys, vm.proxy_enabled);
+    let fx = SettingsFx::settled(vm.autostart_on, vm.minimize_to_tray, vm.mask_keys, vm.proxy_enabled);
     paint_settings_surface_with_fx(c, vm, g, &fx);
 }
 
@@ -94,14 +112,23 @@ pub fn paint_settings_surface_with_fx(c: &mut Canvas, vm: &SettingsVm, g: &Setti
     let group_bg = mix(SURFACE_WARM, SURFACE, 92);
     c.fill_round_rect(g.group, 16.0, group_bg);
     c.stroke_round_rect(g.group, 16.0, BORDER_SOFT, 1.0);
-    for i in 1..3 {
+    for i in 1..g.rows.len() {
         let r = g.rows[i];
         c.fill_rect(Rect::new(r.x + 16.0, r.y - 0.5, r.w - 32.0, 1.0), BORDER_SOFT);
     }
 
-    row_label(c, g.rows[0], t("settings.language"), t("settings.language_desc"));
-    row_label(c, g.rows[1], t("settings.autostart"), t("settings.autostart_desc"));
-    row_label(c, g.rows[2], t("settings.mask_keys"), t("settings.mask_keys_desc"));
+    row_label(c, g.rows[0], t("settings.language"), t("settings.language_desc"), true, group_bg);
+    row_label(c, g.rows[1], t("settings.autostart"), t("settings.autostart_desc"), true, group_bg);
+    // Directly beneath its prerequisite. With autostart off the tray row stays visible but
+    // greyed, explains why, ignores the pointer and leaves the Tab order.
+    let tray_enabled = vm.autostart_on;
+    let tray_desc = if tray_enabled {
+        t("settings.minimize_to_tray_desc")
+    } else {
+        t("settings.minimize_to_tray_disabled")
+    };
+    row_label(c, g.rows[2], t("settings.minimize_to_tray"), tray_desc, tray_enabled, group_bg);
+    row_label(c, g.rows[3], t("settings.mask_keys"), t("settings.mask_keys_desc"), true, group_bg);
 
     // Language select: same warm outlined vocabulary as editor selects.
     let lr = g.language_select;
@@ -115,8 +142,15 @@ pub fn paint_settings_surface_with_fx(c: &mut Canvas, vm: &SettingsVm, g: &Setti
     icons::draw(c, Icon::ChevronDown, Rect::new(lr.right() - 28.0, lr.cy() - 8.0, 16.0, 16.0), MUTED, 1.7);
     if lf { draw_focus_ring(c, lr, 12.0, argb(140, ACCENT)); }
 
-    paint_toggle(c, g.autostart_toggle, vm.autostart_on, vm.hover == Some(Hit::SettingsAutostart), vm.pressed == Some(Hit::SettingsAutostart), focus == Some(SETTINGS_FOCUS_AUTOSTART), fx.autostart);
-    paint_toggle(c, g.mask_toggle, vm.mask_keys, vm.hover == Some(Hit::SettingsMask), vm.pressed == Some(Hit::SettingsMask), focus == Some(SETTINGS_FOCUS_MASK), fx.mask);
+    paint_toggle(c, g.autostart_toggle, vm.autostart_on, true, vm.hover == Some(Hit::SettingsAutostart), vm.pressed == Some(Hit::SettingsAutostart), focus == Some(SETTINGS_FOCUS_AUTOSTART), fx.autostart);
+    paint_toggle(
+        c, g.tray_toggle, vm.minimize_to_tray, tray_enabled,
+        tray_enabled && vm.hover == Some(Hit::SettingsTray),
+        tray_enabled && vm.pressed == Some(Hit::SettingsTray),
+        tray_enabled && focus == Some(SETTINGS_FOCUS_TRAY),
+        fx.tray,
+    );
+    paint_toggle(c, g.mask_toggle, vm.mask_keys, true, vm.hover == Some(Hit::SettingsMask), vm.pressed == Some(Hit::SettingsMask), focus == Some(SETTINGS_FOCUS_MASK), fx.mask);
 
     paint_proxy_card(c, vm, g, group_bg, fx.proxy);
 
@@ -211,7 +245,7 @@ fn paint_proxy_card(c: &mut Canvas, vm: &SettingsVm, g: &SettingsGeometry, group
     let text_w = (card.w - 32.0 - 56.0).max(80.0);
     c.text(t("settings.proxy.title"), Rect::new(px, card.y + 8.0, text_w, 19.0), body(14.0, Weight::Medium), FG, HAlign::Left, VAlign::Middle);
     c.text_ellipsis(t("settings.proxy.desc"), Rect::new(px, card.y + 27.0, text_w, 16.0), body(11.5, Weight::Regular), MUTED, HAlign::Left, VAlign::Middle);
-    paint_toggle(c, g.proxy_toggle, enabled, vm.hover == Some(Hit::SettingsProxyToggle), vm.pressed == Some(Hit::SettingsProxyToggle), focus == Some(SETTINGS_FOCUS_PROXY_ENABLE), toggle_t);
+    paint_toggle(c, g.proxy_toggle, enabled, true, vm.hover == Some(Hit::SettingsProxyToggle), vm.pressed == Some(Hit::SettingsProxyToggle), focus == Some(SETTINGS_FOCUS_PROXY_ENABLE), toggle_t);
     // Collapsed: only the header row and its switch exist. No divider, scheme selector,
     // fields, test button or stale result is drawn below it.
     if !g.proxy_expanded {

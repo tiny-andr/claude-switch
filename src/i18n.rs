@@ -356,6 +356,11 @@ pub const TABLE_EN: &[(&str, &str)] = &[
     ("settings.language_desc", "Interface display language"),
     ("settings.autostart", "Launch at sign-in"),
     ("settings.autostart_desc", "Start automatically for this Windows user"),
+    ("settings.minimize_to_tray", "Minimize to tray on start"),
+    ("settings.minimize_to_tray_desc", "At sign-in, stay in the tray without opening a window"),
+    ("settings.minimize_to_tray_disabled", "Turn on Launch at sign-in above to use this"),
+    ("tray.open", "Open ClaudeSwitch"),
+    ("tray.exit", "Exit"),
     ("settings.mask_keys", "Mask keys"),
     ("settings.mask_keys_desc", "Hide keys on screen; Copy still copies the full value"),
     ("settings.proxy.title", "Use proxy"),
@@ -839,6 +844,11 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
     ("settings.language_desc", "界面显示语言"),
     ("settings.autostart", "登录时自动启动"),
     ("settings.autostart_desc", "登录 Windows 后自动启动本程序"),
+    ("settings.minimize_to_tray", "启动时候立刻缩小到托盘"),
+    ("settings.minimize_to_tray_desc", "随系统登录自启时直接在托盘运行，不弹出主窗口"),
+    ("settings.minimize_to_tray_disabled", "先开启上方的「登录时自动启动」"),
+    ("tray.open", "打开主界面"),
+    ("tray.exit", "退出"),
     ("settings.mask_keys", "隐藏密钥"),
     ("settings.mask_keys_desc", "在界面上打码；复制仍取得完整内容"),
     ("settings.proxy.title", "使用代理"),
@@ -1294,6 +1304,12 @@ fn default_mask_keys() -> bool {
     true
 }
 
+/// Opt-out default: a new or upgraded installation starts hidden in the tray. The option is
+/// only honoured while autostart is actually enabled in the registry.
+fn default_minimize_to_tray() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize)]
 struct PrefsFile {
     language: String,
@@ -1304,6 +1320,10 @@ struct PrefsFile {
     /// a mirror of registry state: the registry remains the only source of the current toggle.
     #[serde(default)]
     autostart_default_applied: bool,
+    /// User's choice for the subordinate "minimize to tray on start" switch. Missing in older
+    /// files means the default-on value. Greyed out (and ignored at startup) while autostart is off.
+    #[serde(default = "default_minimize_to_tray")]
+    minimize_to_tray: bool,
 }
 
 /// Non-secret GUI preferences persisted next to the vault.
@@ -1311,6 +1331,7 @@ struct PrefsFile {
 pub struct UiPrefs {
     pub mask_keys: bool,
     pub autostart_default_applied: bool,
+    pub minimize_to_tray: bool,
 }
 
 impl Default for UiPrefs {
@@ -1318,6 +1339,7 @@ impl Default for UiPrefs {
         Self {
             mask_keys: true,
             autostart_default_applied: false,
+            minimize_to_tray: true,
         }
     }
 }
@@ -1328,6 +1350,7 @@ impl UiPrefs {
             .map(|p| Self {
                 mask_keys: p.mask_keys,
                 autostart_default_applied: p.autostart_default_applied,
+                minimize_to_tray: p.minimize_to_tray,
             })
             .unwrap_or_default()
     }
@@ -1340,7 +1363,7 @@ impl UiPrefs {
     }
 }
 
-/// Atomically persist language plus the two GUI preferences. Unknown future fields are
+/// Atomically persist language plus the three GUI preferences. Unknown future fields are
 /// intentionally not preserved (the file has always been owned by this application).
 pub fn save_prefs(path: &Path, lang: Lang, prefs: &UiPrefs) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -1352,6 +1375,7 @@ pub fn save_prefs(path: &Path, lang: Lang, prefs: &UiPrefs) -> Result<(), String
         language: lang.code().to_string(),
         mask_keys: prefs.mask_keys,
         autostart_default_applied: prefs.autostart_default_applied,
+        minimize_to_tray: prefs.minimize_to_tray,
     })
     .map_err(|e| format!("serialize prefs: {e}"))?;
     let tmp = path.with_extension("json.tmp");
@@ -1403,6 +1427,7 @@ pub fn save_prefs_file(path: &Path, lang: Lang) -> Result<(), String> {
         language: lang.code().to_string(),
         mask_keys: true,
         autostart_default_applied: false,
+        minimize_to_tray: true,
     })
     .map_err(|e| format!("serialize prefs: {e}"))?;
     let tmp = path.with_extension("json.tmp");
@@ -2056,6 +2081,27 @@ mod tests {
     }
 
     #[test]
+    fn settings_tray_description_and_disabled_reason_fit_the_row_label_column() {
+        // Settings row at its narrowest fixed dialog width: 560 panel - 2×24 padding - 180
+        // reserved for the inline controls. `row_label` ellipsizes at this width, and the
+        // tray hint must never lose the word "sign-in" to an ellipsis.
+        const AVAILABLE: f32 = 560.0 - 48.0 - 180.0;
+        for lang in Lang::ALL {
+            for key in [
+                "settings.minimize_to_tray_desc",
+                "settings.minimize_to_tray_disabled",
+            ] {
+                let copy = t_for(lang, key);
+                let width = estimate_text_width(copy, 11.5);
+                assert!(
+                    width <= AVAILABLE - 8.0,
+                    "{lang:?} {key}: estimated {width:.1}px leaves no comfortable margin in {AVAILABLE}px: {copy}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn language_menu_items_match_hit_test_and_stay_in_window() {
         for lang in Lang::ALL {
             for width in [1000.0f32, 1280.0, 1920.0] {
@@ -2143,16 +2189,19 @@ mod tests {
         let p = UiPrefs::from_json(legacy);
         assert!(p.mask_keys, "older prefs without the field must mask keys");
         assert!(!p.autostart_default_applied);
-        assert!(UiPrefs::from_json("{broken").mask_keys);
+        assert!(p.minimize_to_tray, "older prefs without the tray field adopt the default-on choice");
+        assert!(UiPrefs::from_json("{broken").minimize_to_tray);
         let dir = std::env::temp_dir().join(format!("claude-switch-ui-prefs-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("prefs.json");
-        let chosen = UiPrefs { mask_keys: false, autostart_default_applied: true };
+        let chosen = UiPrefs { mask_keys: false, autostart_default_applied: true, minimize_to_tray: false };
         save_prefs(&path, Lang::ZhCn, &chosen).unwrap();
         assert_eq!(UiPrefs::load(&path), chosen);
         assert_eq!(load_prefs_file(&path), Some(Lang::ZhCn));
         let disk = fs::read_to_string(&path).unwrap();
         assert!(!disk.contains("registered") && !disk.contains("enabled"), "prefs must not mirror live registry state");
+        // The key name is part of the on-disk preference file.
+        assert!(disk.contains(r#""minimize_to_tray":false"#), "{disk}");
         let _ = fs::remove_dir_all(&dir);
     }
 
