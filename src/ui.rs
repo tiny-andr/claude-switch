@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 use crate::clipboard;
 use claude_switch::autostart;
 use claude_switch::i18n::{self, t, tf, tnf, Lang};
-use claude_switch::instance::{MAIN_WINDOW_CLASS, WM_RESTORE_FROM_TRAY};
+use claude_switch::instance::{MAIN_WINDOW_CLASS, WM_EXIT_FOR_UPDATE, WM_RESTORE_FROM_TRAY};
 use claude_switch::guard;
 use claude_switch::inject::{InjectorField, InjectorInspection, InjectorValue};
 use claude_switch::model::{
@@ -318,7 +318,7 @@ enum UpdateJobKind {
 
 enum UpgradeEvent {
     Checked(claude_switch::upgrade::CheckResult),
-    Staged(Result<claude_switch::upgrade::StagedUpdate, claude_switch::upgrade::UpgradeError>),
+    Staged(Result<claude_switch::upgrade::StagedInstaller, claude_switch::upgrade::UpgradeError>),
 }
 
 struct UpdateInFlight {
@@ -371,12 +371,22 @@ struct ApplyWorkerDone {
     service: Option<AppService>,
 }
 
+/// Where an apply was started. Window applies keep their main-UI progress/success/failure
+/// feedback; tray applies additionally report the outcome through a native tray notification
+/// and never pop a hidden main-window error dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApplyOrigin {
+    Window,
+    Tray,
+}
+
 /// 一次正在后台执行、或在等待进度动画收尾的应用操作。
 struct ApplyInFlight {
     #[allow(dead_code)]
     provider_id: u64,
     #[allow(dead_code)]
     model: String,
+    origin: ApplyOrigin,
     started: Instant,
     last_tick: Instant,
     /// 已展示的平滑进度 0..=1。
@@ -656,9 +666,15 @@ struct UiState {
     /// Notification-area icon. Installed once at startup for the whole process lifetime;
     /// restoring or closing the window never removes it.
     tray: Option<tray::TrayIcon>,
-    /// Set only by the tray's Exit command or a Windows session ending. Until then WM_CLOSE
-    /// hides to the tray instead of destroying the window.
+    /// Set only by the tray's Exit command, an installer's graceful-exit request, or a Windows
+    /// session ending. Until then WM_CLOSE hides to the tray instead of destroying the window.
     exit_requested: bool,
+    /// True between an installer/self-upgrade exit request and the moment in-flight safe
+    /// writers finish. While set, normal close requests may hide but the real close waits.
+    exit_pending: bool,
+    /// The in-flight manual update check was started from the tray and needs a native
+    /// notification when it reports; window-initiated checks keep their Settings feedback.
+    update_from_tray: bool,
     settings_open: bool,
     settings_focus: usize,
     /// Focus-visible modality for Settings' self-drawn controls. Keyboard traversal and native
@@ -1111,6 +1127,8 @@ impl UiState {
             minimize_to_tray: true,
             tray: None,
             exit_requested: false,
+            exit_pending: false,
+            update_from_tray: false,
             settings_open: false,
             settings_focus: SETTINGS_FOCUS_LANGUAGE,
             settings_focus_visible: true,
@@ -2060,7 +2078,7 @@ impl UiState {
                 })
             })) {
                 Ok(r) => r,
-                Err(_) => Err(claude_switch::upgrade::UpgradeError::Archive("panic")),
+                Err(_) => Err(claude_switch::upgrade::UpgradeError::InvalidAsset("panic")),
             };
             if let Ok(mut g) = s2.lock() { *g = Some(UpgradeEvent::Staged(outcome)); }
         });
@@ -2091,6 +2109,10 @@ impl UiState {
 
     fn finish_update_check(&mut self, res: claude_switch::upgrade::CheckResult, manual: bool) {
         use claude_switch::upgrade::UpgradeStatus;
+        let tray_feedback = manual && self.update_from_tray;
+        if tray_feedback {
+            self.update_from_tray = false;
+        }
         if !manual {
             if let Some(info) = res.available() {
                 if self.skipped_update_version.as_deref() == Some(info.version.as_str()) {
@@ -2113,6 +2135,11 @@ impl UiState {
             self.update_result = Some(res);
             self.update_hide_failure = false;
             self.update_notice = None;
+            if tray_feedback {
+                if let Some(result) = self.update_result.clone() {
+                    self.report_tray_update_result(&result);
+                }
+            }
         }
     }
 
@@ -2127,7 +2154,7 @@ impl UiState {
             E::Http(code) => tf("settings.update.download.http", &[("status", &code.to_string())]),
             E::HashMismatch => t("settings.update.download.corrupt").to_string(),
             E::SizeMismatch | E::TooLarge => t("settings.update.download.size").to_string(),
-            E::InvalidAsset(_) | E::Archive(_) => t("settings.update.download.invalid").to_string(),
+            E::InvalidAsset(_) => t("settings.update.download.invalid").to_string(),
             E::Io => t("settings.update.download.io").to_string(),
         }
     }
@@ -2172,9 +2199,10 @@ impl UiState {
                 self.update_notice = Some((t("settings.update.restarting").to_string(), Tone::Info));
                 match claude_switch::upgrade::launch_staged_installer(&staged) {
                     Ok(()) => {
-                        // The verified helper waits for this PID and relaunches the new GUI.
-                        self.tray.take();
-                        std::process::exit(0);
+                        // The verified installer waits for this exact PID, then replaces the
+                        // installed copy and relaunches it. Close this instance normally so
+                        // in-flight safe writers can finish and the tray icon is removed.
+                        self.request_graceful_exit();
                     }
                     Err(err) => {
                         self.update_notice = None;
@@ -4265,6 +4293,7 @@ impl UiState {
             self.invalidate();
         }
         self.stop_tools_timer_if_idle();
+        self.try_finish_graceful_exit();
     }
 
     fn tools_update_unknown_detail(reason: claude_tools::ReleaseFailure) -> String {
@@ -5454,17 +5483,198 @@ impl UiState {
         }
     }
 
+    /// Native tray notification; a no-op when the shell rejected the icon (the window then
+    /// stays visible and carries its own feedback). Bodies never contain keys or config text.
+    fn tray_notify(&self, kind: tray::TrayNoticeKind, body: &str) -> bool {
+        self.tray
+            .as_ref()
+            .is_some_and(|icon| icon.notify(&t("app.title"), body, kind))
+    }
+
+    /// Build the right-click menu from the vault plus a fresh read-only inspection of Claude
+    /// Code's real settings file, so a hand edit made outside this app never leaves a stale
+    /// check mark. Only visible providers appear; the internal legacy snapshot is excluded.
+    fn tray_menu_model(&mut self) -> tray::TrayMenuModel {
+        self.insp = self.service.inspect_claude();
+        let visible = visible_providers(self.service.providers());
+        let active_id = current_provider_id(
+            &self.insp,
+            &visible,
+            self.service.last_record().map(|r| r.provider_id),
+        );
+        let detected_model = self
+            .insp
+            .detected
+            .as_ref()
+            .and_then(|d| d.primary_model.as_deref())
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string);
+        let providers = visible
+            .iter()
+            .map(|p| {
+                let current = active_id == Some(p.id);
+                let current_model = if current {
+                    detected_model
+                        .as_deref()
+                        .filter(|m| p.models.iter().any(|candidate| candidate == m))
+                        .map(str::to_string)
+                } else {
+                    None
+                };
+                tray::TrayProvider {
+                    id: p.id,
+                    name: p.name.clone(),
+                    models: p.models.clone(),
+                    current,
+                    current_model,
+                }
+            })
+            .collect();
+        let update_busy = self.update_in_flight.is_some();
+        tray::TrayMenuModel {
+            providers,
+            no_providers_label: t("tray.no_providers").to_string(),
+            no_models_label: t("tray.no_models").to_string(),
+            update_label: if update_busy { t("tray.checking_update") } else { t("settings.check_updates") }.to_string(),
+            update_enabled: !update_busy && !self.exit_requested && !self.exit_pending,
+            open_label: t("tray.open").to_string(),
+            tools_label: t("tray.tools").to_string(),
+            exit_label: t("tray.exit").to_string(),
+        }
+    }
+
+    /// One click on a provider submenu model. The menu only names a saved target: the actual
+    /// write still goes through the shared `AppService::apply` worker with its session guard,
+    /// pending log, atomic replace and history. Busy or invalid targets leave disk untouched.
+    fn on_tray_apply(&mut self, provider_id: u64, model: String) {
+        if self.exit_requested || self.exit_pending {
+            return;
+        }
+        if self.applying() || self.tools_install.is_some() || self.transfer_busy() {
+            self.tray_notify(tray::TrayNoticeKind::Warning, t("tray.busy"));
+            return;
+        }
+        let Some(provider) = self.service.provider(provider_id).cloned() else {
+            self.tray_notify(tray::TrayNoticeKind::Warning, t("tray.apply.missing"));
+            return;
+        };
+        if !provider.models.iter().any(|candidate| candidate == &model) {
+            self.tray_notify(tray::TrayNoticeKind::Warning, t("tray.apply.missing"));
+            return;
+        }
+        self.hover = None;
+        self.pressed = None;
+        self.begin_apply(provider_id, model, ApplyOrigin::Tray);
+    }
+
+    /// Tray "Check for updates": a manual static-manifest check, reported by a native
+    /// notification. An available release also reveals the window's Settings dialog where the
+    /// existing second-click "Download & install" flow remains the only way to start an update.
+    fn on_tray_check_update(&mut self) {
+        if self.exit_requested || self.exit_pending {
+            return;
+        }
+        if self.update_in_flight.is_some() {
+            self.tray_notify(tray::TrayNoticeKind::Info, t("tray.update_busy"));
+            return;
+        }
+        self.update_from_tray = true;
+        self.begin_update_check(true);
+        if self.update_in_flight.is_none() {
+            // Spawning the worker failed synchronously; begin_update_check already recorded
+            // the failure as the current result, so report it through the same tray path.
+            self.update_from_tray = false;
+            if let Some(result) = self.update_result.clone() {
+                self.report_tray_update_result(&result);
+            }
+        }
+    }
+
+    fn update_check_summary(&self, result: &claude_switch::upgrade::CheckResult) -> String {
+        use claude_switch::upgrade::UpgradeStatus;
+        match &result.status {
+            UpgradeStatus::Available(info) => {
+                tf("settings.update.auto_notice", &[("version", &info.version)])
+            }
+            UpgradeStatus::NotInstallable { latest, .. } => {
+                tf("settings.update.not_installable", &[("version", latest)])
+            }
+            UpgradeStatus::UpToDate { .. } => {
+                tf("settings.update.current", &[("version", result.current_version)])
+            }
+            UpgradeStatus::Cancelled => t("settings.update.cancelled").to_string(),
+            UpgradeStatus::Timeout => t("settings.update.timeout").to_string(),
+            UpgradeStatus::Network => t("settings.update.network").to_string(),
+            UpgradeStatus::ProxyAuth => t("settings.update.proxy_auth").to_string(),
+            UpgradeStatus::ProxyInvalid => t("settings.update.proxy_invalid").to_string(),
+            UpgradeStatus::Http(code) => tf("settings.update.http", &[("status", &code.to_string())]),
+            UpgradeStatus::TooLarge => t("settings.update.too_large").to_string(),
+            UpgradeStatus::InvalidManifest(_) | UpgradeStatus::InvalidInput => t("settings.update.invalid").to_string(),
+        }
+    }
+
+    fn report_tray_update_result(&mut self, result: &claude_switch::upgrade::CheckResult) {
+        use claude_switch::upgrade::UpgradeStatus;
+        let text = self.update_check_summary(result);
+        let kind = match result.status {
+            UpgradeStatus::Available(_) | UpgradeStatus::UpToDate { .. } => tray::TrayNoticeKind::Info,
+            _ => tray::TrayNoticeKind::Warning,
+        };
+        if self.exit_requested || self.exit_pending {
+            return;
+        }
+        if self.tray.is_some() {
+            self.tray_notify(kind, &text);
+        }
+        if matches!(result.status, UpgradeStatus::Available(_)) {
+            self.restore_from_tray();
+            if self.page == PAGE_MAIN && !self.settings_open {
+                // open_settings itself refuses while applying or while another modal is up;
+                // in those cases the notification still tells the user where to upgrade.
+                self.open_settings();
+            }
+        }
+    }
+
+    /// Tray "Open Tools panel": reveal the window and open the same Tools overlay as the
+    /// in-window button. Closing a plain Settings dialog is safe (it commits proxy edits).
+    /// An open provider editor is never discarded silently; it stays visible with a hint.
+    fn show_tools_from_tray(&mut self) {
+        if self.exit_requested || self.exit_pending {
+            return;
+        }
+        self.restore_from_tray();
+        if self.tools_open {
+            return;
+        }
+        if self.page == PAGE_EDIT {
+            self.toast_now(Tone::Info, t("tray.tools.edit_busy"));
+            return;
+        }
+        if self.settings_open {
+            self.close_settings();
+        }
+        if self.page == PAGE_MAIN && !self.tools_open {
+            self.open_tools();
+        }
+    }
+
     /// Notification-area callback: left/keyboard select restores or fronts the window, right
-    /// click opens the native Open / Exit menu at the cursor.
+    /// click opens the dynamic provider/action menu at the cursor.
     fn on_tray_callback(&mut self, wparam: WPARAM, lparam: LPARAM) {
-        if self.exit_requested || self.tray.is_none() {
+        if self.exit_requested || self.exit_pending || self.tray.is_none() {
             return;
         }
         match tray::tray_event(tray::WM_TRAY_CALLBACK, wparam, lparam) {
             Some(tray::TrayEvent::Activate) => self.restore_from_tray(),
             Some(tray::TrayEvent::ContextMenu) => {
-                match tray::show_context_menu(self.hwnd, t("tray.open"), t("tray.exit")) {
+                let model = self.tray_menu_model();
+                match tray::show_context_menu(self.hwnd, &model) {
+                    Some(tray::TrayMenuAction::Apply { provider_id, model }) => self.on_tray_apply(provider_id, model),
+                    Some(tray::TrayMenuAction::CheckUpdate) => self.on_tray_check_update(),
                     Some(tray::TrayMenuAction::Open) => self.restore_from_tray(),
+                    Some(tray::TrayMenuAction::OpenTools) => self.show_tools_from_tray(),
                     Some(tray::TrayMenuAction::Exit) => self.exit_from_tray(),
                     None => {}
                 }
@@ -5481,6 +5691,44 @@ impl UiState {
             return;
         }
         self.exit_requested = true;
+        self.tray.take();
+        if !self.hwnd.is_null() {
+            unsafe {
+                PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+    }
+
+    /// Graceful exit requested by the installer or by our own verified self-upgrade. Stop
+    /// background update network work immediately; wait for configuration/vault writers to
+    /// finish instead of terminating in the middle of a guarded write. Once they finish the
+    /// tray icon is removed and the normal WM_CLOSE path ends the process.
+    fn request_graceful_exit(&mut self) {
+        if self.exit_requested {
+            self.try_finish_graceful_exit();
+            return;
+        }
+        self.exit_requested = true;
+        self.exit_pending = true;
+        self.update_from_tray = false;
+        if let Some(inf) = self.update_in_flight.take() {
+            inf.cancel.store(true, Ordering::SeqCst);
+            if !self.hwnd.is_null() {
+                unsafe { KillTimer(self.hwnd, TIMER_UPDATE_ID); }
+            }
+        }
+        self.try_finish_graceful_exit();
+    }
+
+    fn exit_waiting_for_writer(&self) -> bool {
+        self.applying() || self.tools_install.is_some() || self.transfer_busy()
+    }
+
+    fn try_finish_graceful_exit(&mut self) {
+        if !self.exit_pending || !self.exit_requested || self.exit_waiting_for_writer() {
+            return;
+        }
+        self.exit_pending = false;
         self.tray.take();
         if !self.hwnd.is_null() {
             unsafe {
@@ -7406,6 +7654,16 @@ impl UiState {
             return;
         };
 
+        self.begin_apply(pid, model, ApplyOrigin::Window);
+    }
+
+    /// Shared background apply for both the window button and tray model clicks. The worker
+    /// reloads the same encrypted vault and settings paths and calls `AppService::apply`;
+    /// callers guarantee no other writer is in flight while it runs.
+    fn begin_apply(&mut self, pid: u64, model: String, origin: ApplyOrigin) {
+        if self.apply_in_flight.is_some() {
+            return;
+        }
         // 真实应用包含两次可能耗时数秒的会话探测与原子写入：放到独立线程，UI 线程
         // 才能以约 60fps 驱动按钮里的进度条/流光，并在这段时间及时响应重绘与最小化。
         // 后台实例使用同一 settings/vault 路径；操作期间 UI 已禁用其他写入口，不会并发写库。
@@ -7460,6 +7718,7 @@ impl UiState {
                 self.apply_in_flight = Some(ApplyInFlight {
                     provider_id: pid,
                     model,
+                    origin,
                     started: now,
                     last_tick: now,
                     shown: 0.0,
@@ -7476,10 +7735,15 @@ impl UiState {
                 self.invalidate();
             }
             Err(e) => {
-                self.show_error_modal(
-                    apply_failed_title(),
-                    &tf("err.apply_spawn_failed", &[("e", &e.to_string())]),
-                );
+                let reason = tf("err.apply_spawn_failed", &[("e", &e.to_string())]);
+                if origin == ApplyOrigin::Tray {
+                    self.tray_notify(
+                        tray::TrayNoticeKind::Error,
+                        &tf("tray.apply.failed", &[("reason", &reason)]),
+                    );
+                } else {
+                    self.show_error_modal(apply_failed_title(), &reason);
+                }
             }
         }
     }
@@ -7566,7 +7830,27 @@ impl UiState {
                 Some(Err(err)) => err,
                 _ => ApplyError::other(t("err.apply_failed_generic")),
             };
+            if run.origin == ApplyOrigin::Tray {
+                // A tray click must report back even while the main window is hidden: use a
+                // native notification instead of a modal the user cannot see. `insp` above is
+                // already refreshed from disk, so any check marks stay truthful.
+                let reason = apply_failure_copy(&err).1;
+                let body = tf(
+                    "tray.apply.failed_target",
+                    &[("model", &run.model), ("reason", &reason)],
+                );
+                self.apply_success_until = None;
+                self.hover = None;
+                self.pressed = None;
+                self.tray_notify(tray::TrayNoticeKind::Error, &body);
+                self.compute_geometries();
+                self.update_anim_timer();
+                self.invalidate();
+                self.try_finish_graceful_exit();
+                return;
+            }
             self.complete_apply_failure(&err);
+            self.try_finish_graceful_exit();
             return;
         }
 
@@ -7580,8 +7864,20 @@ impl UiState {
             && shown >= 1.0
             && elapsed >= Duration::from_millis(APPLY_MIN_PROGRESS_MS)
         {
-            let _run = self.apply_in_flight.take();
+            let run = self.apply_in_flight.take().unwrap();
+            if run.origin == ApplyOrigin::Tray {
+                let already = matches!(run.finished.as_ref(), Some(Ok(outcome)) if outcome.already_active);
+                let provider_name = self
+                    .service
+                    .provider(run.provider_id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default();
+                let key = if already { "tray.apply.already" } else { "tray.apply.success" };
+                let body = tf(key, &[("provider", &provider_name), ("model", &run.model)]);
+                self.tray_notify(tray::TrayNoticeKind::Info, &body);
+            }
             self.complete_apply_success(now);
+            self.try_finish_graceful_exit();
             return;
         }
 
@@ -9856,6 +10152,12 @@ unsafe extern "system" fn wnd_proc(
             state.restore_from_tray();
             0
         }
+        WM_EXIT_FOR_UPDATE => {
+            // The installer (or our own verified self-upgrade) asks the tray-resident app to
+            // leave without force-killing it. Finish guarded writes first, then close normally.
+            state.request_graceful_exit();
+            0
+        }
         WM_MOUSEMOVE => {
             let (x, y) = state.logical_pos(lparam);
             state.on_mouse_move(x, y);
@@ -10934,6 +11236,7 @@ mod tests {
         let make_run = |finished: Option<Result<ApplyOutcome, ApplyError>>, shown: f32| ApplyInFlight {
             provider_id: pid,
             model: "fake-model-a".into(),
+            origin: ApplyOrigin::Window,
             started: Instant::now() - Duration::from_secs(2),
             last_tick: Instant::now() - Duration::from_millis(16),
             shown,
@@ -13625,10 +13928,10 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
                 notes: "Faster provider switching\nSecond note line".to_string(),
                 asset: claude_switch::upgrade::Asset {
                     platform: claude_switch::upgrade::PLATFORM.to_string(),
-                    name: format!("ClaudeSwitch-v{version}-win-x64.zip"),
+                    name: format!("ClaudeSwitch-v{version}-win-x64.exe"),
                     size: 2_500_000,
                     sha256: "a".repeat(64),
-                    url: format!("https://github.com/tiny-andr/claude-switch/releases/download/v{version}/ClaudeSwitch-v{version}-win-x64.zip"),
+                    url: format!("https://github.com/tiny-andr/claude-switch/releases/download/v{version}/ClaudeSwitch-v{version}-win-x64.exe"),
                 },
             }),
             current_version: env!("CARGO_PKG_VERSION"),
@@ -13721,6 +14024,170 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         let bad_vm = st.make_settings_vm();
         assert!(!bad_vm.update_available && bad_vm.update_action_text == t("settings.check_updates"));
         assert_eq!(bad_vm.update_text, t("settings.update.invalid"));
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tray_menu_marks_disk_truth_not_browsing_selection_and_refreshes_after_external_edit() {
+        use std::fs;
+        use std::sync::atomic::AtomicU64;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "claude-switch-tray-model-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.json");
+        let token_a = "fake-tray-token-alpha-not-real-0123456789";
+        let token_b = "fake-tray-token-bravo-not-real-9876543210";
+        fs::write(
+            &settings,
+            format!(r#"{{"env":{{"ANTHROPIC_BASE_URL":"https://alpha.example.test","ANTHROPIC_AUTH_TOKEN":"{token_a}","ANTHROPIC_MODEL":"alpha-large"}}}}"#),
+        )
+        .unwrap();
+        let mut svc = AppService::with_paths(settings.clone(), dir.join("state.dat")).unwrap();
+        let draft = |name: &str, url: &str, key: &str, models: &[&str]| ProviderDraft {
+            name: name.into(),
+            base_url: url.into(),
+            models_url: String::new(),
+            auth: AuthMode::Bearer,
+            api_key: key.into(),
+            models: models.iter().map(|m| (*m).to_string()).collect(),
+        };
+        let alpha = svc.save_provider(None, draft("Alpha", "https://alpha.example.test", token_a, &["alpha-small", "alpha-large"])).unwrap();
+        let bravo = svc.save_provider(None, draft("Bravo", "https://bravo.example.test", token_b, &["bravo-large"])).unwrap();
+        let mut st = UiState::new(svc, 1.0);
+        // Browsing selection is deliberately on another provider; it must not steer tray marks.
+        st.selected_provider = Some(bravo);
+        st.selected_model = Some("bravo-large".into());
+        let model = st.tray_menu_model();
+        assert_eq!(model.providers.len(), 2);
+        assert_eq!(model.providers[0].id, alpha);
+        assert!(model.providers[0].current, "provider matching disk base URL/key is marked");
+        assert_eq!(model.providers[0].current_model.as_deref(), Some("alpha-large"));
+        assert!(!model.providers[1].current && model.providers[1].current_model.is_none());
+        assert!(model.update_enabled, "idle tray offers Check for updates");
+        assert_eq!(model.open_label, t("tray.open"));
+        assert_eq!(model.tools_label, t("tray.tools"));
+        let plan = tray::plan_menu(&model);
+        let tray::TrayEntry::Submenu { checked, items, .. } = &plan[0] else { panic!("provider submenu") };
+        assert!(*checked);
+        assert!(!items[0].checked && items[1].checked, "only the actual primary model is checked");
+        assert_eq!(items[1].action, Some(tray::TrayMenuAction::Apply { provider_id: alpha, model: "alpha-large".into() }));
+        let tray::TrayEntry::Submenu { checked, items, .. } = &plan[1] else { panic!("second provider submenu") };
+        assert!(!*checked && !items[0].checked);
+
+        // Edit Claude's file behind the app's back: the next menu open must follow disk.
+        fs::write(
+            &settings,
+            format!(r#"{{"env":{{"ANTHROPIC_BASE_URL":"https://bravo.example.test/","ANTHROPIC_AUTH_TOKEN":"{token_b}","ANTHROPIC_MODEL":"bravo-large"}}}}"#),
+        )
+        .unwrap();
+        let refreshed = st.tray_menu_model();
+        assert!(!refreshed.providers[0].current && refreshed.providers[0].current_model.is_none());
+        assert!(refreshed.providers[1].current);
+        assert_eq!(refreshed.providers[1].current_model.as_deref(), Some("bravo-large"));
+
+        // A manual/custom configuration matching nothing saved gets no check mark at all.
+        fs::write(&settings, r#"{"env":{"ANTHROPIC_BASE_URL":"https://manual.example.test","ANTHROPIC_AUTH_TOKEN":"fake-manual-token-not-real-0123456789","ANTHROPIC_MODEL":"alpha-large"}}"#).unwrap();
+        let custom = st.tray_menu_model();
+        assert!(custom.providers.iter().all(|p| !p.current && p.current_model.is_none()));
+        drop(st);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tray_update_check_clears_its_origin_and_available_result_reveals_settings() {
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        st.update_from_tray = true;
+        let current = claude_switch::upgrade::CheckResult {
+            status: claude_switch::upgrade::UpgradeStatus::UpToDate { latest: "0.0.1".into() },
+            current_version: env!("CARGO_PKG_VERSION"),
+            elapsed_ms: 3,
+        };
+        st.finish_update_check(current, true);
+        assert!(!st.update_from_tray, "one-shot tray feedback flag is consumed");
+        assert!(!st.settings_open, "an up-to-date notification does not steal focus into Settings");
+        assert!(st.update_result.is_some());
+
+        st.update_from_tray = true;
+        st.finish_update_check(upgrade_result("9.9.9"), true);
+        assert!(!st.update_from_tray);
+        assert!(st.settings_open, "an available tray-discovered release reveals the existing download/install UI");
+        assert_eq!(st.update_result.as_ref().and_then(|r| r.available()).map(|i| i.version.as_str()), Some("9.9.9"));
+        // Tray checks deliberately ignore the persistent skipped version, as manual checks do.
+        assert!(st.make_settings_vm().update_available);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn installer_exit_request_waits_for_inflight_guarded_writer_before_closing() {
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        st.apply_in_flight = Some(ApplyInFlight {
+            provider_id: 1,
+            model: "fake-model".into(),
+            origin: ApplyOrigin::Tray,
+            started: Instant::now(),
+            last_tick: Instant::now(),
+            shown: 0.25,
+            stage: Arc::new(AtomicU8::new(ApplyStage::Writing.code())),
+            slot: Arc::new(Mutex::new(None)),
+            join: None,
+            finished: None,
+        });
+        st.request_graceful_exit();
+        assert!(st.exit_requested && st.exit_pending, "must not tear down while the guarded write is in flight");
+        st.apply_in_flight = None;
+        st.try_finish_graceful_exit();
+        assert!(st.exit_requested, "the close is authorised only for real exit");
+        assert!(!st.exit_pending, "pending exit completes as soon as the writer is idle");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tray_origin_apply_reports_without_popping_modals_into_the_hidden_window() {
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        let make_tray_run = |finished: Result<ApplyOutcome, ApplyError>| ApplyInFlight {
+            provider_id: 77,
+            model: "fake-tray-model".into(),
+            origin: ApplyOrigin::Tray,
+            started: Instant::now() - Duration::from_secs(2),
+            last_tick: Instant::now() - Duration::from_millis(16),
+            shown: 0.99,
+            stage: Arc::new(AtomicU8::new(ApplyStage::Done.code())),
+            slot: Arc::new(Mutex::new(None)),
+            join: None,
+            finished: Some(finished),
+        };
+        // Guard refusal: no modal, no success green; the tray notification path is used instead.
+        st.apply_in_flight = Some(make_tray_run(Err(ApplyError {
+            kind: ApplyErrorKind::SessionNotIdle,
+            message: "busy".into(),
+        })));
+        st.poll_apply();
+        assert!(st.apply_in_flight.is_none());
+        assert!(st.modal.is_none(), "a tray failure must not create an unseen modal dialog");
+        assert!(st.apply_success_until.is_none());
+        assert!(st.tray.is_none(), "headless fixture has no shell icon; notification is a safe no-op");
+
+        // Success: the main-window button feedback still updates, and no modal appears.
+        st.apply_in_flight = Some(make_tray_run(Ok(ApplyOutcome {
+            already_active: false,
+            record: None,
+            key_trust: claude_switch::service::KeyTrustOutcome::NotAttempted,
+        })));
+        st.poll_apply();
+        assert!(st.apply_in_flight.is_none());
+        assert!(st.modal.is_none());
+        assert!(st.apply_success_until.is_some(), "shared success state settles normally");
         drop(st);
         let _ = std::fs::remove_dir_all(&dir);
     }

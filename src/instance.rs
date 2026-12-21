@@ -30,6 +30,13 @@ pub const MAIN_WINDOW_CLASS: &str = "ClaudeSwitch.Ui.Main";
 #[cfg(windows)]
 pub const WM_RESTORE_FROM_TRAY: u32 = WM_APP + 0x71;
 
+/// Private request posted by the ClaudeSwitch installer (setup or uninstaller) while this
+/// process is running. The owner stops accepting new work, lets an in-flight configuration
+/// write or Claude Code installation finish, removes its tray icon and then closes normally.
+/// Cross-process `WM_APP`-range messages carry no pointers or handles and need no marshalling.
+#[cfg(windows)]
+pub const WM_EXIT_FOR_UPDATE: u32 = WM_APP + 0x72;
+
 #[cfg(windows)]
 const INSTANCE_MUTEX_NAME: &str = "Local\\ClaudeSwitch.SingleInstance.v1";
 

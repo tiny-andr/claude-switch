@@ -16,60 +16,46 @@ cargo build --release --locked
 - 构建前确认没有正在运行的 `ClaudeSwitch.exe`：Windows 会锁住正在运行的 exe，`cargo build --release` 会因无法覆盖而失败。请用户先退出程序再重试，不要用终止进程/删除产物之外的方式绕过。
 - Windows 上 release 会生成两个 exe：`ClaudeSwitch.exe`（GUI）和 `ClaudeSwitchCli.exe`（CLI），缺一不可。
 
-### 0.2 提交时必须编译便携式 zip
+### 0.2 提交时必须编译 Windows 安装器
 
-**每次 `git commit` 前（无论改了什么）都必须完成上一节的 release 构建，并重新生成 Windows x64 便携包。** 用户通过 `dist/` 下的 zip 获取可直接运行的版本；只提交源码而没有新 zip，等于用户拿不到这次改动。
+**每次 `git commit` 前（无论改了什么）都必须完成上一节的 release 构建，并重新生成 Windows x64 安装器。** 最终发布的产物是单个标准 Inno Setup 安装器 exe；便携 zip 已停止作为发布物，只保留为本地历史归档，不再新生成或上传。
 
-当前打包约定（与已有 `dist/ClaudeSwitch-v1.1.0-win-x64.zip` 一致）：
+当前打包约定（`installer/ClaudeSwitch.iss`，Inno Setup 6.5+，当前机器 `C:\Users\Administrator\InnoSetup6\ISCC.exe`）：
 
-- 目录：`dist/ClaudeSwitch-v<version>-win-x64/`
-- 压缩包：`dist/ClaudeSwitch-v<version>-win-x64.zip`，`<version>` 取自 `Cargo.toml` 的 `[package] version`。
-- zip **根目录直接**包含且只包含三个文件：`ClaudeSwitch.exe`、`ClaudeSwitchCli.exe`、`README.md`（仓库根目录的英文 README）。外面不再套一层文件夹。
-- 不打包 `.pdb`、源码、`research/`、`tmp/`、中文 README 或旧版本文件。
-- `dist/` 只在本机 `.git/info/exclude` 中忽略，**不进入 git**；不要 `git add -f`。历史归档已停止跟踪（`342555a`）。zip 是本地交付产物，提交代码与生成 zip 是两件都要做的事。
-- 发版递增版本号时同步 `Cargo.toml`、`Cargo.lock`、`resources/app.manifest` 中的版本（manifest 是四段式，如 `1.1.0.0`）；非发版提交不要擅自改版本号。
+- 产物：`dist/ClaudeSwitch-v<version>-win-x64.exe`，`<version>` 取自 `Cargo.toml` 的 `[package] version`，同时写入安装器版本资源与默认目录名。不再产出 `dist/ClaudeSwitch-v<version>-win-x64/` 或对应 `.zip`。
+- 安装器内含 `target\release\ClaudeSwitch.exe`、`target\release\ClaudeSwitchCli.exe`、仓库根英文 `README.md`；不打包 `.pdb`、源码、`research/`、`tmp/` 或旧版本文件。
+- 按当前用户安装到 `%LOCALAPPDATA%\Programs\ClaudeSwitch`，`PrivilegesRequired=lowest`，不弹 UAC；开始菜单快捷方式必建、桌面快捷方式可选。数据始终在 `%LOCALAPPDATA%\ClaudeSwitch`，升级保留，卸载默认保留；卸载同时清理本应用自己的 HKCU `Run` / `StartupApproved` 登记。
+- `dist/` 是本地交付目录，**不进入 git**；不要 `git add -f`。安装器是本地交付产物，提交代码与生成安装器是两件都要做的事。
+- 发版递增版本号时同步 `Cargo.toml`、`Cargo.lock`、`resources/app.manifest`（四段式，如 `1.2.0.0`）与 `installer/ClaudeSwitch.iss` 顶部默认 `AppVersion`；非发版提交不要擅自改版本号。构建脚本会把 `Cargo.toml` 的版本传给编译器的 `/DAppVersion`。
 
-每次提交前可原样执行（PowerShell，仓库根目录）：
+每次提交前在仓库根目录（pwsh 7）执行 `installer\build.ps1` 即可；它先执行 `cargo build --release --locked`，再调用 ISCC，并输出最终 exe 的路径、大小、UTC 本地显示的最后写入时间与 SHA-256。等价手动命令：
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-
 cargo build --release --locked
 if ($LASTEXITCODE -ne 0) { throw 'release build failed' }
-
 $version = ([regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
-$name = "ClaudeSwitch-v$version-win-x64"
-$stage = Join-Path 'dist' $name
-$zip = Join-Path 'dist' "$name.zip"
-
-if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-New-Item -ItemType Directory -Force -Path $stage | Out-Null
-Copy-Item -Path target\release\ClaudeSwitch.exe, target\release\ClaudeSwitchCli.exe, README.md -Destination $stage
-if (Test-Path $zip) { Remove-Item -Force $zip }
-Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal
-
-# 自检：zip 根目录应为三个条目；暂存区 exe 应与刚构建的产物哈希一致
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$z = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip))
-$z.Entries | Select-Object FullName, Length
-$z.Dispose()
-Get-FileHash target\release\ClaudeSwitch.exe, target\release\ClaudeSwitchCli.exe, "$stage\ClaudeSwitch.exe", "$stage\ClaudeSwitchCli.exe" -Algorithm SHA256
-Get-FileHash $zip -Algorithm SHA256
+& 'C:\Users\Administrator\InnoSetup6\ISCC.exe' "/DAppVersion=$version" 'installer\ClaudeSwitch.iss'
+if ($LASTEXITCODE -ne 0) { throw 'installer compilation failed' }
+$installer = "dist\ClaudeSwitch-v$version-win-x64.exe"
+Get-Item $installer | Select-Object FullName, Length, LastWriteTime
+Get-FileHash $installer -Algorithm SHA256
 ```
 
-**桌面自升级清单（发布时必做）**：每个包含自升级器的 Release 必须随便携 zip 一起上传一个名为 `latest.json` 的资产。客户端固定请求 `https://github.com/tiny-andr/claude-switch/releases/latest/download/latest.json`（GitHub 的 latest 跳转由客户端手动跟随，限制 5 次且 HTTPS 不得降级），所以该文件必须直接作为最新 Release 的资产提供，不要只放进 zip：
+**桌面自升级清单（发布时必做）**：Release 必须同时上传安装器 exe 和名为 `latest.json` 的清单资产。客户端固定请求 `https://github.com/tiny-andr/claude-switch/releases/latest/download/latest.json`（GitHub 的 latest 跳转由客户端手动跟随，限制 5 次且 HTTPS 不得降级）：
 
 ```json
-{"schema":1,"version":"1.2.0","notes":"用户可见的版本说明","assets":[{"platform":"windows-x64","name":"ClaudeSwitch-v1.2.0-win-x64.zip","size":2780000,"sha256":"<zip 的 64 位小写 SHA-256>","url":"https://github.com/tiny-andr/claude-switch/releases/download/v1.2.0/ClaudeSwitch-v1.2.0-win-x64.zip"}]}
+{"schema":1,"version":"1.2.0","notes":"用户可见的版本说明","assets":[{"platform":"windows-x64","name":"ClaudeSwitch-v1.2.0-win-x64.exe","size":3145728,"sha256":"<安装器 exe 的 64 位小写 SHA-256>","url":"https://github.com/tiny-andr/claude-switch/releases/download/v1.2.0/ClaudeSwitch-v1.2.0-win-x64.exe"}]}
 ```
 
-- `version` 使用不带 `v` 的 SemVer 且必须大于旧版；仅当远端的 `compare_semver` 结果为 Greater 才提供。`notes` 是纯文本（不是 HTML/Markdown），上限 16 KiB。
-- `assets` 中 `platform` 为 `windows-x64` 的条目必须有 `.zip` 文件名、非零 `size`（不超过 256 MiB）、恰好 64 位十六进制 `sha256` 和绝对 HTTPS `url`；建议 url 指向同一版本 tag 下不可变的 Release 资产。缺失或非法时客户端只提示有新版本并拒绝自动下载。
-- 生成顺序：先按本节完成 release 构建和 zip → 对最终 zip 计算 `(Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()` 与 `(Get-Item $zip).Length` → 写入 `dist/latest.json` → 先上传 zip 和 `latest.json` 到同一 Release。不要在生成 zip 的 `Compress-Archive` 之外再改动 zip 内容。
-- portable zip 根目录布局必须保持只有 `ClaudeSwitch.exe`、`ClaudeSwitchCli.exe`、`README.md`；下载端只解压两个 exe，忽略 README，任何其他条目/目录/符号链接/加密条目/重复项都会拒绝整包。
-- 首个随 Release 发布 `latest.json` 的版本是引导版本：旧客户端不认识它，无法靠它升级到该版本；之后的更高版本才能由已安装的新客户端自动发现。切勿在本机测试时对真实用户库或真实 `%LOCALAPPDATA%\ClaudeSwitch\updates` 触发安装；单元测试使用临时目录与回环 HTTP。
+- `version` 使用不带 `v` 的 SemVer；`notes` 是纯文本（不是 HTML/Markdown），上限 16 KiB。旧版 1.1.x 客户端只认 portable zip，会被新清单标为不可自动安装，需要手动运行安装器一次；从 1.2.0 起才走安装器自升级。
+- `assets` 中 `platform` 为 `windows-x64` 的条目必须是 `.exe` 文件名（拒绝 `.zip`、路径分隔符、盘符与空白）、非零 `size`（不超过 256 MiB）、恰好 64 位十六进制 `sha256` 和绝对 HTTPS `url`；缺失或非法时只提示有新版本并拒绝自动下载。
+- 生成顺序：先按本节完成 release 构建和安装器 → 对最终 exe 计算 `(Get-FileHash $installer -Algorithm SHA256).Hash.ToLower()` 与 `(Get-Item $installer).Length` → 写入 `dist/latest.json` → 把安装器 exe、`latest.json` 与可选的发布说明作为同一 Release 的资产上传。不要在编译完成后再改动 exe。
+- 自升级只下载安装器 exe 到 `%LOCALAPPDATA%\ClaudeSwitch\updates\v<version>\`，校验大小与 SHA-256 后才以 `/SILENT /NORESTART /WAITPID=<当前 PID> /RELAUNCH=1` 启动。GUI 收到退出请求后等正在进行的配置写入 / Claude Code 安装 / 导入导出结束，移除托盘图标并正常退出；安装器等待该 PID 退出后原地覆盖程序并重新启动。不存在 portable 解包或 `--apply-update` 维护模式。
+- 安装器手动升级或卸载时若发现新版 GUI 在托盘运行，会向窗口类 `ClaudeSwitch.Ui.Main` 投递私有消息 `WM_APP + 0x72`（`src/instance.rs::WM_EXIT_FOR_UPDATE`，ISS 中 `$8072`）请求优雅退出并等待；旧版不认识该消息时提示用户从托盘退出后重试。不要改成 `taskkill` 或 Restart Manager `CloseApplications`：本程序普通 `WM_CLOSE` 只隐藏到托盘，强杀可能撞上未完成的配置写入。
+- 切勿在本机测试时对真实用户库或真实 `%LOCALAPPDATA%\ClaudeSwitch\updates` 触发安装；单元测试使用临时目录与回环 HTTP。手动验收安装器时使用 `/DIR=` 与隔离的 `LOCALAPPDATA` 沙箱，并在结束后卸载清理测试登记。
 
-收尾报告里请写明：release 是否构建成功、zip 的路径与生成时间、测试真实结果（有失败就原样说明）。除非用户明确要求，否则不要自行 `git commit` 或 `git push`；一旦提交，就必须已经按本节生成了新 zip。用户要求发布说明或更新校验值时，zip 的 SHA-256 可用于 `tmp/release-notes-*.md`（该目录被忽略，不随仓库发布）。
+收尾报告里请写明：release 是否构建成功、安装器 exe 的路径/大小/SHA-256 与生成时间、测试真实结果（有失败就原样说明）。除非用户明确要求，否则不要自行 `git commit` 或 `git push`；一旦提交，就必须已经按本节生成了新安装器。发布说明或更新校验值可写 `tmp/release-notes-*.md`（该目录被忽略，不随仓库发布）。
 
 ## 1. 项目概览
 
@@ -77,7 +63,7 @@ ClaudeSwitch（`claude-switch`）是管理 Claude Code 模型供应商配置的 
 
 - 语言/工具链：Rust 1.85+，edition 2024，Windows 目标使用 MSVC 工具链；当前机器为 rustc/cargo 1.100.1。
 - 平台：Windows 10/11 x64 提供原生 GUI + CLI；Linux x86_64 只提供控制台 CLI（Linux 上 `ClaudeSwitch` 只是打印提示的占位程序）。
-- 形态：便携、无安装器、无后台服务、无 WebView/Electron。GUI 直接用 `windows-sys` 调 Win32/GDI ClearType/WinHTTP；圆角、圆、渐变和圆形裁剪由自有 CPU 解析覆盖率光栅化（不再依赖 GDI+）。
+- 形态：原生 Windows 桌面程序，按当前用户安装的 Inno Setup exe 分发，无后台服务、无 WebView/Electron。GUI 直接用 `windows-sys` 调 Win32/GDI ClearType/WinHTTP；圆角、圆、渐变和圆形裁剪由自有 CPU 解析覆盖率光栅化（不再依赖 GDI+）。托盘常驻由主窗口消息循环直接管理，退出 × 只隐藏，右键菜单可一层应用供应商模型、检查更新、打开主界面/工具面板或退出。
 - 依赖刻意保持很少：`serde`、`serde_json`、`zeroize`、`base64`；`ureq`（rustls/ring，启用 `socks-proxy`）在所有平台用于显式代理与旧非 Windows 传输；Windows 另有 `windows-sys`。新增 crate 前先确认确有必要，不要引入 GUI 框架或异步运行时。
 - 三个发布目标：`ClaudeSwitch`（`src/main.rs`）、`ClaudeSwitchCli`（`src/bin/ClaudeSwitchCli.rs`）、库 `claude_switch`（`src/lib.rs`）。
 
@@ -184,4 +170,4 @@ Linux 只构建 CLI：`cargo build --release --locked --bin ClaudeSwitchCli`，�
 - 先读相关模块的 `//!` 顶部注释和对应契约再改代码；本项目很多不变量写在注释里。保持现有代码风格、命名与错误处理方式，尽量做小而聚焦的修改，不顺手大重构。
 - 工作区可能有用户或其他代理未提交的改动（例如模板功能）。不要用 `git reset --hard`、`git checkout -- .`、`git stash` 或整文件覆盖来“清理”；只动任务相关文件并保留既有改动。
 - 用户可见行为变化：同步 `README.md` 与 `README.zh-CN.md`；CLI 契约变化：同步 `docs/cli.md`；界面变化：对照 `docs/ui-design-spec.md` 并在说明里列出验证结果（如自动化测试/实际启动截图；截图脚本等开发工具放在被忽略的 `tmp/`，不要提交）。
-- 最终回复用简体中文，如实列出改了哪些文件、验证命令及真实结果（包括已知失败或未执行的步骤），以及按第 0 节生成的 release 产物/便携 zip 的位置（若本次需要交付）。
+- 最终回复用简体中文，如实列出改了哪些文件、验证命令及真实结果（包括已知失败或未执行的步骤），以及按第 0 节生成的 release 产物/安装器 exe 的位置（若本次需要交付）。
