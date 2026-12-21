@@ -7,7 +7,9 @@ use super::paint::{Canvas, Family, Font, HAlign, VAlign, Weight};
 use super::theme::*;
 use super::view::*;
 use super::view_common::{draw_button, draw_focus_ring, on_dark, BtnState};
+use super::view_editor::INPUT_BG;
 use claude_switch::i18n::{self, t, tf};
+use claude_switch::proxy::ProxyScheme;
 
 fn body(px: f32, weight: Weight) -> Font {
     Font::new(Family::Body, px, weight)
@@ -65,7 +67,7 @@ pub fn paint_settings(c: &mut Canvas, vm: &SettingsVm, g: &SettingsGeometry, wid
 /// Dialog pixels only, without the full-window scrim. The controller composites this above
 /// its cached dimmed page and repaints only damaged control regions while the pointer moves.
 pub fn paint_settings_surface(c: &mut Canvas, vm: &SettingsVm, g: &SettingsGeometry) {
-    let fx = SettingsFx::settled(vm.autostart_on, vm.mask_keys);
+    let fx = SettingsFx::settled(vm.autostart_on, vm.mask_keys, vm.proxy_enabled);
     paint_settings_surface_with_fx(c, vm, g, &fx);
 }
 
@@ -73,6 +75,7 @@ pub fn paint_settings_surface(c: &mut Canvas, vm: &SettingsVm, g: &SettingsGeome
 /// calls this only inside tiny damaged clips above its neutral baseline; full renders use the
 /// settled wrapper and therefore stay pixel-identical at rest.
 pub fn paint_settings_surface_with_fx(c: &mut Canvas, vm: &SettingsVm, g: &SettingsGeometry, fx: &SettingsFx) {
+    let focus = if vm.focus_visible { vm.focus } else { None };
     let p = g.panel;
     shadow(c, p, 24.0, 4);
     c.fill_round_rect(p, 24.0, SURFACE);
@@ -104,7 +107,7 @@ pub fn paint_settings_surface_with_fx(c: &mut Canvas, vm: &SettingsVm, g: &Setti
     let lr = g.language_select;
     let lh = vm.hover == Some(Hit::SettingsLanguage);
     let lp = vm.pressed == Some(Hit::SettingsLanguage);
-    let lf = vm.focus == Some(0);
+    let lf = focus == Some(0);
     let lbg = if lp { WARM_ACTIVE } else if lh { mix(SURFACE_WARM, SURFACE, 105) } else { SURFACE };
     c.fill_round_rect(lr, 12.0, lbg);
     c.stroke_round_rect(lr, 12.0, if lf { ACCENT } else if lh { mix(FG, BORDER, 52) } else { BORDER }, if lf { 1.5 } else { 1.0 });
@@ -112,12 +115,14 @@ pub fn paint_settings_surface_with_fx(c: &mut Canvas, vm: &SettingsVm, g: &Setti
     icons::draw(c, Icon::ChevronDown, Rect::new(lr.right() - 28.0, lr.cy() - 8.0, 16.0, 16.0), MUTED, 1.7);
     if lf { draw_focus_ring(c, lr, 12.0, argb(140, ACCENT)); }
 
-    paint_toggle(c, g.autostart_toggle, vm.autostart_on, vm.hover == Some(Hit::SettingsAutostart), vm.pressed == Some(Hit::SettingsAutostart), vm.focus == Some(1), fx.autostart);
-    paint_toggle(c, g.mask_toggle, vm.mask_keys, vm.hover == Some(Hit::SettingsMask), vm.pressed == Some(Hit::SettingsMask), vm.focus == Some(2), fx.mask);
+    paint_toggle(c, g.autostart_toggle, vm.autostart_on, vm.hover == Some(Hit::SettingsAutostart), vm.pressed == Some(Hit::SettingsAutostart), focus == Some(SETTINGS_FOCUS_AUTOSTART), fx.autostart);
+    paint_toggle(c, g.mask_toggle, vm.mask_keys, vm.hover == Some(Hit::SettingsMask), vm.pressed == Some(Hit::SettingsMask), focus == Some(SETTINGS_FOCUS_MASK), fx.mask);
+
+    paint_proxy_card(c, vm, g, group_bg, fx.proxy);
 
     // Updates: one button, result immediately to its right.
     let ub = g.update_btn;
-    let ust = BtnState::under(SURFACE).disabled(vm.update_busy).hover(vm.hover == Some(Hit::SettingsUpdate)).pressed(vm.pressed == Some(Hit::SettingsUpdate)).focused(vm.focus == Some(3));
+    let ust = BtnState::under(SURFACE).disabled(vm.update_busy).hover(vm.hover == Some(Hit::SettingsUpdate)).pressed(vm.pressed == Some(Hit::SettingsUpdate)).focused(focus == Some(SETTINGS_FOCUS_UPDATE));
     if vm.update_busy {
         draw_button(c, ub, ButtonStyle::Outline, None, "", 14.0, 18.0, 8.0, 16.0, 13.0, &ust);
         let label = t("settings.checking_updates");
@@ -141,8 +146,134 @@ pub fn paint_settings_surface_with_fx(c: &mut Canvas, vm: &SettingsVm, g: &Setti
 
     let version = tf("settings.version", &[("version", env!("CARGO_PKG_VERSION"))]);
     c.text(&version, g.version, body(12.0, Weight::Regular), MUTED, HAlign::Left, VAlign::Middle);
-    let dst = BtnState::under(SURFACE).hover(vm.hover == Some(Hit::SettingsDone)).pressed(vm.pressed == Some(Hit::SettingsDone)).focused(vm.focus == Some(4));
+    let dst = BtnState::under(SURFACE).hover(vm.hover == Some(Hit::SettingsDone)).pressed(vm.pressed == Some(Hit::SettingsDone)).focused(focus == Some(SETTINGS_FOCUS_DONE));
     draw_button(c, g.done_btn, ButtonStyle::Primary, None, t("settings.done"), 14.0, 18.0, 8.0, 16.0, 16.0, &dst);
+}
+
+/// Compact field chassis shared with the native EDIT child placed inside it. The child paints
+/// only the interior text line in the same `INPUT_BG`; this outer rounded frame supplies the
+/// border, focus ring and padded hit area.
+fn paint_proxy_input(c: &mut Canvas, r: Rect, focused: bool, enabled: bool) {
+    let radius = 10.0;
+    if focused {
+        let glow = Rect::new(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0);
+        c.stroke_round_rect(glow, radius + 3.0, FOCUS_RING, 3.5);
+    }
+    c.fill_round_rect(r, radius, INPUT_BG);
+    if focused {
+        c.stroke_round_rect(r, radius, ACCENT, 1.5);
+    } else if enabled {
+        c.stroke_round_rect(r, radius, BORDER, 1.0);
+    } else {
+        c.stroke_round_rect(r, radius, BORDER_SOFT, 1.0);
+    }
+}
+
+fn paint_proxy_scheme_button(c: &mut Canvas, r: Rect, label: &str, selected: bool, hover: bool, pressed: bool, focused: bool, enabled: bool) {
+    let radius = 9.0;
+    let body = r.inset(1.0, 1.0);
+    if selected {
+        let fill = if !enabled {
+            mix(SURFACE_WARM, SURFACE, 160)
+        } else if pressed {
+            WARM_ACTIVE
+        } else if hover {
+            mix(WARM_ACTIVE, SURFACE, 70)
+        } else {
+            SURFACE
+        };
+        c.fill_round_rect(body, radius, fill);
+        c.stroke_round_rect(body, radius, if enabled { mix(ACCENT, BORDER, 110) } else { BORDER_SOFT }, 1.0);
+    } else if enabled && (hover || pressed) {
+        c.fill_round_rect(body, radius, if pressed { mix(SURFACE_WARM, WARM_ACTIVE, 150) } else { mix(SURFACE_WARM, SURFACE, 170) });
+    }
+    let color = if !enabled {
+        mix(MUTED, SURFACE_WARM, 120)
+    } else if selected {
+        ACCENT_ACTIVE
+    } else {
+        FG2
+    };
+    c.text(label, Rect::new(r.x, r.y, r.w, r.h), body_font(13.0, if selected { Weight::Semibold } else { Weight::Medium }), color, HAlign::Center, VAlign::Middle);
+    if focused && selected && enabled {
+        draw_focus_ring(c, body, radius, argb(140, ACCENT));
+    }
+}
+
+fn paint_proxy_card(c: &mut Canvas, vm: &SettingsVm, g: &SettingsGeometry, group_bg: u32, toggle_t: f32) {
+    let focus = if vm.focus_visible { vm.focus } else { None };
+    let card = g.proxy_card;
+    let enabled = vm.proxy_enabled;
+    c.fill_round_rect(card, 16.0, group_bg);
+    c.stroke_round_rect(card, 16.0, BORDER_SOFT, 1.0);
+
+    let px = card.x + 16.0;
+    let text_w = (card.w - 32.0 - 56.0).max(80.0);
+    c.text(t("settings.proxy.title"), Rect::new(px, card.y + 8.0, text_w, 19.0), body(14.0, Weight::Medium), FG, HAlign::Left, VAlign::Middle);
+    c.text_ellipsis(t("settings.proxy.desc"), Rect::new(px, card.y + 27.0, text_w, 16.0), body(11.5, Weight::Regular), MUTED, HAlign::Left, VAlign::Middle);
+    paint_toggle(c, g.proxy_toggle, enabled, vm.hover == Some(Hit::SettingsProxyToggle), vm.pressed == Some(Hit::SettingsProxyToggle), focus == Some(SETTINGS_FOCUS_PROXY_ENABLE), toggle_t);
+    // Collapsed: only the header row and its switch exist. No divider, scheme selector,
+    // fields, test button or stale result is drawn below it.
+    if !g.proxy_expanded {
+        return;
+    }
+
+    c.fill_rect(Rect::new(px, card.y + 52.0, card.w - 32.0, 1.0), BORDER_SOFT);
+
+    // Scheme segmented control: two equal segments inside one recessed track.
+    let track = Rect::new(g.proxy_socks5_btn.x, g.proxy_socks5_btn.y, g.proxy_socks5_btn.w + g.proxy_http_btn.w, g.proxy_socks5_btn.h);
+    c.fill_round_rect(track, 10.0, if enabled { mix(SURFACE_WARM, SURFACE, 122) } else { mix(SURFACE_WARM, SURFACE, 70) });
+    let scheme_focus = focus == Some(SETTINGS_FOCUS_PROXY_SCHEME);
+    paint_proxy_scheme_button(c, g.proxy_socks5_btn, t("settings.proxy.socks5"), vm.proxy_scheme == ProxyScheme::Socks5, enabled && vm.hover == Some(Hit::SettingsProxySocks5), enabled && vm.pressed == Some(Hit::SettingsProxySocks5), scheme_focus, enabled);
+    paint_proxy_scheme_button(c, g.proxy_http_btn, t("settings.proxy.http"), vm.proxy_scheme == ProxyScheme::Http, enabled && vm.hover == Some(Hit::SettingsProxyHttp), enabled && vm.pressed == Some(Hit::SettingsProxyHttp), scheme_focus, enabled);
+
+    let label_color = if enabled { MUTED } else { mix(MUTED, group_bg, 150) };
+    let label_font = body(11.5, Weight::Medium);
+    c.text(t("settings.proxy.host"), g.proxy_host_label, label_font, label_color, HAlign::Left, VAlign::Middle);
+    c.text(t("settings.proxy.port"), g.proxy_port_label, label_font, label_color, HAlign::Left, VAlign::Middle);
+    c.text(t("settings.proxy.username"), g.proxy_username_label, label_font, label_color, HAlign::Left, VAlign::Middle);
+    c.text(t("settings.proxy.password"), g.proxy_password_label, label_font, label_color, HAlign::Left, VAlign::Middle);
+
+    for (rect, focus_index) in [
+        (g.proxy_host, SETTINGS_FOCUS_PROXY_HOST),
+        (g.proxy_port, SETTINGS_FOCUS_PROXY_PORT),
+        (g.proxy_username, SETTINGS_FOCUS_PROXY_USERNAME),
+        (g.proxy_password, SETTINGS_FOCUS_PROXY_PASSWORD),
+    ] {
+        paint_proxy_input(c, rect, enabled && focus == Some(focus_index), enabled);
+    }
+
+    let tb = g.proxy_test_btn;
+    let test_disabled = !enabled || vm.proxy_test_busy;
+    let tst = BtnState::under(group_bg).disabled(test_disabled).hover(vm.hover == Some(Hit::SettingsProxyTest)).pressed(vm.pressed == Some(Hit::SettingsProxyTest)).focused(focus == Some(SETTINGS_FOCUS_PROXY_TEST));
+    if vm.proxy_test_busy {
+        draw_button(c, tb, ButtonStyle::Outline, None, "", 13.0, 18.0, 8.0, 16.0, 8.0, &tst);
+        let label = t("settings.proxy.testing");
+        let f = body(13.0, Weight::Medium);
+        let tw = c.text_width(label, f);
+        let start = tb.x + ((tb.w - 16.0 - 6.0 - tw) / 2.0).max(12.0);
+        icons::draw_spinner(c, Rect::new(start, tb.cy() - 8.0, 16.0, 16.0), ACCENT, 1.8, vm.spin_angle);
+        c.text(label, Rect::new(start + 16.0 + 6.0, tb.y, tw + 4.0, tb.h), f, FG2, HAlign::Left, VAlign::Middle);
+    } else {
+        draw_button(c, tb, ButtonStyle::Outline, None, t("settings.proxy.test"), 13.0, 18.0, 8.0, 16.0, 8.0, &tst);
+    }
+    if !vm.proxy_test_text.is_empty() && g.proxy_test_result.w > 20.0 {
+        let col = if vm.proxy_test_busy { Tone::Info.text() } else { vm.proxy_test_tone.text() };
+        let f = body(12.0, Weight::Medium);
+        let lines = est_lines(&vm.proxy_test_text, g.proxy_test_result.w - 22.0, 12.0).clamp(1, 2) as f32;
+        let top = g.proxy_test_result.y + (g.proxy_test_result.h - lines * 18.0) / 2.0;
+        let ir = Rect::new(g.proxy_test_result.x, top + 1.0, 16.0, 16.0);
+        if vm.proxy_test_tone == Tone::Success && !vm.proxy_test_busy {
+            icons::draw(c, Icon::CheckCircle, ir, ACCENT, 1.8);
+        } else {
+            icons::draw(c, Icon::Info, ir, ACCENT, 1.8);
+        }
+        c.paragraph(&vm.proxy_test_text, g.proxy_test_result.x + 22.0, top, g.proxy_test_result.w - 22.0, f, col, 18.0, 2);
+    }
+}
+
+fn body_font(px: f32, weight: Weight) -> Font {
+    Font::new(Family::Body, px, weight)
 }
 
 pub fn paint_context_menu(c: &mut Canvas, g: &ContextMenuGeometry, hover: bool, pressed: bool) {

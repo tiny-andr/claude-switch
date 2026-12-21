@@ -1146,3 +1146,69 @@ hero / editor-hero 深色底上的暖白 surface 透明度一览：
 - 未包含/未改变：原生标题栏与窗口外框圆角仍由 Windows/DWM 绘制（本次只优化应用自绘的矩形圆角）；未引入新 crate、未改版本号、未改任何 CLI 契约或写入安全语义。`research/` 报告保持原文未改。
 
 **版本说明（2026-12-20，v1.1.1）：** 以上为圆角改动初次验证时的 1.1.0 构建记录；随后代码已提交为 `9e40487`，并按发版流程将 `Cargo.toml`、`Cargo.lock`、`resources/app.manifest`、`docs/cli.md` 的版本升至 1.1.1，重新构建 GUI 与 CLI 并生成 `dist/ClaudeSwitch-v1.1.1-win-x64.zip`。1.1.1 的最终产物哈希与发布说明以对应的 GitHub Release 附件和校验值为准。
+
+## 附录 J：设置里的出站代理（2026-12-21 增量，优先于前文）
+
+本附录记录设置弹窗新增「使用代理」卡片后的当前几何、绘制与交互；前文关于设置弹窗高度、控件数量或保留式合成覆盖范围的描述，以本附录为准。
+
+### J.1 范围与默认值
+
+- 归属：代理只作用于 ClaudeSwitch 自身发起的在线请求（GUI 的 Key 检测、模型列表拉取、更新检查、测试代理，以及 CLI 的 `models` / `check`）。不配置 Claude Code，不向 `settings.json` 写代理环境变量，不改变系统代理或其他程序。
+- 默认值：`enabled = true`、`ProxyScheme::Http`、`127.0.0.1:7897`、用户名和密码均为空。7897 是本机常见的本地混合端口；选择 HTTP 默认值是因为 Clash/Mihomo 等本地混合端口同时接受 HTTP 与 SOCKS5。GUI 首次启动且没有 `proxy.dat` 时立即保存这份默认值。
+- 两种协议：SOCKS5（RFC 1928，可选 RFC 1929 用户名/密码）与 HTTP 代理（明文 `http://` 目标走前向代理，`https://` 目标走 CONNECT 隧道，可选 Basic 认证）。WinHTTP 不支持 SOCKS5，因此显式代理在 Windows 也统一使用 `ureq 2.12` + `rustls` + `socks`；无代理/旧接口的 WinHTTP 路径保持不变。
+- 开启即显式：只走用户填写的代理，包含本地目标在内不回退环境变量或 Windows 系统代理；关闭即直连，不验证残留字段。不支持 IPv6 字面量代理地址、到代理本身的 TLS（`https://` 代理协议）、GSSAPI、Negotiate/NTLM。
+
+### J.2 几何、排版与视觉
+
+- `src/ui/view.rs`：`SETTINGS_H = 640`（原 352），新增 `SETTINGS_PROXY_CARD_H = 282`、`SETTINGS_PROXY_FIELD_H = 36`。`settings_layout(width, height, proxy_enabled)` 是绘制、命中、原生子控件定位的唯一几何来源；代理关闭时卡片只保留 60px 高的标题行（`SETTINGS_PROXY_CARD_COLLAPSED_H`），弹窗总高收为 418px（`SETTINGS_H_COLLAPSED`），顶边保持锚定，底部和后续控件整体上移，详见 J.6。展开态布局：
+  - 原通用偏好组（语言、登录自启、隐藏密钥）位置不变；代理卡片在其下方 12px，宽同通用组。卡片内边距 16px，内容宽 480px。
+  - 标题行沿用 `row_label` 的 14px Medium 标题 + 11.5px MUTED 描述；右侧 `40×22` 拨钮右边缘与上方两个拨钮右对齐（距卡片右 12px）。标题区底部有 1px `BORDER_SOFT` 分隔线。
+  - 协议分段控件：一整条凹陷轨道内两个等宽 `240×32` 分段，文案 `SOCKS5` / `HTTP / HTTPS`。选中段用白色面 + 暖色点缀描边；悬停/按下用暖色状态；选中且聚焦时焦点环画在选中段上。禁用时轨道、选中面与文字一并褪色。
+  - 第一行：`Proxy address` 输入框 `358×36` + 间距 10px + `Port` 输入框 `112×36`；第二行：`Username (optional)` 与 `Password (optional)` 各 `235×36`，间距 10px。标签为 11.5px Medium，启用 MUTED，禁用进一步减淡。
+  - 「Test proxy / Testing…」按钮位于左下，高 34px，宽取空闲/忙碌两文案估算的较大值且不小于 104px；右侧 10px 起是内联结果区，宽约 356px，最多两行 12px Medium，行高 18px，左侧 16px 状态图标。成功用 `CheckCircle` + Success 色，其余按 Tone 取 Info 图标与对应文字色；忙碌时按钮内画旋转指示器，结果区显示「正在测试…」。
+  - 「Check for updates」在代理卡片下方 14px，结果仍在其右侧；版本号与 Done 仍在底部，互不重叠。窗口宽度低至约 1000 逻辑像素、对话框宽度由 560 收缩时仍保持不溢出。
+- `src/ui/view_settings.rs`：`paint_proxy_card`、`paint_proxy_input`、`paint_proxy_scheme_button` 均复用既有 token、`draw_button`、`icons::draw`、`paint_toggle`，无新增主题色/字体层级。输入框自绘底座：圆角 10、`INPUT_BG` 填充；未聚焦启用为 `BORDER` 1px，聚焦时外扩 3px 的 `FOCUS_RING` 3.5px 光晕 + `ACCENT` 1.5px 边框，禁用为 `BORDER_SOFT` 1px。真实文字、光标、选区、IME 和密码圆点由四个原生 EDIT 子控件绘制，位置来自 `native_edit_rect(0, rect)`（水平内缩、22.5px 单行文本带在 36px 内垂直居中），背景/文字色仍由 `WM_CTLCOLOREDIT` 统一提供，禁用态用 MUTED。
+- `src/ui/motion.rs`：`ToggleKind::{Autostart, Mask, Proxy}`，`SettingsFx { autostart, mask, proxy }`；代理拨钮与既有拨钮共用 180ms 局部像素补间、按压/反向和减少动画偏好。局部损伤矩形只有 40×22 拨钮外扩 4px，不重画整窗。
+
+### J.3 控制器、焦点与持久化
+
+- 原生子控件：`src/ui.rs` 新增四个隐藏/按需显示的原生 `EDIT`（地址、端口、用户名、密码；密码带 `ES_PASSWORD`，各自长度上限 253/5/255/255 字符）。`sync_proxy_children` 只在设置打开、主页、无模态/测试结果/语言菜单时把它们放到绘制好的底座内并置于上方；关闭设置、切换语言菜单等立即隐藏；关闭代理时随下方填写区一起收起（J.6）。原生文字是编辑中的规范值：`EN_CHANGE` 写入内存状态；测试前、关闭设置前再整体从控件同步一次。
+- 持久化：`proxy.dat` 位于 `state.dat` 同目录。Windows 上整个 JSON 载荷（含可选用户名、密码）经 CurrentUser DPAPI 加密，使用独立附加熵 `claude-switch.proxy.dpapi.v1`，外层 `CLSWPRX1` 魔数 + 版本；Linux 无 DPAPI，写 0600 明文 JSON。保存走 `vault::write_atomic`，加载校验文件大小、版本、字段长度及解密/完整性。`prefs.json` 结构不变，不含任何代理字段或密码。`ProxyConfig`/`ValidatedProxy` 的 `Debug` 对密码打码；传输临时字符串与明文缓冲区用 `zeroize` 清零；任何状态文本只含固定模板与耗时/HTTP 状态，不含主机凭据或底层错误原文。
+- 输入与校验：地址接受主机名/IPv4（去首尾空白，拒绝 scheme、路径、嵌入端口、冒号/IPv6、空串、控制字符）；端口必须 1..65535；用户名密码同时为空或同时非空，各 ≤255 字节且无控制字符；用户名不允许 `:`、`@`、`/`（ureq 2.x 内联代理串与 Basic user-id 的限制），密码允许 `@`、`:` 等普通可打印字符。开关保存后的端口仅在草稿为合法数字时更新；非法草稿保留在输入框等待修正，不写入非法配置、不联网。
+- 焦点：`SETTINGS_FOCUS_*` 扩为 12 个索引（语言、自启、掩码、代理开关、协议分段、地址、端口、用户名、密码、测试、更新、完成）。Tab/Shift+Tab 走同一视觉顺序，关闭代理时跳过其字段、协议与测试。原生输入框内普通字符、光标与选区键、Ctrl+A/C/V 交给 EDIT；Esc 关闭设置并保存，Tab 循环焦点，Enter 等价于点击「测试代理」。鼠标点击底座内边距也把焦点交给对应 EDIT；点击自绘控件会把焦点收回父窗口，避免继续输入误改隐藏的代理字段。`focus_rect` 对协议分段返回整条轨道范围（焦点环随选中段落在其中一半）。
+- 测试：`proxy::test_proxy` 固定请求 `https://api.github.com/zen`，15 秒总预算、匿名 HTTPS GET；先本地校验，非法配置直接显示对应中文字段错误，不建线程。通过后后台线程执行，UI 线程用 100ms 定时器轮询；任何完整 HTTP 响应记为成功并报告状态码与毫秒数；HTTP 407、SOCKS5 认证被拒（`PermissionDenied` / authentication failed / no acceptable auth）为认证失败；超时为 Timeout；连接/DNS/隧道失败为 Unreachable。修改任意字段、切换协议、关闭开关、关闭设置或销毁窗口都会置取消标志、停轮询并丢弃旧结果；后台线程有界 15 秒，不触碰 UI 句柄，结算通过互斥槽交回 UI 线程。
+- 更新检查与 GUI Key/模型动作均克隆当前 `ProxyConfig` 到各自后台线程，调用同一套共享传输函数，不再直接调用旧无代理入口。更新检查新增 `ProxyAuth` / `ProxyInvalid` 两种内联状态。显式 HTTP 代理访问明文 HTTP 目标时，Basic `Proxy-Authorization` 由 `proxy::plain_http_proxy_authorization` 只在发往代理的请求上附加；HTTPS CONNECT 与 SOCKS5 凭据只进各自握手/隧道，绝不进入上游请求。失效的配置在发请求前拒绝（GUI `InvalidInput`，更新 `ProxyInvalid`）。
+
+### J.4 保留式合成修正
+
+- 新增代理控件全部接入 `settings_hover_damage`：拨钮、SOCKS5 段、HTTP 段、Test 按钮。悬停移动仍只从底图恢复旧/新局部矩形并重绘；选择 HTTP 整段 hover 的损伤约 248×40 逻辑像素，仍在卡片内。Test 忙碌/结果通过 `invalidate_overlay_only` 重建弹窗，复用压暗页面缓存。
+- 补测时发现并修正两个旧保留式路径边界：①按下自绘控件时若焦点索引变化，原焦点环会残留在未损伤区域；现在 `on_lbutton_down` 识别 `focus_changed` 并做一次真实重建，而不是局部损伤。②重建底图时此前只暂时移除 hover，没有移除 pressed，若在按下与抬起之间重建，底图会记住按下色；现在底图同时按中性 hover/pressed 绘制，重建后把当前 hover 与 pressed 各自所在矩形加入局部实时叠绘。这样短按、按住重绘、抬起后恢复都由同一 `paint_settings_surface_with_fx` 实时状态决定。
+- `retained_settings_compositing_matches_full_repaint_for_hover_press_and_menu` 在 125% DPI 下扩展覆盖代理拨钮、两个协议分段、Test 的 hover、按下 SOCKS5 段、带成功结果的 overlay-only 重建与清除结果；逐像素与完整 `render_frame` 比较，全部 0 差异。另有 `proxy_controls_persist_choices_validate_before_testing_and_render_results` 覆盖关闭即保存/禁用从属控件、重新启用切到 SOCKS5 后保存、半填凭据本地拒绝不启动线程、六种测试结果到文案/Tone 的映射；`settings_dialog_is_compact_grouped_and_every_control_is_reachable` 覆盖新矩形全部在卡片内、协议/测试禁用与忙碌命中、焦点环范围。
+
+### J.5 验证与交付记录（2026-12-21）
+
+- 自动化（锁定依赖，顺序执行避免真实 CLI 进程互抢同一命名互斥体；`cargo test --locked --no-fail-fast -- --test-threads=1`）：库单测 **209 passed, 1 failed**（唯一失败为既有基线 `i18n::tests::prefs_round_trip_invalid_and_missing`：中文系统返回 ZhCn，断言 En）；GUI 二进制 **150 passed, 1 failed, 1 ignored**（唯一失败为既有基线 `ui::paint::tests::translucent_text_and_tracked_text_handle_negative_and_offscreen_coordinates`，`got 89`；忽略项为既有剪贴板测试）；真实进程 `cli_acceptance` **4 passed**；`lead_acceptance` **3 passed**；新增 `proxy_transport` **7 passed**；doc-tests 0。新增代理单测覆盖默认值、校验、凭据脱敏/明文头规则、禁用直连、DPAPI 往返/无临时残留/不落明文、损坏或截断拒绝、取消与零预算不联网。默认并行跑 `cli_acceptance` 时多个真实子进程会互报 `APP_BUSY`，串行 `--test-threads=1` 全部通过，与代理改动无关。
+- 回环端到端（`tests/proxy_transport.rs`，只用临时回环 socket 与假凭据）：真实 SOCKS5 服务端校验 RFC 1929 用户名/密码，Key 检测、模型列表、更新检查、测试代理全部经隧道成功且上游看不到代理头；SOCKS5 与 HTTP 代理的无认证模式可用；HTTP 前向代理 Basic 认证下 Key 检测/测试成功，密码含 `@` 与 `:` 可用，`Proxy-Authorization` 只到代理、不到源站；错误 HTTP/SOCKS 凭据映射认证失败且摘要/CLI 输出不含假密码；非法配置在联网前拒绝、关闭代理直连；拒绝连接的端口两种协议均为 Unreachable；只 accept 不应答的静默代理在调用预算内为 Timeout。CLI 控制器单测验证真实保存的 `proxy.dat` 被 `models`/`check` 读取、明文 HTTP 前向请求带代理认证且目标为 absolute-form、损坏文件返回 `STATE_ERROR` 不直连。
+- 实网连通性（用户提供并明确可用的局域网 SOCKS5 与 HTTP 代理，同一地址端口，无需认证；仅匿名探测，不涉及供应商 Key）：两种协议调用正式 `proxy::test_proxy` 均得到 `Reachable { http_status: 200 }`，耗时约 567ms（SOCKS5）与 507ms（HTTP）；同一配置的 `update::check_latest_with_proxy` 均得到 `UpToDate`、HTTP 200，约 530ms / 519ms。临时探针未留在仓库。
+- 界面验证：在隔离临时库的 100% DPI headless `render_frame` 中实际渲染并通过图像工具检查了启用（选中 HTTP、地址框焦点环、成功结果）与关闭（控件褪色、认证失败内联提示）两种设置画面；卡片完整位于 560×640 弹窗内，层级、间距、描边与底部按钮无重叠。临时预览脚本与 BMP/PNG 已删除。由于正式启动路径会 `sync_current_exe` 改写本机真实自启项，未直接启动 release GUI，也未把 headless 画布预览冒充原生子控件截图；原生 EDIT 样式/定位沿用已有编辑页管线并由几何与消息测试覆盖。
+- 交付：`cargo build --release --locked` 退出码 **0**（2026-12-21 10:03），`target/release/ClaudeSwitch.exe` 2,348,544 字节、`ClaudeSwitchCli.exe` 1,968,128 字节；`ClaudeSwitchCli.exe --version` 输出 1.1.1。引入显式代理传输后两个 exe 体积增大（rustls/ureq/socks 编入），没有新增常驻线程或服务；代理测试线程仅在用户触发期间存在且最长 15 秒。未递增版本号，未生成新 zip（按约定 zip 仅在提交/发版时生成），未提交或推送。
+
+### J.6 关闭代理时收起下方填写区（2026-12-21 用户反馈追加，覆盖 J.2/J.3/J.4/J.5 中关于禁用态的旧描述）
+
+- 交互变更：代理开关为关闭时，卡片只显示标题、说明与关闭态拨钮；分隔线、协议分段、地址/端口、用户名/密码、「测试代理」、旧测试结果全部不绘制。原生 EDIT 子控件同时隐藏，不保留禁用但可见的空输入框，也不能被命中、Tab 聚焦或通过底座内边距拿焦点。保存的 host/port/scheme/凭据不删除，重新开启后原样回显；测试结果与进行中的测试在关闭时已取消并清除。
+- 几何：`settings_layout(width, height, proxy_enabled)` 显式接收展开状态。展开态 `SETTINGS_H = 640`、`SETTINGS_PROXY_CARD_H = 282` 与此前完全一致；关闭态卡片高 `SETTINGS_PROXY_CARD_COLLAPSED_H = 60`（标题 y+8..+27、描述 y+27..+43、34px 内容上下留白均衡），弹窗总高 `SETTINGS_H_COLLAPSED = 418`，`SettingsGeometry.proxy_expanded = false`，卡片内所有详情矩形置为 `Rect::default()`。弹窗宽度与顶边不变（顶边始终按展开高度居中计算），所以拨钮留在指针下不动；只收起底边，更新按钮、更新结果、版本号与 Done 整体上移 222px（视口足够时），间距关系不变。视口高度仅 480/600 时折叠态 418px 的弹窗仍完整位于工作区。
+- 绘制与状态：`paint_proxy_card` 在画出标题行和拨钮后，遇到 `!g.proxy_expanded` 直接返回，不存在第二套折叠控件；`SettingsGeometry::hit_with_proxy` 只在 `proxy_enabled && proxy_expanded` 时命中协议/测试，`focus_rect` 对六个被收起的焦点索引返回 `None`。原展开位置折叠后可能自然落到可见的「检查更新」等控件上，但绝不会命中隐藏详情。`sync_proxy_children` 的显示条件加入 `proxy.enabled`，收起即 `ShowWindow(SW_HIDE)`。`on_proxy_enable_clicked` 若发现逻辑焦点仍在即将隐藏的协议/测试索引则归位到代理开关；无论落盘成功与否都先同步原生子控件。落盘沿用关闭也保存实际开关值，不覆盖凭据。
+- 动效与保留式合成：展开状态改变使弹窗几何变化，代理开关切换走一次完整 `invalidate()` 重建底图和折叠/展开后的布局；拨钮 180ms 补间仍保留，重建底图为目标关闭态，存活的补间只在拨钮小矩形内实时叠绘。后续 tick 只损伤 40×22 拨钮外扩 4px 的局部区域，压暗主页缓存复用，不逐帧重画整窗；停稳后的画面与普通 `render_frame` 完全一致。
+- 新增/加强的自动化：`proxy_off_collapses_every_detail_control_and_folds_following_rows_up` 在 1000/1252/1920 宽及 480/600 矮视口检查关闭态高度、顶边锚定、拨钮/通用组不动、详情矩形为空、隐藏控件不获得命中或焦点、更新/版本/完成按钮精确上移、重新展开与原几何完全相等；`proxy_controls_persist_choices_validate_before_testing_and_render_results` 增加关闭时焦点从隐藏输入框归位、geometry 收起再展开、持久化开关值；`retained_settings_compositing_matches_full_repaint_for_hover_press_and_menu` 追加真实切换关闭、折叠后更新/完成/拨钮 hover、鼠标停在旧地址位置不复活隐藏高亮、再次开启，全部与完整重绘 0 像素差；`collapsed_proxy_toggle_animates_locally_and_matches_settled_frame` 验证折叠态拨钮从旧 ON 位置出发的起始/中途帧只改拨钮矩形内像素、不重建压暗页、结束帧等于 settled 重绘。
+- 视觉复核：隔离临时库 100% DPI headless 渲染关闭态并转 PNG 目检：仅剩标题/关闭态拨钮的 60px 卡片、上移的 Check for updates、版本号与 Done 布局均衡，旧密码/失败提示完全不显示；临时渲染测试与图片已删除。原生子控件在折叠态为隐藏状态，由上述显示条件与几何单测覆盖。
+- 最终自动化（`cargo test --locked --no-fail-fast -- --test-threads=1`）：库单测 **209 passed, 1 failed**；GUI **152 passed, 1 failed, 1 ignored**（新增两项均通过；失败/忽略仍只是附录 J.5 所列两项既有基线）；`cli_acceptance` **4 passed**；`lead_acceptance` **3 passed**；`proxy_transport` **7 passed**；doc-tests 0。代理传输实现本轮未改，上一轮实网两协议探测结果仍适用。
+- 最终 release：`cargo build --release --locked` 退出码 **0**（2026-12-21 10:16:34），`target/release/ClaudeSwitch.exe` 2,348,544 字节，SHA-256 `A89C64028A0845CC43C8FD32055347DEB97C8D35A4550D39B46A159DE2B52BCC`；`ClaudeSwitchCli.exe` 保持 1,968,128 字节、时间 10:03:06，SHA-256 `D54418084A410F294E4FCD017103320EB9FFBFC88DE67A34C3FCA998DD1FD7EA`（本轮仅 GUI 变更，CLI 产物未变）。未改版本号、未提交、未推送、未生成 zip。
+
+### J.7 开关的焦点环改为仅键盘可见（2026-12-21 用户截图反馈追加）
+
+- 反馈：截图里「登录时自动启动」「隐藏密钥」两个开启态拨钮看起来比第三个关闭态拨钮小。实测用户截图（536×200 原始 PNG）：前两行开启态均为 `40×22`，主填充 `#9B5B32` 各 504 像素，完全一致；第三行关闭态轨道同为 `40×22`、主填充 `MUTED #7A6D63` 也是 504 像素，但外围多了一圈由 `argb(150, ACCENT)` 合成到卡片底色的焦点环 `#C29A7D`，可视包围盒变成 `44×26`。原因是鼠标点击自绘控件后仍保留并绘制了焦点环，不是三个开关的几何尺寸不同，也不是错觉：只有被最后点击的那个自绘控件会额外外扩上下左右各 2px。
+- 处理：`UiState` 新增 `settings_focus_visible`（`SettingsVm.focus_visible`），设置内自绘控件采用 focus-visible 语义。打开对话框保持原有初始焦点显示；用鼠标在自绘控件上按下或点击空白处时置 `false`，若此前有环则走完整重建清掉旧环；原生 EDIT 获得焦点（鼠标或键盘）始终为 `true`，保留输入框的聚焦边框/光标反馈。Tab、Shift+Tab、方向键循环焦点以及 Enter/Space 键盘激活都会置 `true` 并重建，键盘用户仍能看到 4px 外扩的清晰焦点环。`paint_settings_surface_with_fx` / `paint_proxy_card` 仅在 `focus_visible` 为真时把焦点索引交给各控件的 focused 状态；不新增第二套开关或位图。
+- 观感：指针点击后，开启态和关闭态拨钮都以相同的 `40×22` 胶囊轮廓呈现；关闭态只是用较中性的 `MUTED` 和左侧白色旋钮表达状态。独立 headless 渲染真实鼠标按下/抬起路径后的关闭态，量得可见轮廓 `40×22`、`MUTED` 主填充 504 像素，与开启态主填充面积一致，无残留环。键盘聚焦时仍存在有意外扩的焦点环，这是可访问性状态而非常规尺寸。
+- 顺带修正：为验证键盘路径，发现 `settings_focusable` 在折叠态仍包含已隐藏的协议分段，且自绘控件的 Shift+Tab 忽略反向标志。现在关闭代理时 Tab 顺序只保留语言、自启、掩码、代理总开关、更新检查、完成；自绘控件 Shift+Tab 正确反向循环，原生 EDIT 分支保持原行为。
+- 自动化：新增 `pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring`，经真实 `on_mouse_move/on_lbutton_down/on_lbutton_up` 路径确认指针焦点 `focus_visible=false`、关闭后轨道不位移；随后 Tab、Shift+Tab 回到同一开关，逐像素比较仅拨钮外 3px 内的环像素不同，轨道内部像素相同；再置回指针态帧完全一致，Space 键盘激活重新显示焦点环。`proxy_controls_persist_choices_validate_before_testing_and_render_results` 增加折叠态精确 Tab 列表断言。本轮 GUI 单测 **153 passed, 1 failed, 1 ignored**，两项失败/忽略仍为既有基线；库单测 209 passed, 1 failed，`lead_acceptance` 3 passed、`proxy_transport` 7 passed。
+- 最终重建（2026-12-21 10:30）：用户退出正在运行的 release GUI 后，`cargo build --release --locked` 退出码 **0**；`target/release/ClaudeSwitch.exe` 2,348,544 字节、时间 10:30:58、SHA-256 `62B94EF4EAAE854E3949B0D126AA75448099D167D3F7F5287924FE69EE73EFF3`；`ClaudeSwitchCli.exe` 保持 1,968,128 字节、时间 10:03:06、SHA-256 `D54418084A410F294E4FCD017103320EB9FFBFC88DE67A34C3FCA998DD1FD7EA`（本轮仅 GUI 改动）。锁释放后重跑 `cargo test --locked --test cli_acceptance -- --test-threads=1`：**4 passed**。未改版本号、未提交、未生成 zip。

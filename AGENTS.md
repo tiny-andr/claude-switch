@@ -66,7 +66,7 @@ ClaudeSwitch（`claude-switch`）是管理 Claude Code 模型供应商配置的 
 - 语言/工具链：Rust 1.85+，edition 2024，Windows 目标使用 MSVC 工具链；当前机器为 rustc/cargo 1.100.1。
 - 平台：Windows 10/11 x64 提供原生 GUI + CLI；Linux x86_64 只提供控制台 CLI（Linux 上 `ClaudeSwitch` 只是打印提示的占位程序）。
 - 形态：便携、无安装器、无后台服务、无 WebView/Electron。GUI 直接用 `windows-sys` 调 Win32/GDI ClearType/WinHTTP；圆角、圆、渐变和圆形裁剪由自有 CPU 解析覆盖率光栅化（不再依赖 GDI+）。
-- 依赖刻意保持很少：`serde`、`serde_json`、`zeroize`；Windows 上 `windows-sys`，非 Windows 上 `ureq`（rustls/ring）。新增 crate 前先确认确有必要，不要引入 GUI 框架或异步运行时。
+- 依赖刻意保持很少：`serde`、`serde_json`、`zeroize`、`base64`；`ureq`（rustls/ring，启用 `socks-proxy`）在所有平台用于显式代理与旧非 Windows 传输；Windows 另有 `windows-sys`。新增 crate 前先确认确有必要，不要引入 GUI 框架或异步运行时。
 - 三个发布目标：`ClaudeSwitch`（`src/main.rs`）、`ClaudeSwitchCli`（`src/bin/ClaudeSwitchCli.rs`）、库 `claude_switch`（`src/lib.rs`）。
 
 ## 2. 常用命令
@@ -97,8 +97,10 @@ Linux 只构建 CLI：`cargo build --release --locked --bin ClaudeSwitchCli`，�
 | `src/vault.rs` | 供应商库 `state.dat`：Windows 为 DPAPI（CurrentUser）密文；Linux 为 0600 明文 JSON；完整性校验与原子替换。 |
 | `src/service.rs` | `AppService` 集成层：供应商 CRUD、apply/undo、写前日志 `pending`、历史、崩溃恢复、Key 信任登记。GUI 与 CLI 共用。 |
 | `src/guard.rs` | 写入前检测运行中的 Claude Code 会话；只有全部明确 `idle` 才放行。 |
-| `src/netcheck.rs` | 用户触发的 Key 检测（最小 `POST /v1/messages`）与模型列表拉取；WinHTTP（Windows）/ ureq（其他平台）。`KeyCheckResult.raw_http` 保留上游真实状态/正文（含非 200，受 1 MiB 上限约束），只供 GUI 原始响应弹窗；CLI/日志/摘要契约不变。仅对官方 `opencode.ai` 的 `/inference/go/v1/messages` 和 `/inference/go/anthropic/v1/messages`（模板/已有库的 Base URL 为 `.../inference/go/anthropic`）追加 `x-opencode-session`（每次 OS 随机 UUIDv4，非凭据、不持久化/不记录）；其他主机/路径不加，模型列表 GET 不加。不要缩成只认短前缀，否则真实 Go 配置仍会 `MissingSessionID`。 |
-| `src/update.rs` | 依赖为零的手动 GitHub 最新 Release 检查（公开 API、HTTPS、15 秒、1 MiB、不跟随重定向、无凭据）；仅在设置里点击后调用，不下载安装。 |
+| `src/netcheck.rs` | 用户触发的 Key 检测（最小 `POST /v1/messages`）与模型列表拉取；无代理旧接口走 WinHTTP（Windows）/ ureq 环境代理（其他平台），`*_with_proxy` 读取保存的偏好：启用时统一经 `proxy::configure_agent` 的 ureq+rustls 显式代理（WinHTTP 无 SOCKS5），关闭时直连。`KeyCheckResult.raw_http` 保留上游真实状态/正文（含非 200，受 1 MiB 上限约束），只供 GUI 原始响应弹窗；CLI/日志/摘要契约不变。仅对官方 `opencode.ai` 的 `/inference/go/v1/messages` 和 `/inference/go/anthropic/v1/messages`（模板/已有库的 Base URL 为 `.../inference/go/anthropic`）追加 `x-opencode-session`（每次 OS 随机 UUIDv4，非凭据、不持久化/不记录）；其他主机/路径不加，模型列表 GET 不加。不要缩成只认短前缀，否则真实 Go 配置仍会 `MissingSessionID`。 |
+| `src/update.rs` | 依赖为零的手动 GitHub 最新 Release 检查（公开 API、HTTPS、15 秒、1 MiB、不跟随重定向、无凭据）；仅在设置里点击后调用，不下载安装。`check_latest_with_proxy` 经保存的代理，认证/配置错误分别映射 `ProxyAuth` / `ProxyInvalid`。 |
+| `src/proxy.rs` | 设置里的出站代理后端：默认开启的本地 `127.0.0.1:7897` HTTP 代理，可选 SOCKS5、主机/IPv4、端口、可选成对用户名密码；校验、`ureq` 显式路由、Key/模型/更新共用的传输配置、认证/超时/不可达分类、测试代理（固定匿名 HTTPS GET `api.github.com/zen`，15 秒）。`proxy.dat` 与 `state.dat` 同目录，Windows 整份载荷 CurrentUser DPAPI（独立附加熵）/Linux 0600 明文，密码不写 `prefs.json`、日志、结果或错误。CLI `models`/`check` 只读沿用已保存文件；不存在时保留旧系统/环境代理行为。代理只作用于 ClaudeSwitch 自身请求，不写 Claude Code 的配置或环境变量。 |
+| `tests/proxy_transport.rs` | 只用回环 socket 与假凭据的代理端到端测试：SOCKS5 RFC 1929、HTTP 前向 Basic/无认证、密码特殊字符、407/SOCKS 认证失败映射、代理头不泄露到源站、拒绝与静默代理分类、禁用/非法配置。 |
 | `src/instance.rs` | 单写者运行锁：Windows `Local\` 命名互斥体，Linux `flock`；被占用时 CLI 返回 `APP_BUSY`（退出码 3）。 |
 | `src/autostart.rs` | Windows 每用户开机自启开关（`HKCU\...\Run`），注册表是唯一实时状态来源。GUI 首次运行的默认开启决策在 `ui.rs::init_autostart/default_autostart_action`：尊重已启用或 Windows 明确停用的状态，只启用一次并记标记。 |
 | `src/i18n.rs` | 界面文案表、语言选择、`prefs.json`（语言、`mask_keys` 默认 true、`autostart_default_applied` 一次性标记；不存实时自启状态）、按语言估算文本宽度与旧工具行菜单布局（工具行现仅历史/测试）。 |
@@ -133,7 +135,7 @@ Linux 只构建 CLI：`cargo build --release --locked --bin ClaudeSwitchCli`，�
 ### 外部请求与文件
 
 - 在线请求只由用户主动操作触发；模型列表/检测的 URL 推导、认证头、超时（15 秒）、1 MiB 上限、不跟随重定向、私有地址直连等逻辑 GUI 与 CLI 共用，不要分叉。检测仅单选模型，经右键上下文菜单一个动作触发，无自动后台检测。OpenCode Go 的路由头仅由 `netcheck::prepare_request` 按两个官方端点路径精确判定后附加（包括模板所用的 `/inference/go/anthropic/v1/messages`），不扩到通用网关/模型列表，不进入日志或 `raw_http`。
-- GitHub 更新检查（`src/update.rs`）同样只在用户点击设置里的按钮时发 HTTPS GET 到 `tiny-andr/claude-switch` 的公开 latest release API；不发送 Key/凭据，15 秒、1 MiB、不跟随重定向，只报告不下载安装；关闭设置或退出时取消并回收线程。
+- GitHub 更新检查（`src/update.rs`）同样只在用户点击设置里的按钮时发 HTTPS GET 到 `tiny-andr/claude-switch` 的公开 latest release API；不发送 Key/凭据，15 秒、1 MiB、不跟随重定向，只报告不下载安装；关闭设置或退出时取消并回收线程。GUI 的更新检查、Key 检测、模型拉取与代理测试，以及 CLI `models`/`check` 均按保存的代理偏好路由：启用只走显式 SOCKS5/HTTP 代理（含 CONNECT 与本地目标），关闭直连；代理凭据只交给代理。
 - 供应商库写入使用原子替换和完整性校验；GUI 与 CLI 共用同一把单写者锁，测试里通过注入 guard/临时路径隔离，不要关闭生产锁。
 - 开机自启只写当前用户 `HKCU`，实时开关状态永远从注册表读回，不在 `prefs.json` 另存一份；关闭时同时清理 `Run` 值与同名 `StartupApproved` 记录，保留用户通过系统界面停用的决定。`prefs.json` 只保存一次性默认迁移标记 `autostart_default_applied`：首次运行默认开启，已启用或 Windows 明确停用则保留，注册表不可用则稍后重试，只有成功启用才落标记。测试只能碰隔离的临时注册表键（如 `HKCU\Software\ClaudeSwitchAutostartTest-*`）并清理。默认决策本身是纯函数单测；**启动沙箱 GUI 做截图/手工验证前，必须把沙箱 `prefs.json` 预置为 `"autostart_default_applied": true`（及所需 `language`/`mask_keys`），否则首次运行会真实写用户的 Run 启动项。** 不要对真实注册表验证默认开启。
 

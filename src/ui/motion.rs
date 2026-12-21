@@ -110,10 +110,11 @@ impl ToggleTween {
 pub enum ToggleKind {
     Autostart = 0,
     Mask = 1,
+    Proxy = 2,
 }
 
 impl ToggleKind {
-    pub const ALL: [ToggleKind; 2] = [ToggleKind::Autostart, ToggleKind::Mask];
+    pub const ALL: [ToggleKind; 3] = [ToggleKind::Autostart, ToggleKind::Mask, ToggleKind::Proxy];
 }
 
 /// Small UI-owned state for directly-interpolated controls. Free of Win32 handles so it is
@@ -121,12 +122,12 @@ impl ToggleKind {
 #[derive(Clone, Debug)]
 pub struct MotionState {
     pub reduced: bool,
-    toggles: [Option<ToggleTween>; 2],
+    toggles: [Option<ToggleTween>; 3],
 }
 
 impl MotionState {
     pub fn new(reduced: bool) -> Self {
-        Self { reduced, toggles: [None, None] }
+        Self { reduced, toggles: [None, None, None] }
     }
 
     /// Current animated 0..=1 value for a toggle, or `None` when it is at rest.
@@ -154,7 +155,7 @@ impl MotionState {
     }
 
     pub fn stop_all_tweens(&mut self) {
-        self.toggles = [None, None];
+        self.toggles = [None, None, None];
     }
 
     /// Update the accessibility preference. Turning reduced motion on cancels travel so the
@@ -201,11 +202,16 @@ pub struct SettingsFx {
     /// Knob travel 0 = off, 1 = on. Always the target value when reduced motion is requested.
     pub autostart: f32,
     pub mask: f32,
+    pub proxy: f32,
 }
 
 impl SettingsFx {
-    pub fn settled(autostart_on: bool, mask_keys: bool) -> Self {
-        Self { autostart: if autostart_on { 1.0 } else { 0.0 }, mask: if mask_keys { 1.0 } else { 0.0 } }
+    pub fn settled(autostart_on: bool, mask_keys: bool, proxy_enabled: bool) -> Self {
+        Self {
+            autostart: if autostart_on { 1.0 } else { 0.0 },
+            mask: if mask_keys { 1.0 } else { 0.0 },
+            proxy: if proxy_enabled { 1.0 } else { 0.0 },
+        }
     }
 }
 
@@ -291,8 +297,8 @@ mod tests {
         assert_eq!(lerp(4.0, 8.0, -3.0), 4.0);
         assert_eq!(lerp(4.0, 8.0, 2.0), 8.0);
         assert_eq!(lerp(4.0, 8.0, f32::NAN), 8.0);
-        let fx = SettingsFx::settled(true, false);
-        assert_eq!((fx.autostart, fx.mask), (1.0, 0.0));
+        let fx = SettingsFx::settled(true, false, true);
+        assert_eq!((fx.autostart, fx.mask, fx.proxy), (1.0, 0.0, 1.0));
     }
 
     #[test]

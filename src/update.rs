@@ -5,8 +5,9 @@
 //! 不发送任何 Key、Token、Cookie 或本机供应商信息。
 //!
 //! 实现要点：
-//! - 传输与 `netcheck` 保持一致：Windows 走 WinHTTP（系统代理自动发现，回环与局域网私有地址
-//!   直连，不关闭 TLS 校验，不跟随重定向）；非 Windows 走 ureq + rustls（同样不跟随重定向）。
+//! - 传输与 `netcheck` 共用代理策略：无代理参数的旧接口 Windows 走 WinHTTP（系统代理自动发现，
+//!   回环与局域网私有地址直连），其他平台走 ureq 环境代理。`*_with_proxy` 在启用时显式走所选
+//!   SOCKS5 或 HTTP 代理（含 CONNECT），关闭时直连；不关闭 TLS 校验，不跟随重定向。
 //! - 阻塞的传输调用放在工作线程里；调用线程以 ≤250ms 的粒度轮询取消标志与总 deadline。
 //! - 响应体最多读取 1 MiB（超出返回 `TooLarge`），非 200 响应不读取正文。
 //! - 结果只包含结构化的机器可读状态与固定数据，不携带响应原文、请求头或任何秘密；
@@ -19,13 +20,14 @@
 use std::cmp::Ordering as CmpOrdering;
 #[cfg(windows)]
 use std::ffi::c_void;
-#[cfg(not(windows))]
 use std::io::Read as _;
 #[cfg(windows)]
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
+
+use crate::proxy::{self, ProxyConfig, ProxyRoute};
 
 /// 默认总超时预算：15 秒。
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -55,8 +57,8 @@ const GITHUB_API_VERSION: &str = "2022-11-28";
 /// 更新检查的机器可读状态。
 ///
 /// 成功类：`UpdateAvailable` / `UpToDate` / `NoReleases`；
-/// 失败类：`Cancelled` / `Timeout` / `Network` / `Http(code)` / `RateLimited` /
-/// `InvalidResponse` / `TooLarge` / `InvalidInput`。
+/// 失败类：`Cancelled` / `Timeout` / `Network` / `ProxyAuth` / `ProxyInvalid` /
+/// `Http(code)` / `RateLimited` / `InvalidResponse` / `TooLarge` / `InvalidInput`。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateStatus {
     /// 远端最新正式/预发布版本高于当前版本。`latest` 已去掉前缀 `v`、忽略 build 元数据；
@@ -72,6 +74,10 @@ pub enum UpdateStatus {
     Timeout,
     /// 无法连接、DNS/代理/TLS 失败或线程启动失败；不包含底层错误原文。
     Network,
+    /// 配置的代理拒绝了凭据（HTTP 407 或 SOCKS5 认证失败）。
+    ProxyAuth,
+    /// 启用了代理，但代理地址、端口或认证字段未通过校验。
+    ProxyInvalid,
     /// 收到了非 200 的 HTTP 响应（404/429/限流 403 除外），携带状态码。
     Http(u16),
     /// GitHub 限流：HTTP 429，或 HTTP 403 且 `x-ratelimit-remaining: 0` / 带 `Retry-After`。
@@ -118,6 +124,22 @@ pub fn check_latest(cancel: &AtomicBool, timeout: Duration) -> UpdateCheckResult
     check_latest_at(GITHUB_LATEST_RELEASE_URL, cancel, timeout)
 }
 
+/// GUI entry point: enabled uses only the configured SOCKS5 / HTTP(S) proxy; disabled uses
+/// a direct connection. Legacy [`check_latest`] keeps its system-proxy behavior.
+pub fn check_latest_with_proxy(
+    config: &ProxyConfig,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> UpdateCheckResult {
+    let started = Instant::now();
+    let current = env!("CARGO_PKG_VERSION");
+    let route = match ProxyRoute::from_config(config) {
+        Ok(route) => route,
+        Err(_) => return simple_result(UpdateStatus::ProxyInvalid, current, started, None),
+    };
+    check_latest_at_with_route(GITHUB_LATEST_RELEASE_URL, cancel, timeout, Some(route))
+}
+
 /// 与 [`check_latest`] 相同，但允许注入端点和总超时（供回环 mock 测试使用）。
 ///
 /// `endpoint` 必须是绝对的 `http://` 或 `https://` URL；生产路径只应传入
@@ -126,6 +148,32 @@ pub fn check_latest_at(
     endpoint: &str,
     cancel: &AtomicBool,
     timeout: Duration,
+) -> UpdateCheckResult {
+    check_latest_at_with_route(endpoint, cancel, timeout, None)
+}
+
+/// Loopback-testable variant of [`check_latest_with_proxy`] with an explicit endpoint.
+/// Production uses only [`GITHUB_LATEST_RELEASE_URL`].
+pub fn check_latest_at_with_proxy(
+    endpoint: &str,
+    config: &ProxyConfig,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> UpdateCheckResult {
+    let started = Instant::now();
+    let current = env!("CARGO_PKG_VERSION");
+    let route = match ProxyRoute::from_config(config) {
+        Ok(route) => route,
+        Err(_) => return simple_result(UpdateStatus::ProxyInvalid, current, started, None),
+    };
+    check_latest_at_with_route(endpoint, cancel, timeout, Some(route))
+}
+
+fn check_latest_at_with_route(
+    endpoint: &str,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    route: Option<ProxyRoute>,
 ) -> UpdateCheckResult {
     let started = Instant::now();
     let current = env!("CARGO_PKG_VERSION");
@@ -150,7 +198,7 @@ pub fn check_latest_at(
     let spawned = std::thread::Builder::new()
         .name("update-check-http".to_string())
         .spawn(move || {
-            let outcome = run_transport(prepared, timeout, &worker_cancel);
+            let outcome = run_transport(prepared, timeout, &worker_cancel, route.as_ref());
             let _ = tx.send(outcome);
         });
     if spawned.is_err() {
@@ -217,6 +265,7 @@ enum TransportOutcome {
     Timeout,
     Cancelled,
     Network,
+    ProxyAuth,
     TooLarge,
 }
 
@@ -229,6 +278,9 @@ fn finish_outcome(
         TransportOutcome::Timeout => simple_result(UpdateStatus::Timeout, current, started, None),
         TransportOutcome::Cancelled => {
             simple_result(UpdateStatus::Cancelled, current, started, None)
+        }
+        TransportOutcome::ProxyAuth => {
+            simple_result(UpdateStatus::ProxyAuth, current, started, None)
         }
         TransportOutcome::Network => simple_result(UpdateStatus::Network, current, started, None),
         // 只有状态 200 之后才会读取正文，因此超限时状态行已知。
@@ -708,7 +760,7 @@ fn query_response_header(request: *mut c_void, name: &str) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn run_transport(
+fn run_transport_winhttp(
     prepared: PreparedRequest,
     timeout: Duration,
     cancel: &AtomicBool,
@@ -900,7 +952,6 @@ fn run_transport(
 }
 
 /// 把底层 I/O 错误归类为超时或一般网络错误（不携带任何服务端/请求内容）。
-#[cfg(not(windows))]
 fn classify_io_error(err: &std::io::Error) -> TransportOutcome {
     if matches!(
         err.kind(),
@@ -915,48 +966,41 @@ fn classify_io_error(err: &std::io::Error) -> TransportOutcome {
     TransportOutcome::Network
 }
 
-#[cfg(not(windows))]
 fn classify_transport_error(err: &ureq::Transport) -> TransportOutcome {
-    use std::error::Error as _;
-    if let Some(mut source) = err.source() {
-        loop {
-            if let Some(io_err) = source.downcast_ref::<std::io::Error>() {
-                return classify_io_error(io_err);
-            }
-            match source.source() {
-                Some(next) => source = next,
-                None => break,
-            }
-        }
+    use crate::proxy::ProxyTestStatus;
+    match proxy::classify_transport(err) {
+        ProxyTestStatus::AuthFailed => TransportOutcome::ProxyAuth,
+        ProxyTestStatus::Timeout => TransportOutcome::Timeout,
+        ProxyTestStatus::Cancelled => TransportOutcome::Cancelled,
+        _ => TransportOutcome::Network,
     }
-    let message = err.message().unwrap_or("");
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("timed out") || lower.contains("timeout") {
-        return TransportOutcome::Timeout;
-    }
-    TransportOutcome::Network
 }
 
-#[cfg(not(windows))]
-fn run_transport(
+/// ureq + rustls transport used on Unix and for explicit proxies on Windows. Legacy routes
+/// keep the loopback/private environment-proxy bypass; explicit routes pinned by the caller
+/// send every destination (including localhost test endpoints) through the configured proxy.
+fn run_transport_ureq(
     prepared: PreparedRequest,
     timeout: Duration,
     cancel: &AtomicBool,
+    route: Option<&ProxyRoute>,
 ) -> TransportOutcome {
     if cancel.load(Ordering::SeqCst) {
         return TransportOutcome::Cancelled;
     }
     let started = Instant::now();
 
-    // 回环与局域网私有地址禁用环境代理；其余地址沿用环境代理设置。
-    // 不跟随重定向（redirects(0)）；只带静态公开请求头，不含任何凭据。
-    let agent = ureq::AgentBuilder::new()
-        .user_agent(USER_AGENT)
-        .redirects(0)
-        .try_proxy_from_env(!prepared.direct)
-        .timeout_connect(timeout)
-        .timeout(timeout)
-        .build();
+    // 不跟随重定向；只带静态公开请求头，不携带任何 API 凭据。
+    let agent = match proxy::configure_agent(
+        ureq::AgentBuilder::new(),
+        route,
+        !prepared.direct,
+        USER_AGENT,
+        timeout,
+    ) {
+        Ok(builder) => builder.build(),
+        Err(()) => return TransportOutcome::Network,
+    };
 
     let host = if prepared.host.contains(':') && !prepared.host.starts_with('[') {
         format!("[{}]", prepared.host)
@@ -971,15 +1015,21 @@ fn run_transport(
         prepared.path
     );
 
-    let response = agent
+    let mut request = agent
         .get(&url)
         .set("Accept", GITHUB_ACCEPT)
-        .set("X-GitHub-Api-Version", GITHUB_API_VERSION)
-        .call();
+        .set("X-GitHub-Api-Version", GITHUB_API_VERSION);
+    if let Some(auth) = proxy::plain_http_proxy_authorization(route, prepared.https) {
+        request = request.set("Proxy-Authorization", &auth);
+    }
+    let response = request.call();
 
     let response = match response {
         Ok(response) => response,
         Err(ureq::Error::Status(status, response)) => {
+            if status == 407 {
+                return TransportOutcome::ProxyAuth;
+            }
             // 非 200 不读取正文，与 Windows 路径一致。
             let rate_limited = if status == 403 || status == 429 {
                 is_rate_limited(
@@ -1002,6 +1052,9 @@ fn run_transport(
     };
 
     let status = response.status();
+    if status == 407 {
+        return TransportOutcome::ProxyAuth;
+    }
     if status != 200 {
         let rate_limited = if status == 403 || status == 429 {
             is_rate_limited(
@@ -1044,6 +1097,27 @@ fn run_transport(
         body,
         rate_limited: false,
     }
+}
+
+fn run_transport(
+    prepared: PreparedRequest,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    route: Option<&ProxyRoute>,
+) -> TransportOutcome {
+    #[cfg(windows)]
+    {
+        // Preserve WinHTTP for legacy/system and user-selected direct mode. Explicit proxies
+        // use the shared ureq + rustls stack because WinHTTP has no SOCKS5 client.
+        if !matches!(route, Some(ProxyRoute::Explicit(_))) {
+            let mut prepared = prepared;
+            if matches!(route, Some(ProxyRoute::Direct)) {
+                prepared.direct = true;
+            }
+            return run_transport_winhttp(prepared, timeout, cancel);
+        }
+    }
+    run_transport_ureq(prepared, timeout, cancel, route)
 }
 
 // ---------------------------------------------------------------------------

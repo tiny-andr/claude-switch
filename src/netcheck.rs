@@ -7,15 +7,18 @@
 //! 本模块不写日志、不读写文件或配置，只访问所选 Provider 的端点。
 //!
 //! 实现要点：
-//! - 传输走 WinHTTP：系统代理自动发现（回环及局域网私有地址用 NO_PROXY 直连，避免 Key 经过系统代理），
-//!   不关闭 TLS 证书校验，不跟随重定向（避免把认证头带到别的站点）。
-//! - 阻塞的 WinHTTP 调用放在工作线程里；调用线程以 ≤250ms 的粒度轮询取消与总 deadline。
+//! - 无代理参数的旧接口保留原传输：Windows 走 WinHTTP（系统代理自动发现，回环及局域网私有地址
+//!   NO_PROXY 直连），其他平台走 ureq 环境代理。始终校验证书、不跟随重定向。
+//! - `*_with_proxy` 读取保存的代理偏好：启用时必须显式走所选 SOCKS5 或 HTTP 代理（HTTPS 经
+//!   CONNECT 隧道），包括本地地址在内都不回退系统/环境代理；关闭时直接连接。显式代理统一走
+//!   `proxy::configure_agent` 的 ureq + rustls（WinHTTP 不支持 SOCKS5）。代理凭据只交给代理，
+//!   不写日志、不进结果摘要、不发给上游供应商。
+//! - 阻塞传输调用放在工作线程里；调用线程以 ≤250ms 的粒度轮询取消与总 deadline。
 //! - 响应体最多读取 1 MiB（超出返回 ProtocolError）。
 
 use std::collections::HashSet;
 #[cfg(windows)]
 use std::ffi::c_void;
-#[cfg(not(windows))]
 use std::io::Read as _;
 #[cfg(windows)]
 use std::ptr;
@@ -28,6 +31,7 @@ use crate::model::{
     is_local_or_private_host, messages_endpoint, normalize_base_url, normalize_models_list_url,
     validate_claude_base_url, AuthMode, Provider,
 };
+use crate::proxy::{self, ProxyConfig, ProxyRoute};
 use zeroize::Zeroize;
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -124,6 +128,41 @@ pub fn check_key_with_timeout(
     cancel: &AtomicBool,
     timeout: Duration,
 ) -> KeyCheckResult {
+    check_key_with_route(provider, model, cancel, timeout, None)
+}
+
+/// Key check using the saved proxy preference: enabled uses only the configured SOCKS5 or
+/// HTTP proxy; disabled forces a direct connection. Unlike the legacy functions above there
+/// is no system/environment proxy fallback.
+pub fn check_key_with_proxy(
+    provider: &Provider,
+    model: &str,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    config: &ProxyConfig,
+) -> KeyCheckResult {
+    let started = Instant::now();
+    let route = match ProxyRoute::from_config(config) {
+        Ok(route) => route,
+        Err(err) => {
+            return text_result(
+                KeyCheckStatus::InvalidInput,
+                None,
+                started,
+                &format!("代理设置无效：{err}"),
+            );
+        }
+    };
+    check_key_with_route(provider, model, cancel, timeout, Some(route))
+}
+
+fn check_key_with_route(
+    provider: &Provider,
+    model: &str,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    route: Option<ProxyRoute>,
+) -> KeyCheckResult {
     let started = Instant::now();
 
     if cancel.load(Ordering::SeqCst) {
@@ -150,7 +189,7 @@ pub fn check_key_with_timeout(
     let spawned = std::thread::Builder::new()
         .name("netcheck-http".to_string())
         .spawn(move || {
-            let outcome = run_attempt(prepared, timeout);
+            let outcome = run_attempt(prepared, timeout, route.as_ref());
             let _ = tx.send(outcome);
         });
     if spawned.is_err() {
@@ -200,6 +239,39 @@ pub fn fetch_models_with_timeout(
     cancel: &AtomicBool,
     timeout: Duration,
 ) -> ModelListResult {
+    fetch_models_with_route(provider, cancel, timeout, None)
+}
+
+/// Model-list fetch using the saved proxy preference (enabled = explicit SOCKS5 / HTTP proxy,
+/// disabled = direct). The URL, request headers, response parsing and limits are identical
+/// to [`fetch_models_with_timeout`].
+pub fn fetch_models_with_proxy(
+    provider: &Provider,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    config: &ProxyConfig,
+) -> ModelListResult {
+    let started = Instant::now();
+    let route = match ProxyRoute::from_config(config) {
+        Ok(route) => route,
+        Err(err) => {
+            return models_text_result(
+                ModelListStatus::InvalidInput,
+                None,
+                started,
+                &format!("代理设置无效：{err}"),
+            );
+        }
+    };
+    fetch_models_with_route(provider, cancel, timeout, Some(route))
+}
+
+fn fetch_models_with_route(
+    provider: &Provider,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    route: Option<ProxyRoute>,
+) -> ModelListResult {
     let started = Instant::now();
 
     if cancel.load(Ordering::SeqCst) {
@@ -226,7 +298,7 @@ pub fn fetch_models_with_timeout(
     let spawned = std::thread::Builder::new()
         .name("netcheck-models".to_string())
         .spawn(move || {
-            let outcome = fetch_models_worker(&worker_provider, &inner_cancel, started, timeout);
+            let outcome = fetch_models_worker(&worker_provider, &inner_cancel, started, timeout, route.as_ref());
             let _ = tx.send(outcome);
         });
     if spawned.is_err() {
@@ -298,6 +370,7 @@ fn fetch_models_worker(
     cancel: &AtomicBool,
     started: Instant,
     timeout: Duration,
+    route: Option<&ProxyRoute>,
 ) -> ModelListResult {
     let mut models: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -343,11 +416,19 @@ fn fetch_models_worker(
             }
         };
 
-        let (status, body) = match run_attempt(prepared, timeout - elapsed) {
+        let (status, body) = match run_attempt(prepared, timeout - elapsed, route) {
             AttemptResult::Response { status, body, .. } => (status, body),
             AttemptResult::Timeout => return models_timeout_result(started),
             AttemptResult::Cancelled => {
                 return models_text_result(ModelListStatus::Cancelled, None, started, "拉取已取消");
+            }
+            AttemptResult::ProxyAuth => {
+                return models_text_result(
+                    ModelListStatus::NetworkError,
+                    None,
+                    started,
+                    "代理认证失败：请检查代理用户名和密码",
+                );
             }
             AttemptResult::Network => {
                 return models_text_result(
@@ -961,8 +1042,9 @@ fn parse_endpoint(url: &str) -> Option<EndpointParts> {
 enum AttemptResult {
     Response { status: u16, body: Vec<u8>, truncated: bool },
     Timeout,
-    #[cfg_attr(not(windows), allow(dead_code))]
     Cancelled,
+    /// The proxy rejected the configured credentials (HTTP 407 or SOCKS5 auth failure).
+    ProxyAuth,
     Network,
     TooLarge,
 }
@@ -1020,7 +1102,7 @@ fn classify_winhttp_error(code: u32) -> AttemptResult {
 }
 
 #[cfg(windows)]
-fn run_attempt(prepared: PreparedRequest, timeout: Duration) -> AttemptResult {
+fn run_attempt_winhttp(prepared: PreparedRequest, timeout: Duration) -> AttemptResult {
     use windows_sys::Win32::Networking::WinHttp::{
         WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
         WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
@@ -1180,7 +1262,6 @@ fn run_attempt(prepared: PreparedRequest, timeout: Duration) -> AttemptResult {
 }
 
 /// 把底层 I/O 错误归类为超时或一般网络错误（不携带任何服务端/请求内容）。
-#[cfg(not(windows))]
 fn classify_io_error(err: &std::io::Error) -> AttemptResult {
     if matches!(
         err.kind(),
@@ -1195,36 +1276,23 @@ fn classify_io_error(err: &std::io::Error) -> AttemptResult {
     AttemptResult::Network
 }
 
-#[cfg(not(windows))]
+/// Maps ureq transport failures to the same small result vocabulary for direct and proxied
+/// requests. Proxy authentication errors are kept distinct so the user can fix credentials.
 fn classify_transport_error(err: &ureq::Transport) -> AttemptResult {
-    use std::error::Error as _;
-    if let Some(mut source) = err.source() {
-        loop {
-            if let Some(io_err) = source.downcast_ref::<std::io::Error>() {
-                return classify_io_error(io_err);
-            }
-            match source.source() {
-                Some(next) => source = next,
-                None => break,
-            }
-        }
+    use crate::proxy::ProxyTestStatus;
+    match proxy::classify_transport(err) {
+        ProxyTestStatus::AuthFailed => AttemptResult::ProxyAuth,
+        ProxyTestStatus::Timeout => AttemptResult::Timeout,
+        ProxyTestStatus::Cancelled => AttemptResult::Cancelled,
+        _ => AttemptResult::Network,
     }
-    let message = err.message().unwrap_or("");
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("timed out") || lower.contains("timeout") {
-        return AttemptResult::Timeout;
-    }
-    if let Some(io_err) = err
-        .source()
-        .and_then(|source| source.downcast_ref::<std::io::Error>())
-    {
-        return classify_io_error(io_err);
-    }
-    AttemptResult::Network
 }
 
-#[cfg(not(windows))]
 fn read_ureq_response(response: ureq::Response, status: u16) -> AttemptResult {
+    if status == 407 {
+        // HTTP proxy demanded different credentials for a plain-HTTP request.
+        return AttemptResult::ProxyAuth;
+    }
     let mut body: Vec<u8> = Vec::new();
     let mut truncated = false;
     let mut reader = response.into_reader().take((MAX_BODY_BYTES + 1) as u64);
@@ -1250,17 +1318,24 @@ fn read_ureq_response(response: ureq::Response, status: u16) -> AttemptResult {
     AttemptResult::Response { status, body, truncated }
 }
 
-#[cfg(not(windows))]
-fn run_attempt(prepared: PreparedRequest, timeout: Duration) -> AttemptResult {
-    // 回环与局域网私有地址禁用环境代理，避免 Key 经过代理；其余地址沿用环境代理设置。
-    // 不跟随重定向（redirects(0)），避免把认证头带到别的站点。
-    let agent = ureq::AgentBuilder::new()
-        .user_agent(concat!("ClaudeSwitch/", env!("CARGO_PKG_VERSION"), " netcheck"))
-        .redirects(0)
-        .try_proxy_from_env(!prepared.direct)
-        .timeout_connect(timeout)
-        .timeout(timeout)
-        .build();
+/// Shared ureq + rustls attempt used on Unix and for every explicit proxy on Windows.
+/// Legacy routes preserve the old private/loopback environment-proxy bypass; an explicit
+/// user proxy applies to every destination, including localhost providers.
+fn run_attempt_ureq(
+    prepared: PreparedRequest,
+    timeout: Duration,
+    route: Option<&ProxyRoute>,
+) -> AttemptResult {
+    let agent = match proxy::configure_agent(
+        ureq::AgentBuilder::new(),
+        route,
+        !prepared.direct,
+        concat!("ClaudeSwitch/", env!("CARGO_PKG_VERSION"), " netcheck"),
+        timeout,
+    ) {
+        Ok(builder) => builder.build(),
+        Err(()) => return AttemptResult::Network,
+    };
 
     let host = if prepared.host.contains(':') && !prepared.host.starts_with('[') {
         format!("[{}]", prepared.host)
@@ -1284,6 +1359,11 @@ fn run_attempt(prepared: PreparedRequest, timeout: Duration) -> AttemptResult {
             request = request.set(name.trim(), value.trim());
         }
     }
+    // ureq 2.x attaches Basic proxy auth only to HTTPS CONNECT. For a plain-HTTP target sent
+    // to an HTTP proxy, add the header to the proxy request only (never to origin HTTPS).
+    if let Some(auth) = proxy::plain_http_proxy_authorization(route, prepared.https) {
+        request = request.set("Proxy-Authorization", &auth);
+    }
 
     let response = if prepared.method == "POST" {
         request.send_bytes(&prepared.body)
@@ -1302,6 +1382,22 @@ fn run_attempt(prepared: PreparedRequest, timeout: Duration) -> AttemptResult {
     read_ureq_response(response, status)
 }
 
+fn run_attempt(prepared: PreparedRequest, timeout: Duration, route: Option<&ProxyRoute>) -> AttemptResult {
+    #[cfg(windows)]
+    {
+        // Keep the native WinHTTP path for legacy/system and explicit-direct modes. Only a
+        // user-configured explicit proxy needs the SOCKS5-capable ureq transport.
+        if !matches!(route, Some(ProxyRoute::Explicit(_))) {
+            let mut prepared = prepared;
+            if matches!(route, Some(ProxyRoute::Direct)) {
+                prepared.direct = true;
+            }
+            return run_attempt_winhttp(prepared, timeout);
+        }
+    }
+    run_attempt_ureq(prepared, timeout, route)
+}
+
 // ---------------------------------------------------------------------------
 // 结果映射
 // ---------------------------------------------------------------------------
@@ -1313,6 +1409,12 @@ fn finish_attempt(attempt: AttemptResult, started: Instant) -> KeyCheckResult {
         AttemptResult::Cancelled => {
             text_result(KeyCheckStatus::Cancelled, None, started, "检测已取消")
         }
+        AttemptResult::ProxyAuth => text_result(
+            KeyCheckStatus::NetworkError,
+            None,
+            started,
+            "代理认证失败：请检查代理用户名和密码",
+        ),
         AttemptResult::Network => text_result(
             KeyCheckStatus::NetworkError,
             None,

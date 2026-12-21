@@ -246,11 +246,17 @@ fn dpapi_blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
 /// DPAPI CurrentUser 加密（`CRYPTPROTECT_UI_FORBIDDEN`，带固定应用 entropy）。
 #[cfg(windows)]
 fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    dpapi_protect_with(plaintext, DPAPI_ENTROPY)
+}
+
+/// Same CurrentUser protection with a caller-supplied application entropy value.
+#[cfg(windows)]
+pub(crate) fn dpapi_protect_with(plaintext: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>, String> {
     if plaintext.len() > MAX_PLAINTEXT_BYTES || plaintext.len() > u32::MAX as usize {
         return Err("本地数据过大，无法保存".to_string());
     }
     let input = dpapi_blob(plaintext);
-    let entropy = dpapi_blob(DPAPI_ENTROPY);
+    let entropy = dpapi_blob(entropy_bytes);
     let mut output = CRYPT_INTEGER_BLOB {
         cbData: 0,
         pbData: std::ptr::null_mut(),
@@ -282,11 +288,17 @@ fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
 /// DPAPI 解密。返回的明文 Vec 由调用方用 `Zeroizing` 包住。
 #[cfg(windows)]
 fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+    dpapi_unprotect_with(ciphertext, DPAPI_ENTROPY)
+}
+
+/// Counterpart of [`dpapi_protect_with`] for a caller-specific application entropy value.
+#[cfg(windows)]
+pub(crate) fn dpapi_unprotect_with(ciphertext: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>, String> {
     if ciphertext.is_empty() || ciphertext.len() > MAX_CIPHERTEXT_BYTES {
         return Err("本地数据损坏：密文长度无效".to_string());
     }
     let input = dpapi_blob(ciphertext);
-    let entropy = dpapi_blob(DPAPI_ENTROPY);
+    let entropy = dpapi_blob(entropy_bytes);
     let mut output = CRYPT_INTEGER_BLOB {
         cbData: 0,
         pbData: std::ptr::null_mut(),
@@ -361,7 +373,7 @@ fn create_temp_file(candidate: &Path) -> std::io::Result<File> {
 }
 
 /// 同目录临时文件（`create_new`，Unix 0600）→ `sync_all` → 原子替换；任何失败清理临时文件。
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut temp: Option<PathBuf> = None;
     for _ in 0..8 {
         let candidate = temp_path_for(path);

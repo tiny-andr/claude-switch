@@ -17,9 +17,12 @@ name = "ClaudeSwitchCli"
 path = "src/bin/ClaudeSwitchCli.rs"
 
 [dependencies]
+base64 = "0.22"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 zeroize = "1.9"
+# Explicit SOCKS5 / HTTP(S) proxy transport shares ureq + rustls on every platform.
+ureq = { version = "2.12", default-features = false, features = ["tls", "socks-proxy"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
@@ -47,8 +50,6 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-[target.'cfg(not(windows))'.dependencies]
-ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
 [profile.release]
 opt-level = "s"

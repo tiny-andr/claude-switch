@@ -108,6 +108,7 @@ printf '%s\n' "$MY_KEY" | ClaudeSwitchCli add --name Work --base-url https://api
   - 未设置 `models_url`：`GET {base_url}/v1/models?limit=1000`，带 `anthropic-version: 2023-06-01`、`Accept: application/json` 与按 `auth` 发送的 `Authorization: Bearer <key>` 或 `x-api-key: <key>`；按 Anthropic `has_more` + `last_id` 分页（最多 20 页、5000 个模型，重复游标即停）。
   - 设置了 `models_url`（OpenAI 兼容）：单次 `GET {models_url}/models`，只带 `Accept: application/json` 与 `Authorization: Bearer <key>`，不发送 `anthropic-version` 或 `x-api-key`。
   - 响应上限 1 MiB，不跟随重定向（避免把认证头带到别的地址），总超时 15 秒；解析代码与 GUI/WinHTTP 共用。
+  - 与 GUI 共用代理偏好：数据目录存在 `proxy.dat` 且其中 `enabled=true` 时，请求显式走保存的 SOCKS5 或 HTTP 代理（HTTPS 目标走 CONNECT，HTTP 目标由代理转发），不回退系统/环境代理；`enabled=false` 时直连并忽略残留字段。没有 `proxy.dat` 时保持旧的系统/环境代理行为。CLI 只读该文件，不创建也不修改它。
 - 成功时 stdout 为人读的一行一个模型 ID；`--json` 输出：
 
 ```json
@@ -115,11 +116,11 @@ printf '%s\n' "$MY_KEY" | ClaudeSwitchCli add --name Work --base-url https://api
 ```
 
   服务端返回合法空列表（HTTP 200 且 `data: []`）视为成功，`models` 为空数组（人读输出 `No models returned.`）。
-- 错误统一映射为结构化错误码（不回显响应正文或 Key）：`AUTH_FAILED`（HTTP 401/403）、`HTTP_ERROR`（其他非 200 状态；429 与 5xx `retryable:true`，其余 `false`）、`NETWORK_ERROR`（连接/DNS/TLS 失败，`retryable:true`）、`TIMEOUT`（`retryable:true`）、`PROTOCOL_ERROR`（非法 JSON、结构不符、超过 1 MiB 或分页异常）、`INVALID_PROVIDER`（保存的地址/Key 未通过发送前校验）。退出码：`INVALID_PROVIDER` 为 2，其余在线错误为 5。
+- 错误统一映射为结构化错误码（不回显响应正文或 Key）：`AUTH_FAILED`（HTTP 401/403）、`HTTP_ERROR`（其他非 200 状态；429 与 5xx `retryable:true`，其余 `false`）、`NETWORK_ERROR`（连接/DNS/TLS 失败，`retryable:true`）、`TIMEOUT`（`retryable:true`）、`PROTOCOL_ERROR`（非法 JSON、结构不符、超过 1 MiB 或分页异常）、`INVALID_PROVIDER`（保存的地址/Key 未通过发送前校验，或保存的已启用代理配置未通过校验，消息以 `代理设置无效：` 开头）。退出码：`INVALID_PROVIDER` 为 2，其余在线错误为 5。经代理时，代理认证被拒（HTTP `407` 或 SOCKS5 认证失败）映射为 `NETWORK_ERROR`（`retryable:true`），消息含 `代理认证失败`，不含代理密码；`proxy.dat` 本身损坏或不可读时为 `STATE_ERROR`（退出码 5），不会静默直连。
 
 ### `check --provider <ID> [--model <MODEL>] [--json]`
 
-- 与 GUI「测试所选 Key」同一探测：向 `{base_url}/v1/messages` 发送一条最小 Anthropic Messages 请求（`max_tokens: 32`、单条 `hi`、`stream: false`），使用供应商的认证方式与 Key。默认使用供应商默认模型（`models[0]`）；指定 `--model` 时必须是该供应商已保存的模型，否则返回 `MODEL_NOT_FOUND`（退出码 2）。
+- 与 GUI「测试所选 Key」同一探测：向 `{base_url}/v1/messages` 发送一条最小 Anthropic Messages 请求（`max_tokens: 32`、单条 `hi`、`stream: false`），使用供应商的认证方式与 Key；与 GUI「测试所选 Key」共用同一份代理偏好，规则同 `models`。默认使用供应商默认模型（`models[0]`）；指定 `--model` 时必须是该供应商已保存的模型，否则返回 `MODEL_NOT_FOUND`（退出码 2）。
 - 成功（HTTP 200 且响应为合法 Anthropic message 对象且 `content` 非空）输出：
 
 ```json
@@ -198,11 +199,12 @@ cargo build --release --locked --bin ClaudeSwitchCli
 - Claude 配置路径：`$HOME/.claude/settings.json`（对应 Windows 的 `%USERPROFILE%\.claude\settings.json`）；`HOME` 未设置时给出明确错误。
 - 本工具数据目录：`$XDG_DATA_HOME/claude-switch`（`XDG_DATA_HOME` 已设置且非空时），否则 `$HOME/.local/share/claude-switch`；对应 Windows 的 `%LOCALAPPDATA%\ClaudeSwitch`。
   - `state.dat`：Linux 上无 DPAPI，按约定保存 `AppData` 明文 JSON，文件权限固定 `0600`，临时文件 + 原子替换，加载/保存均执行与 Windows 相同的完整性校验。
+  - `proxy.dat`：与 GUI 共用的代理偏好，由 GUI 写入；Windows 为 CurrentUser DPAPI 密文，Linux 为权限 `0600` 的明文 JSON（同样采用原子替换）。CLI 的 `models` / `check` 只读取它，不保存密码到日志或输出。
   - `claude-switch.log`：脱敏业务日志；时间格式为本地时间 `YYYY-MM-DD HH:MM:SS`。
   - `claude-switch.lock`：单写者锁文件。
 - 单写者锁：对数据目录下的 `claude-switch.lock` 做非阻塞 `flock(LOCK_EX | LOCK_NB)`；被占用时与 Windows 一样返回 `APP_BUSY`（退出码 3）。Linux 没有 GUI 进程。
 - 会话 guard：扫描 `/proc` 识别 Claude Code CLI 进程（`claude`，以及命令行含 `@anthropic-ai/claude-code` 的 `node`/`bun`；排除 Claude Desktop 路径/名称），发现进程后运行 `claude agents --json`。判定语义与 Windows 相同：每个检测到的 PID 都必须明确为 `idle`；探测失败、超时、输出异常、缺少 PID 或非 `idle` 都返回 `CLAUDE_BUSY`（退出码 3）。
-- 在线检测（`models` / `check`）：Linux 通过 `ureq` + `rustls`（`ring` 加密后端、内置 `webpki-roots`）实现 HTTPS，执行正常证书校验，不 shell 出 curl；不跟随重定向，回环/局域网私有地址直连且不使用环境代理，其余地址沿用环境代理设置；URL 推导、请求头、超时（15 秒）、1 MiB 响应上限与响应解析和 Windows WinHTTP 路径共用同一套代码。Windows 仍使用原有 WinHTTP 实现。
+- 在线检测（`models` / `check`）：Linux 通过 `ureq` + `rustls`（`ring` 加密后端、内置 `webpki-roots`）实现 HTTPS，执行正常证书校验，不 shell 出 curl；不跟随重定向。存在保存的 `proxy.dat` 时按其偏好路由：启用则全程显式走所填 SOCKS5 或 HTTP 代理（HTTPS 使用 CONNECT，凭据只与代理握手或随代理请求发送；包含回环地址在内的目标也交给代理），关闭则直连。没有 `proxy.dat` 时保留旧行为：回环/局域网私有地址直连且不使用环境代理，其余地址沿用环境代理。Windows 在未保存代理或代理关闭时仍用 WinHTTP 直连（不走系统代理）；代理启用时因 WinHTTP 不支持 SOCKS5，两端统一走同一套 `ureq` + `rustls` 显式代理传输。URL 推导、请求头、超时（15 秒）、1 MiB 响应上限、代理校验与响应解析由 GUI 和 CLI 共用，不另写一套规则。
 
 ## 退出码与错误码
 
@@ -223,18 +225,18 @@ cargo build --release --locked --bin ClaudeSwitchCli
 |`INPUT_NOT_FOUND`|2|`import --in` 或 `--key-file` 指定的文件不存在|
 |`KEY_INPUT_ERROR`|2|Key 文件/标准输入不可读、不是普通文件、不是 UTF-8 或超过 64 KiB|
 |`INVALID_JSON`|2|导入文件不是合法 JSON、schema 不受支持、包含未知字段或供应商字段校验失败|
-|`INVALID_PROVIDER`|2|`add` / `edit` 字段未通过与 GUI 相同的校验（URL 规范化、至少一个模型、默认模型必须在模型列表中等），或在线请求发送前校验失败；库与 Claude 配置均不变|
+|`INVALID_PROVIDER`|2|`add` / `edit` 字段未通过与 GUI 相同的校验（URL 规范化、至少一个模型、默认模型必须在模型列表中等），或在线请求发送前校验失败（含保存的已启用代理配置无效）；库与 Claude 配置均不变|
 |`APP_BUSY`|3|单写者锁被 GUI 或另一 CLI 占用（Windows 命名互斥体 / Linux flock），可重试|
 |`CLAUDE_BUSY`|3|检测到活动 Claude 会话，或扫描/`claude agents --json` 无法确认空闲，可重试|
 |`PENDING_WRITE`|4|存在未解决的中断写入，apply/undo 被阻止|
 |`NOTHING_TO_UNDO`|4|没有可撤销的成功切换|
 |`UNDO_BLOCKED`|4|配置已被修改或当前状态不适合撤销|
 |`EXPORT_EXISTS`|4|`export --out` 目标已存在且未提供 `--force`，未写入任何内容|
-|`APPLY_FAILED` / `STATE_ERROR` / `LOCK_FAILED`|5|应用失败、本地数据读写失败、单写者锁创建/flock 失败|
+|`APPLY_FAILED` / `STATE_ERROR` / `LOCK_FAILED`|5|应用失败、本地数据读写失败（含 `proxy.dat` 损坏或不可读）、单写者锁创建/flock 失败|
 |`EXPORT_FAILED` / `IMPORT_FAILED`|5|导出写入目标失败、导入文件读取或合并保存失败|
 |`AUTH_FAILED`|5|在线请求返回 HTTP 401/403（Key 无效或无权访问），不可重试|
 |`HTTP_ERROR`|5|在线请求返回其他非 200 状态；429 与 5xx `retryable:true`，其余 `false`|
-|`NETWORK_ERROR`|5|连接失败、DNS 错误或 TLS 校验失败，可重试|
+|`NETWORK_ERROR`|5|连接失败、DNS/代理/TLS 隧道失败，或代理拒绝凭据（摘要含 `代理认证失败`），可重试|
 |`TIMEOUT`|5|在线请求在 15 秒总预算内未完成，可重试|
 |`PROTOCOL_ERROR`|5|在线响应不是合法 JSON/预期结构、超过 1 MiB、分页异常或空模型列表中的非法项|
 |`PARTIAL_WRITE` / `PARTIAL_UNDO`|5|Claude 配置已改动但本地历史异常，先核对再处理|
@@ -250,7 +252,7 @@ cargo build --release --locked --bin ClaudeSwitchCli
 ## 单写者与限制
 
 - CLI 与 GUI 争用同一个单写者锁：Windows 上是会话级命名互斥体（GUI 开着时 CLI 立即返回 `APP_BUSY`，GUI 不会启动第二条写入路径）；Linux 上是数据目录锁文件上的非阻塞 `flock`。当前不做 GUI IPC、不自动关闭 GUI。
-- `add` / `edit` / `remove` / `import` / `export` 在单写者锁下只读写本工具供应商库：不读取或写入 Claude 的 `settings.json`、不自动导入 Claude 配置、不运行会话 guard。`models` / `check` 同样只读供应商库并发起在线探测，不修改 Claude 配置与供应商库。
+- `add` / `edit` / `remove` / `import` / `export` 在单写者锁下只读写本工具供应商库：不读取或写入 Claude 的 `settings.json`、不自动导入 Claude 配置、不运行会话 guard。`models` / `check` 同样只读供应商库并发起在线探测，不修改 Claude 配置与供应商库；它们还会只读同目录下可能存在的 `proxy.dat`，但不会创建、修改或删除它。代理设置可在 GUI 设置中修改并测试。
 - Windows 供应商库由 DPAPI（CurrentUser）加密；Linux 上为 `0600` 明文 JSON（无 DPAPI）。`export`/`import` 在两端使用同一明文 JSON 格式，可用于跨平台迁移。
 - `apply/undo` 与 GUI 一样做两次 guard 检查，只有所有运行中的 Claude Code CLI 会话明确空闲才写入。调用方本身就是活动 Claude 会话时会被拒绝，这是安全边界。
 - `add/edit/remove` 的名称唯一性策略与 GUI 相同（不强制唯一）；`import` 的去重/改名规则仅用于导入。

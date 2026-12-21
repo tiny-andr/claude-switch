@@ -45,6 +45,9 @@ use claude_switch::model::{
 use claude_switch::netcheck::{
     self, KeyCheckResult, KeyCheckStatus, ModelListResult, ModelListStatus,
 };
+use claude_switch::proxy::{
+    self, ProxyConfig, ProxyConfigError, ProxyScheme, ProxyTestResult, ProxyTestStatus,
+};
 use claude_switch::service::{
     current_provider_id, visible_providers, ApplyError, ApplyErrorKind, ApplyOutcome, ApplyStage,
     AppService,
@@ -116,6 +119,7 @@ const TIMER_TOAST_ID: usize = 4;
 const TIMER_ANIM_ID: usize = 5;
 const TIMER_APPLY_ID: usize = 6;
 const TIMER_UPDATE_ID: usize = 7;
+const TIMER_PROXY_ID: usize = 8;
 
 /// 应用按钮内进度条/流光的刷新间隔（约 60fps）。
 const APPLY_TICK_MS: u32 = 16;
@@ -166,6 +170,18 @@ const ID_EDIT_URL: usize = 131;
 const ID_EDIT_KEY: usize = 133;
 const ID_EDIT_MODELS: usize = 134;
 const ID_EDIT_MODELS_URL: usize = 135;
+
+/// Settings → network proxy fields. These are real single-line native EDIT children, just
+/// like the provider form, so IME, selection, paste and password masking behave natively.
+const ID_PROXY_HOST: usize = 140;
+const ID_PROXY_PORT: usize = 141;
+const ID_PROXY_USER: usize = 142;
+const ID_PROXY_PASS: usize = 143;
+const PROXY_EDIT_IDS: [usize; 4] = [ID_PROXY_HOST, ID_PROXY_PORT, ID_PROXY_USER, ID_PROXY_PASS];
+const EM_LIMITTEXT: u32 = 0x00C5;
+const PROXY_HOST_MAX_CHARS: usize = 253;
+const PROXY_PORT_MAX_CHARS: usize = 5;
+const PROXY_CREDENTIAL_MAX_CHARS: usize = 255;
 
 const EN_SETFOCUS: u32 = 0x0100;
 const EN_KILLFOCUS: u32 = 0x0200;
@@ -270,6 +286,14 @@ struct UpdateInFlight {
     cancel: Arc<AtomicBool>,
     slot: Arc<Mutex<Option<claude_switch::update::UpdateCheckResult>>>,
     join: Option<JoinHandle<()>>,
+}
+
+struct ProxyTestInFlight {
+    cancel: Arc<AtomicBool>,
+    slot: Arc<Mutex<Option<ProxyTestResult>>>,
+    /// Dropped on cancel/close to detach immediately; the blocking ureq call observes its own
+    /// connect/read timeout, and any late result is discarded with the slot.
+    _join: Option<JoinHandle<()>>,
 }
 
 /// In-memory browse state for the last successful fetch. `selected` is written through to
@@ -432,6 +456,10 @@ struct UiState {
     h_models_url: HWND,
     h_key: HWND,
     h_models: HWND,
+    h_proxy_host: HWND,
+    h_proxy_port: HWND,
+    h_proxy_user: HWND,
+    h_proxy_pass: HWND,
     hfont_edit: HFONT,
     hfont_mono_ph: HFONT,
     h_models_ph: HWND,
@@ -463,6 +491,17 @@ struct UiState {
     autostart_default_applied: bool,
     settings_open: bool,
     settings_focus: usize,
+    /// Focus-visible modality for Settings' self-drawn controls. Keyboard traversal and native
+    /// text fields draw focus rings; clicking a self-drawn control with the mouse does not,
+    /// so a pointer-focused toggle keeps the same 40×22 silhouette as its untouched siblings.
+    settings_focus_visible: bool,
+    /// Outbound proxy preferences (protected `proxy.dat`, never prefs.json).
+    proxy: ProxyConfig,
+    /// Native port field text; kept separate so a temporarily invalid draft is not coerced.
+    proxy_port_text: String,
+    proxy_test_in_flight: Option<ProxyTestInFlight>,
+    proxy_test_text: String,
+    proxy_test_tone: Tone,
     /// Background GitHub release check, if any.
     update_in_flight: Option<UpdateInFlight>,
     update_result: Option<claude_switch::update::UpdateCheckResult>,
@@ -530,6 +569,40 @@ struct UiState {
     child_rect: [(i32, i32, i32, i32); 5],
     child_clipped: [bool; 5],
     child_enabled: [bool; 5],
+    // Settings proxy native EDIT placement/enabled cache, same order as PROXY_EDIT_IDS.
+    proxy_child_shown: [bool; 4],
+    proxy_child_rect: [(i32, i32, i32, i32); 4],
+    proxy_child_enabled: [bool; 4],
+}
+
+fn proxy_edits_of(state: &UiState) -> [HWND; 4] {
+    [state.h_proxy_host, state.h_proxy_port, state.h_proxy_user, state.h_proxy_pass]
+}
+
+/// Native EDIT id in Settings → the shared keyboard focus index.
+fn proxy_focus_for_command(id: usize) -> Option<usize> {
+    match id {
+        ID_PROXY_HOST => Some(SETTINGS_FOCUS_PROXY_HOST),
+        ID_PROXY_PORT => Some(SETTINGS_FOCUS_PROXY_PORT),
+        ID_PROXY_USER => Some(SETTINGS_FOCUS_PROXY_USERNAME),
+        ID_PROXY_PASS => Some(SETTINGS_FOCUS_PROXY_PASSWORD),
+        _ => None,
+    }
+}
+
+/// Self-drawn Settings hit → the keyboard focus ring it owns.
+fn settings_focus_for_hit(hit: Hit) -> Option<usize> {
+    match hit {
+        Hit::SettingsLanguage => Some(SETTINGS_FOCUS_LANGUAGE),
+        Hit::SettingsAutostart => Some(SETTINGS_FOCUS_AUTOSTART),
+        Hit::SettingsMask => Some(SETTINGS_FOCUS_MASK),
+        Hit::SettingsProxyToggle => Some(SETTINGS_FOCUS_PROXY_ENABLE),
+        Hit::SettingsProxySocks5 | Hit::SettingsProxyHttp => Some(SETTINGS_FOCUS_PROXY_SCHEME),
+        Hit::SettingsProxyTest => Some(SETTINGS_FOCUS_PROXY_TEST),
+        Hit::SettingsUpdate => Some(SETTINGS_FOCUS_UPDATE),
+        Hit::SettingsDone => Some(SETTINGS_FOCUS_DONE),
+        _ => None,
+    }
 }
 
 fn edits_of(state: &UiState) -> [HWND; 5] {
@@ -682,6 +755,10 @@ impl UiState {
             h_models_url: null_mut(),
             h_key: null_mut(),
             h_models: null_mut(),
+            h_proxy_host: null_mut(),
+            h_proxy_port: null_mut(),
+            h_proxy_user: null_mut(),
+            h_proxy_pass: null_mut(),
             hfont_edit: null_mut(),
             hfont_mono_ph: null_mut(),
             h_models_ph: null_mut(),
@@ -704,7 +781,13 @@ impl UiState {
             mask_keys: true,
             autostart_default_applied: false,
             settings_open: false,
-            settings_focus: 0,
+            settings_focus: SETTINGS_FOCUS_LANGUAGE,
+            settings_focus_visible: true,
+            proxy: ProxyConfig::default(),
+            proxy_port_text: proxy::DEFAULT_PORT.to_string(),
+            proxy_test_in_flight: None,
+            proxy_test_text: String::new(),
+            proxy_test_tone: Tone::Neutral,
             update_in_flight: None,
             update_result: None,
             test_result: None,
@@ -740,6 +823,9 @@ impl UiState {
             child_rect: [(0, 0, 0, 0); 5],
             child_clipped: [false; 5],
             child_enabled: [false; 5],
+            proxy_child_shown: [false; 4],
+            proxy_child_rect: [(0, 0, 0, 0); 4],
+            proxy_child_enabled: [false; 4],
         }
     }
 
@@ -782,12 +868,16 @@ impl UiState {
     fn settings_hover_damage(&self, hit: Option<Hit>) -> Option<Rect> {
         let pad = |r: Rect| r.inset(-4.0, -4.0);
         match hit? {
-            Hit::SettingsClose => Some(pad(settings_layout(self.client_w, self.client_h).close_btn)),
-            Hit::SettingsLanguage => Some(pad(settings_layout(self.client_w, self.client_h).language_select)),
-            Hit::SettingsAutostart => Some(pad(settings_layout(self.client_w, self.client_h).autostart_toggle)),
-            Hit::SettingsMask => Some(pad(settings_layout(self.client_w, self.client_h).mask_toggle)),
-            Hit::SettingsUpdate => Some(pad(settings_layout(self.client_w, self.client_h).update_btn)),
-            Hit::SettingsDone => Some(pad(settings_layout(self.client_w, self.client_h).done_btn)),
+            Hit::SettingsClose => Some(pad(settings_layout(self.client_w, self.client_h, self.proxy.enabled).close_btn)),
+            Hit::SettingsLanguage => Some(pad(settings_layout(self.client_w, self.client_h, self.proxy.enabled).language_select)),
+            Hit::SettingsAutostart => Some(pad(settings_layout(self.client_w, self.client_h, self.proxy.enabled).autostart_toggle)),
+            Hit::SettingsMask => Some(pad(settings_layout(self.client_w, self.client_h, self.proxy.enabled).mask_toggle)),
+            Hit::SettingsProxyToggle => Some(pad(settings_layout(self.client_w, self.client_h, self.proxy.enabled).proxy_toggle)),
+            Hit::SettingsProxySocks5 => Some(pad(settings_layout(self.client_w, self.client_h, self.proxy.enabled).proxy_socks5_btn)),
+            Hit::SettingsProxyHttp => Some(pad(settings_layout(self.client_w, self.client_h, self.proxy.enabled).proxy_http_btn)),
+            Hit::SettingsProxyTest => Some(pad(settings_layout(self.client_w, self.client_h, self.proxy.enabled).proxy_test_btn)),
+            Hit::SettingsUpdate => Some(pad(settings_layout(self.client_w, self.client_h, self.proxy.enabled).update_btn)),
+            Hit::SettingsDone => Some(pad(settings_layout(self.client_w, self.client_h, self.proxy.enabled).done_btn)),
             Hit::LanguageItem(i) if self.lang_menu_open => {
                 let menu = self.lang_menu_layout()?;
                 let item = menu.items.get(i)?;
@@ -890,11 +980,16 @@ impl UiState {
         match kind {
             ToggleKind::Autostart => if self.autostart_on { 1.0 } else { 0.0 },
             ToggleKind::Mask => if self.mask_keys { 1.0 } else { 0.0 },
+            ToggleKind::Proxy => if self.proxy.enabled { 1.0 } else { 0.0 },
         }
     }
 
     fn settings_fx(&self, now: Instant) -> SettingsFx {
-        SettingsFx { autostart: self.toggle_fraction(ToggleKind::Autostart, now), mask: self.toggle_fraction(ToggleKind::Mask, now) }
+        SettingsFx {
+            autostart: self.toggle_fraction(ToggleKind::Autostart, now),
+            mask: self.toggle_fraction(ToggleKind::Mask, now),
+            proxy: self.toggle_fraction(ToggleKind::Proxy, now),
+        }
     }
 
     /// Start/reverse a knob tween from its on-screen value. Only real interactive toggles in
@@ -912,10 +1007,11 @@ impl UiState {
     /// Logical bounds of a 22-high toggle pill plus room for its antialiased boundary. These
     /// are the only pixels a knob tick repaints; the rest of the baseline stays untouched.
     fn toggle_damage_rect(&self, kind: ToggleKind) -> Rect {
-        let g = settings_layout(self.client_w, self.client_h);
+        let g = settings_layout(self.client_w, self.client_h, self.proxy.enabled);
         let r = match kind {
             ToggleKind::Autostart => g.autostart_toggle,
             ToggleKind::Mask => g.mask_toggle,
+            ToggleKind::Proxy => g.proxy_toggle,
         };
         r.inset(-4.0, -4.0)
     }
@@ -1010,7 +1106,7 @@ impl UiState {
 /// motion uses ~60 fps; a lone busy spinner keeps its original 33 ms cadence.
     fn update_anim_timer(&mut self) {
         let now = Instant::now();
-        let busy = self.check.is_some() || self.fetch.is_some() || self.update_in_flight.is_some();
+        let busy = self.check.is_some() || self.fetch.is_some() || self.update_in_flight.is_some() || self.proxy_test_in_flight.is_some();
         let local_motion = self.motion.has_active_tween(now) || self.toast_entrance_active(now);
         let needed = busy || local_motion;
         let interval = if local_motion { MOTION_TICK_MS } else { SPINNER_TICK_MS };
@@ -1042,16 +1138,16 @@ impl UiState {
     /// toast ticks only queue local damage, and never trigger a whole-window rebuild.
     fn on_anim_tick(&mut self) {
         let now = Instant::now();
-        let busy = self.check.is_some() || self.fetch.is_some() || self.update_in_flight.is_some();
+        let busy = self.check.is_some() || self.fetch.is_some() || self.update_in_flight.is_some() || self.proxy_test_in_flight.is_some();
         if busy {
             self.spin_angle = (self.spin_angle + 21.0) % 360.0;
-            // An update check spins on the Settings dialog only. Reuse the dimmed page;
-            // main-page/editor spinners can change arbitrary content, so rebuild those.
+            // Update/proxy-test spinners live on the Settings dialog only. Reuse the dimmed
+            // page; main-page/editor spinners can change arbitrary content, so rebuild those.
             if self.settings_retained_active()
                 && self.check.is_none()
                 && self.fetch.is_none()
                 && self.apply_in_flight.is_none()
-                && self.update_in_flight.is_some()
+                && (self.update_in_flight.is_some() || self.proxy_test_in_flight.is_some())
             {
                 self.invalidate_overlay_only();
             } else {
@@ -1325,6 +1421,8 @@ impl UiState {
                 UpdateStatus::Cancelled => (Tone::Neutral, t("settings.update.cancelled").to_string()),
                 UpdateStatus::Timeout => (Tone::Warning, t("settings.update.timeout").to_string()),
                 UpdateStatus::Network => (Tone::Error, t("settings.update.network").to_string()),
+                UpdateStatus::ProxyAuth => (Tone::Error, t("settings.update.proxy_auth").to_string()),
+                UpdateStatus::ProxyInvalid => (Tone::Error, t("settings.update.proxy_invalid").to_string()),
                 UpdateStatus::RateLimited => (Tone::Warning, t("settings.update.rate_limited").to_string()),
                 UpdateStatus::Http(code) => { let code = code.to_string(); (Tone::Error, tf("settings.update.http", &[("status", &code)])) }
                 UpdateStatus::TooLarge => (Tone::Error, t("settings.update.too_large").to_string()),
@@ -1333,13 +1431,25 @@ impl UiState {
             (false, text, tone)
         } else { (false, String::new(), Tone::Neutral) };
         let _ = std::mem::size_of::<UpdateCheckResult>();
+        let proxy_busy = self.proxy_test_in_flight.is_some();
+        let (proxy_text, proxy_tone) = if proxy_busy {
+            (t("settings.proxy.testing").to_string(), Tone::Info)
+        } else {
+            (self.proxy_test_text.clone(), self.proxy_test_tone)
+        };
         SettingsVm {
             autostart_on: self.autostart_on,
             mask_keys: self.mask_keys,
+            proxy_enabled: self.proxy.enabled,
+            proxy_scheme: self.proxy.scheme,
+            proxy_test_busy: proxy_busy,
+            proxy_test_text: proxy_text,
+            proxy_test_tone: proxy_tone,
             update_busy: busy,
             update_text: text,
             update_tone: tone,
             focus: self.settings_open.then_some(self.settings_focus),
+            focus_visible: self.settings_focus_visible,
             hover: self.hover,
             pressed: self.pressed,
             spin_angle: self.spin_angle,
@@ -1352,13 +1462,15 @@ impl UiState {
         }
         self.settings_open = true;
         self.settings_settle_on_motion_end = false;
-        self.settings_focus = 0;
+        self.settings_focus = SETTINGS_FOCUS_LANGUAGE;
+        self.settings_focus_visible = true;
         self.hover = Some(Hit::Settings);
         self.pressed = None;
         self.lang_menu_open = false;
         // Any page toast is immediately covered by the dimmed Settings composition.
         self.settle_toast_entrance();
         self.refresh_autostart_state();
+        self.sync_children();
         self.invalidate();
     }
 
@@ -1366,17 +1478,25 @@ impl UiState {
 
     fn close_settings(&mut self) {
         if !self.settings_open { return; }
+        // Commit whatever is currently in the native fields before leaving Settings.
+        self.sync_proxy_texts_from_controls();
+        self.persist_proxy();
+        self.cancel_proxy_test(true);
         self.lang_menu_open = false;
         self.settings_open = false;
         self.motion.stop_all_tweens();
         self.settings_settle_on_motion_end = false;
         self.hover = None;
         self.pressed = None;
+        if self.proxy_native_focus().is_some() && !self.hwnd.is_null() {
+            unsafe { SetFocus(self.hwnd); }
+        }
         if let Some(inf) = self.update_in_flight.take() {
             inf.cancel.store(true, Ordering::SeqCst);
             unsafe { KillTimer(self.hwnd, TIMER_UPDATE_ID); }
             if let Some(j) = inf.join { let _ = j.join(); }
         }
+        self.sync_children();
         self.update_anim_timer();
         self.invalidate();
     }
@@ -1399,9 +1519,10 @@ impl UiState {
         let slot: Arc<Mutex<Option<claude_switch::update::UpdateCheckResult>>> = Arc::new(Mutex::new(None));
         let c2 = cancel.clone();
         let s2 = slot.clone();
+        let proxy_config = self.proxy.clone();
         let spawned = std::thread::Builder::new().name("claude-update-check".to_string()).spawn(move || {
             let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                claude_switch::update::check_latest(&c2, claude_switch::update::DEFAULT_TIMEOUT)
+                claude_switch::update::check_latest_with_proxy(&proxy_config, &c2, claude_switch::update::DEFAULT_TIMEOUT)
             })) {
                 Ok(r) => r,
                 Err(_) => claude_switch::update::UpdateCheckResult {
@@ -1444,6 +1565,241 @@ impl UiState {
             self.update_anim_timer();
             self.invalidate();
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Settings → outbound proxy
+    // -----------------------------------------------------------------------
+
+    fn proxy_config_error_text(err: ProxyConfigError) -> String {
+        match err {
+            ProxyConfigError::HostEmpty => t("settings.proxy.error.host_empty"),
+            ProxyConfigError::HostInvalid => t("settings.proxy.error.host_invalid"),
+            ProxyConfigError::PortInvalid => t("settings.proxy.error.port"),
+            ProxyConfigError::CredentialsPartial => t("settings.proxy.error.credentials_partial"),
+            ProxyConfigError::CredentialsInvalid => t("settings.proxy.error.credentials_invalid"),
+            ProxyConfigError::CredentialsTooLong => t("settings.proxy.error.credentials_long"),
+        }
+        .to_string()
+    }
+
+    fn proxy_path(&self) -> std::path::PathBuf {
+        proxy::proxy_path_for_vault(self.service.vault_path())
+    }
+
+    /// Persist the in-memory proxy preference and report a visible, localized error if the
+    /// protected file cannot be written. Never includes credentials in any message.
+    fn persist_proxy(&mut self) -> bool {
+        match proxy::save_proxy(&self.proxy_path(), &self.proxy) {
+            Ok(()) => true,
+            Err(_) => {
+                self.proxy_test_text = t("settings.proxy.save_failed").to_string();
+                self.proxy_test_tone = Tone::Error;
+                false
+            }
+        }
+    }
+
+    /// Read all four native controls into the canonical preference. Used on focus changes,
+    /// before Test, and before closing Settings. `SetWindowTextW` never writes here directly;
+    /// normal typing arrives through EN_CHANGE.
+    fn sync_proxy_texts_from_controls(&mut self) {
+        if self.h_proxy_host.is_null() {
+            return;
+        }
+        self.proxy.host = read_edit(self.h_proxy_host);
+        self.proxy_port_text = read_edit(self.h_proxy_port);
+        if let Ok(port) = self.proxy_port_text.trim().parse::<u16>() {
+            if port > 0 {
+                self.proxy.port = port;
+            }
+        }
+        self.proxy.username = read_edit(self.h_proxy_user);
+        self.proxy.password = read_edit(self.h_proxy_pass);
+    }
+
+    fn cancel_proxy_test(&mut self, clear_result: bool) {
+        if let Some(inf) = self.proxy_test_in_flight.take() {
+            inf.cancel.store(true, Ordering::SeqCst);
+            if !self.hwnd.is_null() {
+                unsafe { KillTimer(self.hwnd, TIMER_PROXY_ID); }
+            }
+        }
+        if clear_result {
+            self.proxy_test_text.clear();
+            self.proxy_test_tone = Tone::Neutral;
+        }
+    }
+
+    fn on_proxy_enable_clicked(&mut self) {
+        if !self.settings_open { return; }
+        let now = Instant::now();
+        let from = self.toggle_fraction(ToggleKind::Proxy, now);
+        self.proxy.enabled = !self.proxy.enabled;
+        self.cancel_proxy_test(true);
+        self.animate_toggle(ToggleKind::Proxy, from, self.proxy.enabled, now);
+        if !self.proxy.enabled && (SETTINGS_FOCUS_PROXY_SCHEME..=SETTINGS_FOCUS_PROXY_TEST).contains(&self.settings_focus) {
+            // Collapsing removes those controls from the focus order; never leave the logical
+            // focus on a hidden field (for example after a programmatic toggle).
+            self.settings_focus = SETTINGS_FOCUS_PROXY_ENABLE;
+            if !self.hwnd.is_null() && self.proxy_native_focus().is_some() {
+                unsafe { SetFocus(self.hwnd); }
+            }
+        }
+        // Persist even when collapsing; a write error is shown in the inline status area once
+        // expanded again. Native fields must follow the new expansion state regardless.
+        let _ = self.persist_proxy();
+        self.sync_children();
+        // Expansion changes the card height, dialog bottom, update button and footer positions.
+        // A full rebuild is required even while the switch knob itself keeps its local tween:
+        // the rebuilt baseline is settled-off and the stored tween is overlaid into its pill
+        // on this and subsequent frames.
+        self.invalidate();
+    }
+
+    fn select_proxy_scheme(&mut self, scheme: ProxyScheme) {
+        if !self.settings_open || !self.proxy.enabled || self.proxy.scheme == scheme {
+            return;
+        }
+        self.proxy.scheme = scheme;
+        self.cancel_proxy_test(true);
+        self.persist_proxy();
+        self.update_anim_timer();
+        self.invalidate();
+    }
+
+    /// EN_CHANGE from a native proxy field. Updates state immediately, invalidates any test
+    /// result for the previous endpoint, and persists only a syntactically valid port draft.
+    fn on_proxy_control_changed(&mut self, id: usize) {
+        if !self.settings_open {
+            return;
+        }
+        match id {
+            ID_PROXY_HOST => self.proxy.host = read_edit(self.h_proxy_host),
+            ID_PROXY_PORT => self.proxy_port_text = read_edit(self.h_proxy_port),
+            ID_PROXY_USER => self.proxy.username = read_edit(self.h_proxy_user),
+            ID_PROXY_PASS => self.proxy.password = read_edit(self.h_proxy_pass),
+            _ => return,
+        }
+        let port_valid = match self.proxy_port_text.trim().parse::<u16>() {
+            Ok(port) if port > 0 => {
+                self.proxy.port = port;
+                true
+            }
+            _ => false,
+        };
+        self.cancel_proxy_test(true);
+        if port_valid {
+            self.persist_proxy();
+        }
+        self.update_anim_timer();
+        self.invalidate();
+    }
+
+    fn on_proxy_test_clicked(&mut self) {
+        if !self.settings_open || !self.proxy.enabled || self.proxy_test_in_flight.is_some() {
+            return;
+        }
+        self.sync_proxy_texts_from_controls();
+        if let Err(err) = self.proxy.validate() {
+            self.proxy_test_text = Self::proxy_config_error_text(err);
+            self.proxy_test_tone = Tone::Error;
+            self.invalidate();
+            return;
+        }
+        self.cancel_proxy_test(true);
+        let config = self.proxy.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let slot: Arc<Mutex<Option<ProxyTestResult>>> = Arc::new(Mutex::new(None));
+        let c2 = cancel.clone();
+        let s2 = slot.clone();
+        let spawned = std::thread::Builder::new().name("claude-proxy-test".to_string()).spawn(move || {
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                proxy::test_proxy(&config, &c2, proxy::TEST_TIMEOUT)
+            })) {
+                Ok(result) => result,
+                Err(_) => ProxyTestResult { status: ProxyTestStatus::Failed, elapsed_ms: 0 },
+            };
+            if let Ok(mut guard) = s2.lock() {
+                *guard = Some(result);
+            }
+        });
+        match spawned {
+            Ok(handle) => {
+                self.proxy_test_in_flight = Some(ProxyTestInFlight { cancel, slot, _join: Some(handle) });
+                if !self.hwnd.is_null() {
+                    unsafe { SetTimer(self.hwnd, TIMER_PROXY_ID, 100, None); }
+                }
+                self.update_anim_timer();
+                self.invalidate();
+            }
+            Err(_) => {
+                self.proxy_test_text = t("settings.proxy.failed").to_string();
+                self.proxy_test_tone = Tone::Error;
+                self.invalidate();
+            }
+        }
+    }
+
+    fn poll_proxy_test(&mut self) {
+        let taken = match self.proxy_test_in_flight.as_ref() {
+            None => {
+                if !self.hwnd.is_null() {
+                    unsafe { KillTimer(self.hwnd, TIMER_PROXY_ID); }
+                }
+                return;
+            }
+            Some(inf) => match inf.slot.lock() {
+                Ok(mut guard) => guard.take(),
+                Err(_) => None,
+            },
+        };
+        let Some(result) = taken else { return; };
+        if let Some(inf) = self.proxy_test_in_flight.take() {
+            if !self.hwnd.is_null() {
+                unsafe { KillTimer(self.hwnd, TIMER_PROXY_ID); }
+            }
+            drop(inf);
+        }
+        let (tone, text) = match result.status {
+            ProxyTestStatus::Reachable { http_status } => (
+                Tone::Success,
+                tf("settings.proxy.reachable", &[("status", &http_status.to_string()), ("ms", &result.elapsed_ms.to_string())]),
+            ),
+            ProxyTestStatus::AuthFailed => (Tone::Error, t("settings.proxy.auth_failed").to_string()),
+            ProxyTestStatus::Timeout => (Tone::Warning, t("settings.proxy.timeout").to_string()),
+            ProxyTestStatus::Unreachable => (Tone::Error, t("settings.proxy.unreachable").to_string()),
+            ProxyTestStatus::Failed => (Tone::Error, t("settings.proxy.failed").to_string()),
+            ProxyTestStatus::Cancelled => (Tone::Neutral, t("settings.proxy.cancelled").to_string()),
+        };
+        self.proxy_test_tone = tone;
+        self.proxy_test_text = text;
+        self.update_anim_timer();
+        self.invalidate();
+    }
+
+    fn proxy_native_focus(&self) -> Option<usize> {
+        let cur = unsafe { GetFocus() };
+        if cur.is_null() {
+            return None;
+        }
+        proxy_edits_of(self).iter().position(|h| *h == cur)
+    }
+
+    /// The native proxy EDITs are compact; clicking the padded area of their drawn chassis
+    /// hands focus to the matching child, just like the provider form.
+    fn proxy_native_edit_at(&self, x: f32, y: f32) -> Option<HWND> {
+        if !self.settings_open || self.page != PAGE_MAIN || !self.proxy.enabled
+            || self.modal.is_some() || self.test_result.is_some() || self.lang_menu_open
+            || self.tpl_menu_open || y < 0.0 || y >= self.client_h
+        {
+            return None;
+        }
+        let g = settings_layout(self.client_w, self.client_h, self.proxy.enabled);
+        let fields = [g.proxy_host, g.proxy_port, g.proxy_username, g.proxy_password];
+        let index = fields.iter().position(|r| r.contains(x, y))?;
+        let h = proxy_edits_of(self)[index];
+        (!h.is_null()).then_some(h)
     }
 
     // -----------------------------------------------------------------------
@@ -1946,6 +2302,60 @@ impl UiState {
             }
             let _ = (y, ch);
         }
+        self.sync_proxy_children();
+    }
+
+    /// Place the four proxy EDIT children over their painted chassis only while Settings is on
+    /// top and the proxy detail area is expanded. Switching the proxy off or closing Settings,
+    /// opening the language popup, or leaving the main page hides them so they can never
+    /// float above another surface or leave an empty editable control behind after collapse.
+    fn sync_proxy_children(&mut self) {
+        let hwnds = proxy_edits_of(self);
+        if hwnds.iter().all(|h| h.is_null()) {
+            return;
+        }
+        let show = self.settings_open
+            && self.page == PAGE_MAIN
+            && self.proxy.enabled
+            && self.modal.is_none()
+            && self.test_result.is_none()
+            && !self.lang_menu_open
+            && !self.tpl_menu_open
+            && self.client_w > 0.0
+            && self.client_h > 0.0;
+        let enabled = show;
+        let g = settings_layout(self.client_w, self.client_h, self.proxy.enabled);
+        let rects = [g.proxy_host, g.proxy_port, g.proxy_username, g.proxy_password];
+        for i in 0..4 {
+            let hwnd = hwnds[i];
+            if hwnd.is_null() {
+                continue;
+            }
+            let want_enabled = enabled;
+            if self.proxy_child_enabled[i] != want_enabled {
+                unsafe { EnableWindow(hwnd, want_enabled as i32); }
+                self.proxy_child_enabled[i] = want_enabled;
+            }
+            if show {
+                let r = native_edit_rect(0, rects[i]);
+                let x = (r.x * self.scale).round() as i32;
+                let y = (r.y * self.scale).round() as i32;
+                let cw = (r.w * self.scale).round().max(1.0) as i32;
+                let ch = (r.h * self.scale).round().max(1.0) as i32;
+                let rect = (x, y, cw, ch);
+                if !self.proxy_child_shown[i] || self.proxy_child_rect[i] != rect {
+                    unsafe {
+                        SetWindowPos(hwnd, null_mut(), x, y, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    }
+                    self.proxy_child_rect[i] = rect;
+                    self.proxy_child_shown[i] = true;
+                }
+            } else if self.proxy_child_shown[i] {
+                unsafe { ShowWindow(hwnd, SW_HIDE); }
+                self.proxy_child_shown[i] = false;
+                self.proxy_child_rect[i] = (0, 0, 0, 0);
+            }
+        }
     }
 
     fn edit_hwnd(&self, id: usize) -> HWND {
@@ -2038,7 +2448,7 @@ impl UiState {
         // Settings is a centred modal over the main page; it replaces the retired toolbar.
         if self.settings_open {
             let vm = self.make_settings_vm();
-            let g = settings_layout(w, h);
+            let g = settings_layout(w, h, self.proxy.enabled);
             view_settings::paint_settings(c, &vm, &g, w, h);
         }
 
@@ -2071,7 +2481,7 @@ impl UiState {
 
     fn lang_menu_layout(&self) -> Option<i18n::LanguageMenuLayout> {
         if !self.settings_open { return None; }
-        let g = settings_layout(self.client_w, self.client_h);
+        let g = settings_layout(self.client_w, self.client_h, self.proxy.enabled);
         let r = g.language_select;
         Some(i18n::language_menu_layout(self.client_w, self.client_h, i18n::RectF::new(r.x, r.y, r.w, r.h)))
     }
@@ -2239,15 +2649,15 @@ impl UiState {
     fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
         if self.lang_menu_open {
             if let Some(i) = self.lang_menu_item_at(x, y) { return Some(Hit::LanguageItem(i)); }
-            if self.settings_open && settings_layout(self.client_w, self.client_h).language_select.contains(x, y) { return Some(Hit::SettingsLanguage); }
+            if self.settings_open && settings_layout(self.client_w, self.client_h, self.proxy.enabled).language_select.contains(x, y) { return Some(Hit::SettingsLanguage); }
             return None;
         }
         if self.test_result.is_some() {
             return self.test_result_button_at(x, y).then_some(Hit::TestResultButton);
         }
         if self.settings_open {
-            let g = settings_layout(self.client_w, self.client_h);
-            return g.hit(x, y, self.update_in_flight.is_some());
+            let g = settings_layout(self.client_w, self.client_h, self.proxy.enabled);
+            return g.hit_with_proxy(x, y, self.update_in_flight.is_some(), self.proxy.enabled, self.proxy_test_in_flight.is_some());
         }
         if self.modal.is_some() { return None; }
         if let Some((ax, ay)) = self.ctx_menu {
@@ -2356,7 +2766,7 @@ impl UiState {
         if self.lang_menu_open {
             let next = if let Some(i) = self.lang_menu_item_at(x, y) {
                 Some(Hit::LanguageItem(i))
-            } else if self.settings_open && settings_layout(self.client_w, self.client_h).language_select.contains(x, y) {
+            } else if self.settings_open && settings_layout(self.client_w, self.client_h, self.proxy.enabled).language_select.contains(x, y) {
                 Some(Hit::SettingsLanguage)
             } else { None };
             if self.hover != next || self.toast_hover_close {
@@ -2373,8 +2783,8 @@ impl UiState {
             return;
         }
         if self.settings_open {
-            let g = settings_layout(self.client_w, self.client_h);
-            let next = g.hit(x, y, self.update_in_flight.is_some());
+            let g = settings_layout(self.client_w, self.client_h, self.proxy.enabled);
+            let next = g.hit_with_proxy(x, y, self.update_in_flight.is_some(), self.proxy.enabled, self.proxy_test_in_flight.is_some());
             let old = self.hover;
             let pointer_changed = old != next || self.toast_hover_close;
             // The registry can change behind our back; only a real value change invalidates
@@ -2465,11 +2875,54 @@ impl UiState {
             return;
         }
         if self.settings_open {
-            let g = settings_layout(self.client_w, self.client_h);
-            let h = g.hit(x, y, self.update_in_flight.is_some());
+            // Padded chassis around a compact native EDIT: hand keyboard focus to the child.
+            if let Some(hwnd) = self.proxy_native_edit_at(x, y) {
+                self.hover = None;
+                self.pressed = None;
+                // Text fields always show their caret/focus chassis, even on mouse focus.
+                self.settings_focus_visible = true;
+                if let Some(index) = proxy_edits_of(self).iter().position(|h| *h == hwnd) {
+                    self.settings_focus = [
+                        SETTINGS_FOCUS_PROXY_HOST,
+                        SETTINGS_FOCUS_PROXY_PORT,
+                        SETTINGS_FOCUS_PROXY_USERNAME,
+                        SETTINGS_FOCUS_PROXY_PASSWORD,
+                    ][index];
+                }
+                unsafe { SetFocus(hwnd); }
+                self.invalidate();
+                return;
+            }
+            let g = settings_layout(self.client_w, self.client_h, self.proxy.enabled);
+            let h = g.hit_with_proxy(x, y, self.update_in_flight.is_some(), self.proxy.enabled, self.proxy_test_in_flight.is_some());
+            if h.is_none() {
+                if self.proxy_native_focus().is_some() && !self.hwnd.is_null() {
+                    unsafe { SetFocus(self.hwnd); }
+                }
+                // Clicking empty dialog/page space is pointer interaction too: drop any
+                // keyboard-only ring from the previously focused self-drawn control.
+                self.settings_focus_visible = false;
+                self.hover = None;
+                self.pressed = None;
+                self.invalidate();
+                return;
+            }
+            // Clicking any self-drawn control takes keyboard focus away from native fields so
+            // subsequent typing cannot silently keep changing a proxy credential.
+            if self.proxy_native_focus().is_some() && !self.hwnd.is_null() {
+                unsafe { SetFocus(self.hwnd); }
+            }
+            let mut focus_rebuild = self.settings_focus_visible;
+            self.settings_focus_visible = false;
+            if let Some(index) = h.and_then(settings_focus_for_hit) {
+                if self.settings_focus != index {
+                    self.settings_focus = index;
+                    focus_rebuild = true;
+                }
+            }
             let old_hover = self.hover;
             let old_pressed = self.pressed;
-            let local = self.settings_pointer_local_ready();
+            let local = self.settings_pointer_local_ready() && !focus_rebuild;
             self.pressed = h;
             self.hover = h;
             if h.is_some() { unsafe { SetCapture(self.hwnd); } }
@@ -2479,6 +2932,10 @@ impl UiState {
                     unsafe { InvalidateRect(self.hwnd, null(), 0); }
                 }
             } else {
+                // A focus-ring move or keyboard-to-pointer visibility change repaints the
+                // previously focused control as well as the new one (and a segmented scheme
+                // control can draw its ring on either half), so it needs a real rebuild instead
+                // of a pointer-local damage list. Plain pointer presses keep the fast path.
                 self.invalidate();
             }
             return;
@@ -2890,6 +3347,10 @@ impl UiState {
             Hit::ContextTest => { self.ctx_menu = None; self.hover = None; self.pressed = None; self.on_test_clicked(); }
             Hit::SettingsClose | Hit::SettingsDone => self.close_settings(),
             Hit::SettingsMask => self.toggle_mask_keys(),
+            Hit::SettingsProxyToggle => self.on_proxy_enable_clicked(),
+            Hit::SettingsProxySocks5 => self.select_proxy_scheme(ProxyScheme::Socks5),
+            Hit::SettingsProxyHttp => self.select_proxy_scheme(ProxyScheme::Http),
+            Hit::SettingsProxyTest => self.on_proxy_test_clicked(),
             Hit::SettingsUpdate => self.on_update_clicked(),
             Hit::TestResultButton => {
                 if self.check.is_some() { self.on_cancel_check_clicked(); } else { self.close_test_result(); }
@@ -3505,11 +3966,12 @@ impl UiState {
         let c2 = cancel.clone();
         let s2 = slot.clone();
         let p2 = provider.clone();
+        let proxy_config = self.proxy.clone();
         let spawned = std::thread::Builder::new()
             .name("claude-models-fetch".to_string())
             .spawn(move || {
                 let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    netcheck::fetch_models(&p2, &c2)
+                    netcheck::fetch_models_with_proxy(&p2, &c2, netcheck::DEFAULT_TIMEOUT, &proxy_config)
                 })) {
                     Ok(r) => r,
                     Err(_) => ModelListResult {
@@ -3738,11 +4200,12 @@ impl UiState {
         let s2 = slot.clone();
         let p2 = provider.clone();
         let m2 = model.clone();
+        let proxy_config = self.proxy.clone();
         let spawned = std::thread::Builder::new()
             .name("claude-key-check".to_string())
             .spawn(move || {
                 let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    netcheck::check_key(&p2, &m2, &c2)
+                    netcheck::check_key_with_proxy(&p2, &m2, &c2, netcheck::DEFAULT_TIMEOUT, &proxy_config)
                 })) {
                     Ok(r) => r,
                     Err(_) => KeyCheckResult {
@@ -4616,13 +5079,101 @@ impl UiState {
     }
 
     /// 消息循环里的预分发键盘处理；返回 true 表示已消费该按键。
+    fn settings_native_hwnd(&self, index: usize) -> Option<HWND> {
+        let h = match index {
+            SETTINGS_FOCUS_PROXY_HOST => self.h_proxy_host,
+            SETTINGS_FOCUS_PROXY_PORT => self.h_proxy_port,
+            SETTINGS_FOCUS_PROXY_USERNAME => self.h_proxy_user,
+            SETTINGS_FOCUS_PROXY_PASSWORD => self.h_proxy_pass,
+            _ => return None,
+        };
+        (!h.is_null()).then_some(h)
+    }
+
+    fn settings_focusable(&self) -> Vec<usize> {
+        let mut list = vec![
+            SETTINGS_FOCUS_LANGUAGE,
+            SETTINGS_FOCUS_AUTOSTART,
+            SETTINGS_FOCUS_MASK,
+            SETTINGS_FOCUS_PROXY_ENABLE,
+        ];
+        if self.proxy.enabled {
+            // The collapsed card hides the scheme selector together with its fields and test.
+            list.extend([
+                SETTINGS_FOCUS_PROXY_SCHEME,
+                SETTINGS_FOCUS_PROXY_HOST,
+                SETTINGS_FOCUS_PROXY_PORT,
+                SETTINGS_FOCUS_PROXY_USERNAME,
+                SETTINGS_FOCUS_PROXY_PASSWORD,
+                SETTINGS_FOCUS_PROXY_TEST,
+            ]);
+        }
+        list.extend([SETTINGS_FOCUS_UPDATE, SETTINGS_FOCUS_DONE]);
+        list
+    }
+
+    fn cycle_settings_focus(&mut self, delta: i32) {
+        if !self.settings_open {
+            return;
+        }
+        let list = self.settings_focusable();
+        let cur = self.settings_focus.min(SETTINGS_FOCUS_COUNT - 1);
+        let next = match list.iter().position(|&i| i == cur) {
+            Some(i) => list[(i as i32 + delta).rem_euclid(list.len() as i32) as usize],
+            None => {
+                if delta >= 0 {
+                    *list.iter().find(|&&i| i > cur).unwrap_or(&list[0])
+                } else {
+                    *list.iter().rev().find(|&&i| i < cur).unwrap_or(list.last().unwrap())
+                }
+            }
+        };
+        self.settings_focus = next;
+        self.settings_focus_visible = true;
+        match self.settings_native_hwnd(next) {
+            Some(h) => {
+                unsafe { SetFocus(h); }
+            }
+            None => {
+                if !self.hwnd.is_null() {
+                    unsafe { SetFocus(self.hwnd); }
+                }
+            }
+        }
+        self.invalidate();
+    }
+
     fn settings_activate_focus(&mut self) {
-        match self.settings_focus.min(4) {
-            0 => { self.lang_menu_open = true; self.lang_menu_focus = i18n::current_lang().index(); self.hover = Some(Hit::SettingsLanguage); self.invalidate(); }
-            1 => self.on_autostart_clicked(),
-            2 => self.toggle_mask_keys(),
-            3 => self.on_update_clicked(),
-            _ => self.close_settings(),
+        // Activating with Enter/Space is keyboard use: reveal the ring even if the same control
+        // was last focused by pointer. A rebuild is queued when visibility actually changes so
+        // actions that otherwise repaint only their own control still clear/draw the ring.
+        if !self.settings_focus_visible {
+            self.settings_focus_visible = true;
+            self.invalidate();
+        }
+        match self.settings_focus {
+            SETTINGS_FOCUS_LANGUAGE => {
+                self.lang_menu_open = true;
+                self.lang_menu_focus = i18n::current_lang().index();
+                self.hover = Some(Hit::SettingsLanguage);
+                self.invalidate();
+            }
+            SETTINGS_FOCUS_AUTOSTART => self.on_autostart_clicked(),
+            SETTINGS_FOCUS_MASK => self.toggle_mask_keys(),
+            SETTINGS_FOCUS_PROXY_ENABLE => self.on_proxy_enable_clicked(),
+            SETTINGS_FOCUS_PROXY_SCHEME if self.proxy.enabled => {
+                let next = if self.proxy.scheme == ProxyScheme::Socks5 { ProxyScheme::Http } else { ProxyScheme::Socks5 };
+                self.select_proxy_scheme(next);
+            }
+            SETTINGS_FOCUS_PROXY_HOST | SETTINGS_FOCUS_PROXY_PORT | SETTINGS_FOCUS_PROXY_USERNAME | SETTINGS_FOCUS_PROXY_PASSWORD => {
+                if let Some(h) = self.settings_native_hwnd(self.settings_focus) {
+                    unsafe { SetFocus(h); }
+                }
+            }
+            SETTINGS_FOCUS_PROXY_TEST => self.on_proxy_test_clicked(),
+            SETTINGS_FOCUS_UPDATE => self.on_update_clicked(),
+            SETTINGS_FOCUS_DONE => self.close_settings(),
+            _ => {}
         }
     }
 
@@ -4673,10 +5224,37 @@ impl UiState {
             return true;
         }
         if self.settings_open {
+            // While a native proxy field has keyboard focus, leave character input, arrows,
+            // Home/End, selection and clipboard shortcuts to the EDIT. Only dialog-level
+            // Escape, Tab traversal and Enter (run the proxy test) are intercepted.
+            if self.proxy_native_focus().is_some() {
+                match vk {
+                    VK_ESCAPE => self.close_settings(),
+                    VK_TAB => self.cycle_settings_focus(if shift { -1 } else { 1 }),
+                    VK_RETURN => self.on_proxy_test_clicked(),
+                    _ => return false,
+                }
+                return true;
+            }
             match vk {
                 VK_ESCAPE => self.close_settings(),
-                VK_TAB | VK_DOWN | VK_RIGHT => { self.settings_focus = (self.settings_focus.min(4) + 1) % 5; self.invalidate(); }
-                VK_UP | VK_LEFT => { self.settings_focus = (self.settings_focus.min(4) + 4) % 5; self.invalidate(); }
+                // Shift+Tab walks backward from self-drawn controls just like it does from a
+                // native proxy field; plain Tab, Down and Right move forward.
+                VK_TAB => self.cycle_settings_focus(if shift { -1 } else { 1 }),
+                VK_DOWN | VK_RIGHT => {
+                    if self.settings_focus == SETTINGS_FOCUS_PROXY_SCHEME && vk == VK_RIGHT {
+                        self.select_proxy_scheme(ProxyScheme::Http);
+                    } else {
+                        self.cycle_settings_focus(1);
+                    }
+                }
+                VK_UP | VK_LEFT => {
+                    if self.settings_focus == SETTINGS_FOCUS_PROXY_SCHEME && vk == VK_LEFT {
+                        self.select_proxy_scheme(ProxyScheme::Socks5);
+                    } else {
+                        self.cycle_settings_focus(-1);
+                    }
+                }
                 VK_RETURN | VK_SPACE => self.settings_activate_focus(),
                 _ => {}
             }
@@ -4802,6 +5380,7 @@ impl UiState {
             TIMER_CHECK_ID => self.poll_check(),
             TIMER_FETCH_ID => self.poll_fetch(),
             TIMER_UPDATE_ID => self.poll_update(),
+            TIMER_PROXY_ID => self.poll_proxy_test(),
             TIMER_COPY_ID => {
                 unsafe {
                     KillTimer(self.hwnd, TIMER_COPY_ID);
@@ -4868,7 +5447,7 @@ impl UiState {
     fn paint_settings_overlay(&mut self, c: &mut Canvas, fx: &SettingsFx) {
         let (w, h) = c.logical_size();
         let vm = self.make_settings_vm();
-        let g = settings_layout(w, h);
+        let g = settings_layout(w, h, self.proxy.enabled);
         view_settings::paint_settings_surface_with_fx(c, &vm, &g, fx);
         if self.lang_menu_open {
             if let Some(menu) = self.lang_menu_layout() {
@@ -4914,12 +5493,15 @@ impl UiState {
             if let Some(backdrop) = self.settings_backdrop.as_ref() {
                 frame.copy_all_from(backdrop);
             }
-            // Render neutral hover into the same compositor. The baseline deliberately omits
-            // hover so restoring an old region never resurrects its highlight.
+            // Render a neutral pointer state into the same compositor. The baseline deliberately
+            // omits both hover and pressed so restoring an old region never resurrects a stale
+            // highlight or pressed tint (including after a rebuild requested between down and up).
             let actual_hover = self.hover.take();
-            let settled = SettingsFx::settled(self.autostart_on, self.mask_keys);
+            let actual_pressed = self.pressed.take();
+            let settled = SettingsFx::settled(self.autostart_on, self.mask_keys, self.proxy.enabled);
             self.paint_settings_overlay(&mut frame, &settled);
             self.hover = actual_hover;
+            self.pressed = actual_pressed;
             match self.settings_baseline.as_mut() {
                 Some(base) => base.copy_all_from(&frame),
                 None => {
@@ -4934,8 +5516,12 @@ impl UiState {
             self.pending_damage.clear();
             // A full rebuild can be triggered while the pointer is already over a control
             // (click, focus change, animation tick). Paint that live hover over the neutral base.
-            if let Some(r) = self.settings_hover_damage(self.hover) {
-                self.pending_damage.push(r);
+            for hit in [self.hover, self.pressed] {
+                if let Some(r) = self.settings_hover_damage(hit) {
+                    if !self.pending_damage.contains(&r) {
+                        self.pending_damage.push(r);
+                    }
+                }
             }
             // A full rebuild can also happen while a knob is mid-flight (focus, busy spinner,
             // etc.). The neutral baseline is settled, so the live value must be re-overlaid
@@ -5607,6 +6193,10 @@ impl UiState {
                 (self.h_key, new_edit),
                 (self.h_models, new_mono),
                 (self.h_models_ph, new_mono),
+                (self.h_proxy_host, new_edit),
+                (self.h_proxy_port, new_edit),
+                (self.h_proxy_user, new_edit),
+                (self.h_proxy_pass, new_edit),
             ] {
                 if !h.is_null() {
                     SendMessageW(h, 0x0030 /* WM_SETFONT */, f as usize, 1);
@@ -5702,8 +6292,36 @@ impl UiState {
                 ID_EDIT_MODELS,
                 self.hfont_mono_ph,
             );
+            // Settings → proxy inputs: same native EDIT pipeline, with a masked password field.
+            self.h_proxy_host = make(hinst, self.hwnd, style(ES_AUTOHSCROLL), ID_PROXY_HOST, self.hfont_edit);
+            self.h_proxy_port = make(hinst, self.hwnd, style(ES_AUTOHSCROLL), ID_PROXY_PORT, self.hfont_edit);
+            self.h_proxy_user = make(hinst, self.hwnd, style(ES_AUTOHSCROLL), ID_PROXY_USER, self.hfont_edit);
+            self.h_proxy_pass = make(hinst, self.hwnd, style(ES_AUTOHSCROLL | ES_PASSWORD), ID_PROXY_PASS, self.hfont_edit);
             for h in edits_of(self) {
                 SendMessageW(h, EM_SETMARGINS, (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize, 0);
+            }
+            for (h, limit) in [
+                (self.h_proxy_host, PROXY_HOST_MAX_CHARS),
+                (self.h_proxy_port, PROXY_PORT_MAX_CHARS),
+                (self.h_proxy_user, PROXY_CREDENTIAL_MAX_CHARS),
+                (self.h_proxy_pass, PROXY_CREDENTIAL_MAX_CHARS),
+            ] {
+                if !h.is_null() {
+                    SendMessageW(h, EM_SETMARGINS, (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize, 0);
+                    SendMessageW(h, EM_LIMITTEXT, limit, 0);
+                }
+            }
+            // Initial contents come from the protected preference already loaded into state.
+            for (h, text) in [
+                (self.h_proxy_host, self.proxy.host.clone()),
+                (self.h_proxy_port, self.proxy_port_text.clone()),
+                (self.h_proxy_user, self.proxy.username.clone()),
+                (self.h_proxy_pass, self.proxy.password.clone()),
+            ] {
+                if !h.is_null() {
+                    let wide = to_wide(&text);
+                    SetWindowTextW(h, wide.as_ptr());
+                }
             }
             let pw = SendMessageW(self.h_key, EM_GETPASSWORDCHAR, 0, 0) as usize;
             if pw != 0 {
@@ -5902,9 +6520,10 @@ unsafe extern "system" fn wnd_proc(
                 let mut pt = POINT { x: 0, y: 0 };
                 GetCursorPos(&mut pt);
                 ScreenToClient(hwnd, &mut pt);
-                let over_single_line = state
-                    .native_edit_at(pt.x as f32 / state.scale, pt.y as f32 / state.scale)
-                    .is_some();
+                let lx = pt.x as f32 / state.scale;
+                let ly = pt.y as f32 / state.scale;
+                let over_single_line = state.native_edit_at(lx, ly).is_some()
+                    || state.proxy_native_edit_at(lx, ly).is_some();
                 let cur = if over_single_line {
                     LoadCursorW(null_mut(), IDC_IBEAM)
                 } else if state.is_clickable_hover() {
@@ -5933,10 +6552,30 @@ unsafe extern "system" fn wnd_proc(
                     state.invalidate();
                 }
                 (_, EN_SETFOCUS) => {
-                    if let Some(f) = edit_focus_for_command(id) {
+                    if let Some(index) = proxy_focus_for_command(id) {
+                        // Native proxy field gained focus (click, Tab, or programmatic SetFocus).
+                        if state.settings_open {
+                            state.settings_focus = index;
+                            state.settings_focus_visible = true;
+                            state.hover = None;
+                            state.pressed = None;
+                            state.invalidate();
+                        }
+                    } else if let Some(f) = edit_focus_for_command(id) {
                         state.focus = Some(f);
                         state.invalidate();
                     }
+                }
+                (ID_PROXY_HOST | ID_PROXY_PORT | ID_PROXY_USER | ID_PROXY_PASS, EN_KILLFOCUS) => {
+                    // Keep the last logical Settings focus index. Moving between native fields
+                    // updates it in EN_SETFOCUS; clicking a self-drawn control sets it before
+                    // taking focus; closing the dialog removes the ring with the surface.
+                    if state.settings_open {
+                        state.invalidate();
+                    }
+                }
+                (ID_PROXY_HOST | ID_PROXY_PORT | ID_PROXY_USER | ID_PROXY_PASS, EN_CHANGE) => {
+                    state.on_proxy_control_changed(id);
                 }
                 // 焦点离开原生 EDIT：仅当当前记录的正是该输入框时才清除聚焦态
                 // （避免「新输入框先 SETFOCUS、旧输入框后 KILLFOCUS」时误清新焦点）。
@@ -5995,9 +6634,12 @@ unsafe extern "system" fn wnd_proc(
                     TIMER_ANIM_ID,
                     TIMER_APPLY_ID,
                     TIMER_UPDATE_ID,
+                    TIMER_PROXY_ID,
                 ] {
                     KillTimer(hwnd, id);
                 }
+                if let Some(inf) = state.proxy_test_in_flight.take() { inf.cancel.store(true, Ordering::SeqCst); }
+                if let Some(inf) = state.update_in_flight.take() { inf.cancel.store(true, Ordering::SeqCst); }
             }
             PostQuitMessage(0);
             0
@@ -6034,6 +6676,31 @@ pub fn run_ui() -> Result<(), String> {
         let prefs = i18n::UiPrefs::load(&i18n::prefs_path_for_vault(state.service.vault_path()));
         state.mask_keys = prefs.mask_keys;
         state.autostart_default_applied = prefs.autostart_default_applied;
+        // Load the protected proxy preferences before any native child is created. Existing
+        // installations without proxy.dat adopt the new local default once and persist it.
+        let proxy_path = proxy::proxy_path_for_vault(state.service.vault_path());
+        match proxy::load_proxy(&proxy_path) {
+            Ok(Some(config)) => {
+                state.proxy_port_text = config.port.to_string();
+                state.proxy = config;
+            }
+            Ok(None) => {
+                let defaults = ProxyConfig::default();
+                state.proxy_port_text = defaults.port.to_string();
+                state.proxy = defaults;
+                if proxy::save_proxy(&proxy_path, &state.proxy).is_err() {
+                    state.proxy_test_text = t("settings.proxy.save_failed").to_string();
+                    state.proxy_test_tone = Tone::Error;
+                }
+            }
+            Err(_) => {
+                let defaults = ProxyConfig::default();
+                state.proxy_port_text = defaults.port.to_string();
+                state.proxy = defaults;
+                state.proxy_test_text = t("settings.proxy.load_failed").to_string();
+                state.proxy_test_tone = Tone::Error;
+            }
+        }
         state.hinst = hinst;
         let ptr: *mut UiState = Box::into_raw(Box::new(state));
         STATE.store(ptr, Ordering::SeqCst);
@@ -7199,6 +7866,257 @@ mod tests {
         (st, dir)
     }
 
+    #[test]
+fn proxy_controls_persist_choices_validate_before_testing_and_render_results() {
+    let (mut st, dir) = settings_test_state(1.0);
+    let path = proxy::proxy_path_for_vault(st.service.vault_path());
+    assert_eq!(proxy::load_proxy(&path).unwrap(), None, "UiState alone performs no disk writes");
+    assert!(st.proxy.enabled && st.proxy.scheme == ProxyScheme::Http);
+    assert_eq!(st.settings_focusable(), (0..=11).collect::<Vec<_>>(), "all proxy controls are keyboard reachable when enabled");
+
+    // Switching the master toggle off persists immediately, collapses the detail card and
+// moves focus off a field that has just disappeared.
+    st.settings_focus = SETTINGS_FOCUS_PROXY_HOST;
+    let open = settings_layout(st.client_w, st.client_h, st.proxy.enabled);
+    assert!(open.proxy_expanded && open.panel.h == SETTINGS_H);
+    assert!(open.proxy_host.h > 0.0 && open.proxy_socks5_btn.w > 0.0);
+    st.on_proxy_enable_clicked();
+    assert_eq!(st.settings_focus, SETTINGS_FOCUS_PROXY_ENABLE);
+    let closed = settings_layout(st.client_w, st.client_h, st.proxy.enabled);
+    assert!(!closed.proxy_expanded && closed.panel.h == SETTINGS_H_COLLAPSED);
+    assert_eq!(closed.proxy_host, Rect::default());
+    assert_eq!(closed.proxy_socks5_btn, Rect::default());
+    assert_eq!(closed.proxy_test_btn, Rect::default());
+    assert_eq!(closed.proxy_toggle, open.proxy_toggle, "switch stays under the pointer");
+    assert!(closed.done_btn.y < open.done_btn.y && closed.update_btn.y < open.update_btn.y);
+    assert_eq!(st.make_settings_vm().proxy_test_text, "", "collapsed card carries no stale status");
+    st.on_proxy_enable_clicked(); // second click re-enables; first saved false in between
+    st.on_proxy_enable_clicked();
+    let saved = proxy::load_proxy(&path).unwrap().unwrap();
+    assert!(!saved.enabled && saved.scheme == ProxyScheme::Http && saved.host == proxy::DEFAULT_HOST && saved.port == proxy::DEFAULT_PORT);
+    assert!(saved.username.is_empty() && saved.password.is_empty());
+    assert!(!st.make_settings_vm().proxy_enabled);
+    assert_eq!(st.settings_focusable(), vec![SETTINGS_FOCUS_LANGUAGE, SETTINGS_FOCUS_AUTOSTART, SETTINGS_FOCUS_MASK, SETTINGS_FOCUS_PROXY_ENABLE, SETTINGS_FOCUS_UPDATE, SETTINGS_FOCUS_DONE], "collapsed scheme, fields and test leave the Tab order");
+    // Scheme and Test are inert while disabled.
+    st.select_proxy_scheme(ProxyScheme::Socks5);
+    st.on_proxy_test_clicked();
+    assert_eq!(st.proxy.scheme, ProxyScheme::Http);
+    assert!(st.proxy_test_in_flight.is_none() && st.proxy_test_text.is_empty());
+
+    st.on_proxy_enable_clicked();
+    assert!(st.proxy.enabled);
+    let reopened = settings_layout(st.client_w, st.client_h, st.proxy.enabled);
+    assert!(reopened.proxy_expanded && reopened.panel.h == SETTINGS_H && reopened == open, "re-enabling restores the full card and footer positions");
+    st.select_proxy_scheme(ProxyScheme::Socks5);
+    let saved = proxy::load_proxy(&path).unwrap().unwrap();
+    assert!(saved.enabled && saved.scheme == ProxyScheme::Socks5);
+    assert!(!st.make_settings_vm().proxy_test_busy);
+
+    // Partial credentials are rejected locally with an inline error; no worker is started.
+    st.proxy.username = "fake-user".into();
+    st.on_proxy_test_clicked();
+    assert!(st.proxy_test_in_flight.is_none(), "invalid settings must not trigger network I/O");
+    assert_eq!(st.proxy_test_tone, Tone::Error);
+    assert_eq!(st.proxy_test_text, t("settings.proxy.error.credentials_partial"));
+    st.proxy.username.clear();
+    assert!(st.proxy.validate().is_ok());
+
+    // Worker results map to localized inline status without being persisted anywhere.
+    let slot: Arc<Mutex<Option<ProxyTestResult>>> = Arc::new(Mutex::new(None));
+    st.proxy_test_in_flight = Some(ProxyTestInFlight { cancel: Arc::new(AtomicBool::new(false)), slot: slot.clone(), _join: None });
+    let busy = st.make_settings_vm();
+    assert!(busy.proxy_test_busy);
+    assert_eq!(busy.proxy_test_text, t("settings.proxy.testing"));
+    for (status, tone) in [
+        (ProxyTestStatus::Reachable { http_status: 200 }, Tone::Success),
+        (ProxyTestStatus::AuthFailed, Tone::Error),
+        (ProxyTestStatus::Timeout, Tone::Warning),
+        (ProxyTestStatus::Unreachable, Tone::Error),
+        (ProxyTestStatus::Failed, Tone::Error),
+        (ProxyTestStatus::Cancelled, Tone::Neutral),
+    ] {
+        if st.proxy_test_in_flight.is_none() {
+            st.proxy_test_in_flight = Some(ProxyTestInFlight { cancel: Arc::new(AtomicBool::new(false)), slot: slot.clone(), _join: None });
+        }
+        *slot.lock().unwrap() = Some(ProxyTestResult { status: status.clone(), elapsed_ms: 528 });
+        st.poll_proxy_test();
+        let vm = st.make_settings_vm();
+        assert!(st.proxy_test_in_flight.is_none());
+        assert_eq!(vm.proxy_test_tone, tone, "{status:?}");
+        let expected = match &status {
+            ProxyTestStatus::Reachable { http_status } => tf("settings.proxy.reachable", &[("status", &http_status.to_string()), ("ms", "528")]),
+            ProxyTestStatus::AuthFailed => t("settings.proxy.auth_failed").to_string(),
+            ProxyTestStatus::Timeout => t("settings.proxy.timeout").to_string(),
+            ProxyTestStatus::Unreachable => t("settings.proxy.unreachable").to_string(),
+            ProxyTestStatus::Failed => t("settings.proxy.failed").to_string(),
+            ProxyTestStatus::Cancelled => t("settings.proxy.cancelled").to_string(),
+        };
+        assert_eq!(vm.proxy_test_text, expected, "{status:?}");
+    }
+    st.cancel_proxy_test(true);
+    assert!(st.proxy_test_text.is_empty() && st.proxy_test_tone == Tone::Neutral);
+    drop(st);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Clicking a toggle with the mouse must not leave a ring that makes it look larger than its
+/// siblings. Its track is always 40×22; only keyboard traversal reveals a 2px-outward ring.
+#[test]
+fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
+    let (mut st, dir) = settings_test_state(1.0);
+    let (cw, ch): (usize, usize) = (1252, 920);
+    st.focus = Some(Focus::Settings);
+    let open = settings_layout(1252.0, 920.0, true);
+    assert_eq!(open.proxy_toggle.right(), open.autostart_toggle.right());
+    assert_eq!(open.proxy_toggle.right(), open.mask_toggle.right());
+    assert_eq!((open.proxy_toggle.w, open.proxy_toggle.h), (40.0, 22.0));
+    assert_eq!((open.mask_toggle.w, open.mask_toggle.h), (40.0, 22.0));
+    assert_eq!((open.autostart_toggle.w, open.autostart_toggle.h), (40.0, 22.0));
+
+    // Real mouse path: move onto the proxy switch, press and release. No native HWND exists in
+    // this fixture, so the tween settles immediately; the flag is what painting depends on.
+    st.on_mouse_move(open.proxy_toggle.cx(), open.proxy_toggle.cy());
+    st.on_lbutton_down(open.proxy_toggle.cx(), open.proxy_toggle.cy());
+    assert_eq!(st.settings_focus, SETTINGS_FOCUS_PROXY_ENABLE);
+    assert!(!st.settings_focus_visible, "self-drawn pointer focus is not focus-visible");
+    let pointer_vm = st.make_settings_vm();
+    assert_eq!(pointer_vm.focus, Some(SETTINGS_FOCUS_PROXY_ENABLE));
+    assert!(!pointer_vm.focus_visible);
+    st.on_lbutton_up(open.proxy_toggle.cx(), open.proxy_toggle.cy());
+    assert!(!st.proxy.enabled && !st.settings_focus_visible);
+    let closed = settings_layout(1252.0, 920.0, false);
+    assert_eq!(closed.proxy_toggle, open.proxy_toggle, "collapsing does not resize or move the switch");
+
+    let render = |st: &mut UiState| -> Vec<u32> {
+        let mut c = Canvas::new(cw as i32, ch as i32, st.scale);
+        st.render_frame(&mut c);
+        unsafe { windows_sys::Win32::Graphics::Gdi::GdiFlush(); }
+        c.pixels().to_vec()
+    };
+    let pointer = render(&mut st);
+    let t = closed.proxy_toggle;
+    // Keyboard traversal brings focus-visible back to the very same switch.
+    assert!(st.handle_pre_key(VK_TAB, false));
+    assert!(st.settings_focus_visible);
+    assert_eq!(st.settings_focus, SETTINGS_FOCUS_UPDATE);
+    assert!(st.handle_pre_key(VK_TAB, true));
+    assert!(st.settings_focus_visible);
+    assert_eq!(st.settings_focus, SETTINGS_FOCUS_PROXY_ENABLE);
+    let keyboard_vm = st.make_settings_vm();
+    assert!(keyboard_vm.focus_visible);
+    let keyboard = render(&mut st);
+
+    let (mut count, mut outside_track, mut min_x, mut max_x, mut min_y, mut max_y) = (0usize, 0usize, cw, 0usize, ch, 0usize);
+    for y in 0..ch {
+        for x in 0..cw {
+            let i = y * cw + x;
+            if pointer[i] != keyboard[i] {
+                count += 1;
+                min_x = min_x.min(x); max_x = max_x.max(x);
+                min_y = min_y.min(y); max_y = max_y.max(y);
+                if (x as f32) < t.x.floor() || (x as f32) >= t.right().ceil() || (y as f32) < t.y.floor() || (y as f32) >= t.bottom().ceil() {
+                    outside_track += 1;
+                }
+                // The ring may only paint immediately around the pill, never elsewhere in the dialog.
+                assert!(x as f32 >= t.x - 3.0 && x as f32 <= t.right() + 3.0 && y as f32 >= t.y - 3.0 && y as f32 <= t.bottom() + 3.0, "unexpected ring pixel ({x},{y})");
+            }
+        }
+    }
+    assert!(count > 0, "keyboard focus must still draw a visible ring");
+    assert!(outside_track > 0, "the keyboard ring extends outside the 40x22 track");
+    assert!(min_x < t.x as usize && max_x >= t.right().ceil() as usize - 1, "ring spans both sides");
+    assert!(min_y < t.y as usize && max_y >= t.bottom().ceil() as usize - 1, "ring spans top and bottom");
+    // Deep inside the off-state track the pixels are identical: only the outer ring differs.
+    let inside = (t.cy() as usize) * cw + (t.right() - 8.0) as usize;
+    assert_eq!(pointer[inside], keyboard[inside], "pointer focus does not change the track fill or knob");
+    // Returning to pointer modality removes the ring again, reproducing the exact first frame.
+    st.settings_focus_visible = false;
+    let pointer_again = render(&mut st);
+    assert_eq!(pointer, pointer_again, "pointer-focused toggle frame carries no ring pixels");
+    // Pressing Space is keyboard use: the ring returns and the switch can be re-enabled.
+    assert!(st.handle_pre_key(VK_SPACE, false));
+    assert!(st.proxy.enabled && st.settings_focus_visible);
+    let after_space = st.make_settings_vm();
+    assert_eq!(after_space.focus, Some(SETTINGS_FOCUS_PROXY_ENABLE));
+    assert!(after_space.focus_visible);
+    drop(st);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Collapsing the proxy card changes the dialog geometry, but the switch knob still travels
+/// in its own small rectangle: the first frame rebuilds at collapsed height, each tick only
+/// re-composites the pill, and the final frame equals the settled collapsed rendering.
+    #[test]
+    fn collapsed_proxy_toggle_animates_locally_and_matches_settled_frame() {
+        let (mut st, dir) = settings_test_state(1.0);
+        let (cw, ch) = (1252, 920);
+        st.focus = Some(Focus::Settings);
+        st.motion.reduced = false;
+        st.proxy.enabled = false;
+        st.invalidate();
+        let t0 = Instant::now();
+        // The persisted target is already OFF; the animation starts from the old ON knob position.
+        st.motion.retarget_toggle(ToggleKind::Proxy, 1.0, 0.0, t0);
+        st.paint_settings_retained_at(null_mut(), cw, ch, t0);
+        assert!(!st.repaint_full && st.settings_retained && st.pending_damage.is_empty());
+        let g = settings_layout(1252.0, 920.0, false);
+        assert!(!g.proxy_expanded && g.panel.h == SETTINGS_H_COLLAPSED);
+        assert_eq!(g.proxy_toggle.inset(-4.0, -4.0), st.toggle_damage_rect(ToggleKind::Proxy));
+        let start = st.frame_surface.as_ref().unwrap().pixels().to_vec();
+        let backdrop = st.settings_backdrop.as_ref().unwrap().pixels().as_ptr() as usize;
+
+        let mid = t0 + motion::ms(60.0);
+        assert!(st.motion.service_tweens(mid));
+        let before = st.frame_surface.as_ref().unwrap().pixels().to_vec();
+        st.invalidate_toggle_local(&ToggleKind::ALL);
+        assert!(!st.repaint_full && !st.page_backdrop_dirty);
+        assert_eq!(st.pending_damage.len(), ToggleKind::ALL.len());
+        st.paint_settings_retained_at(null_mut(), cw, ch, mid);
+        assert_eq!(st.settings_backdrop.as_ref().unwrap().pixels().as_ptr() as usize, backdrop, "collapsed dialog keeps the dimmed page cache");
+        let during = st.frame_surface.as_ref().unwrap().pixels();
+        let area = st.toggle_damage_rect(ToggleKind::Proxy);
+        let (x0, y0) = ((area.x.floor().max(0.0)) as usize, (area.y.floor().max(0.0)) as usize);
+        let (x1, y1) = (area.right().ceil().min(cw as f32) as usize, area.bottom().ceil().min(ch as f32) as usize);
+        let mut inside = 0usize;
+        let mut outside = 0usize;
+        for y in 0..ch as usize {
+            for x in 0..cw as usize {
+                let i = y * cw as usize + x;
+                if before[i] != during[i] {
+                    if x >= x0 && x < x1 && y >= y0 && y < y1 { inside += 1; } else { outside += 1; }
+                }
+            }
+        }
+        assert!(inside > 0, "knob moves between frames inside the collapsed card");
+        assert_eq!(outside, 0, "no pixel outside the proxy pill changes during travel");
+
+        let end = t0 + motion::ms(motion::TOGGLE_MS + 1.0);
+        assert!(st.motion.service_tweens(end));
+        assert!(!st.motion.has_stored_tween());
+        st.invalidate_toggle_local(&ToggleKind::ALL);
+        st.paint_settings_retained_at(null_mut(), cw, ch, end);
+        let finished = st.frame_surface.as_ref().unwrap().pixels().to_vec();
+        let mut reference = Canvas::new(cw, ch, st.scale);
+        st.render_frame(&mut reference);
+        unsafe { windows_sys::Win32::Graphics::Gdi::GdiFlush(); }
+        assert!(finished == reference.pixels(), "final collapsed frame equals a normal settled repaint");
+        let mut first_change_to_settled = None;
+        for y in 0..ch as usize {
+            for x in 0..cw as usize {
+                let i = y * cw as usize + x;
+                if start[i] != finished[i] {
+                    first_change_to_settled = Some((x, y));
+                    break;
+                }
+            }
+            if first_change_to_settled.is_some() { break; }
+        }
+        let (dx, dy) = first_change_to_settled.expect("starting ON pixels differ from settled OFF");
+        assert!(dx >= x0 && dx < x1 && dy >= y0 && dy < y1, "only the pill differs; first change at ({dx},{dy}) vs {area:?}");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The retained Settings compositor must be pixel-identical to a normal full repaint:
     /// neutral open, every hover target, every language-list row, pressed row, closing, and
     /// an overlay-only animation rebuild. It also proves hover moves never trigger a full paint.
@@ -7214,13 +8132,13 @@ mod tests {
             unsafe { windows_sys::Win32::Graphics::Gdi::GdiFlush(); }
             let actual = st.frame_surface.as_ref().expect("retained frame").pixels();
             let expected = reference.pixels();
-            let first = actual.iter().zip(expected).enumerate().find(|(_,(a,b))| a != b).map(|(i, _)| (i % cw as usize, i / cw as usize));
+            let first = actual.iter().zip(expected).enumerate().find(|(_,(a,b))| a != b).map(|(i, (a, b))| (i % cw as usize, i / cw as usize, *a, *b));
             assert!(first.is_none(), "{label}: retained pixels differ from full repaint, first device pixel {first:?}");
         };
         st.paint_settings_retained(null_mut(), cw, ch);
         assert!(!st.repaint_full && st.settings_retained && !st.page_backdrop_dirty);
         check(&mut st, "initial neutral");
-        let g = settings_layout(1252.0, 920.0);
+        let g = settings_layout(1252.0, 920.0, true);
         for (name, r) in [("language", g.language_select), ("autostart", g.autostart_toggle), ("mask", g.mask_toggle), ("update", g.update_btn), ("done", g.done_btn), ("close", g.close_btn)] {
             st.on_mouse_move(r.cx(), r.cy());
             assert!(!st.repaint_full, "{name}: hover must not request a full-page rebuild");
@@ -7229,6 +8147,38 @@ mod tests {
             st.paint_settings_retained(null_mut(), cw, ch);
             check(&mut st, name);
         }
+        // Proxy card: toggle, both scheme segments (the wide full-rect hover is still only
+        // local to the card), and Test. Fields are native EDIT children, not hover targets.
+        for (name, r) in [
+            ("proxy toggle", g.proxy_toggle),
+            ("proxy socks5", g.proxy_socks5_btn),
+            ("proxy http", g.proxy_http_btn),
+            ("proxy test", g.proxy_test_btn),
+        ] {
+            st.on_mouse_move(r.cx(), r.cy());
+            assert!(!st.repaint_full, "{name}: hover must not request a full-page rebuild");
+            assert!(!st.pending_damage.is_empty(), "{name}: hover must damage its own region");
+            // Moving between controls damages both the old and new regions; the widest proxy
+            // target is one half of the segmented scheme control.
+            assert!(st.pending_damage.iter().all(|d| d.w <= 260.0 && d.h < 130.0), "{name}: damage must stay local: {:?}", st.pending_damage);
+            st.paint_settings_retained(null_mut(), cw, ch);
+            check(&mut st, name);
+        }
+        // Pressed scheme segment and a proxy test result also compose identically in retained mode.
+        st.on_lbutton_down(g.proxy_socks5_btn.cx(), g.proxy_socks5_btn.cy());
+        st.paint_settings_retained(null_mut(), cw, ch);
+        check(&mut st, "proxy socks5 pressed");
+        st.pressed = None;
+        st.proxy_test_text = tf("settings.proxy.reachable", &[("status", "200"), ("ms", "528")]);
+        st.proxy_test_tone = Tone::Success;
+        st.invalidate_overlay_only();
+        st.paint_settings_retained(null_mut(), cw, ch);
+        check(&mut st, "proxy test result");
+        st.proxy_test_text.clear();
+        st.proxy_test_tone = Tone::Neutral;
+        st.invalidate();
+        st.paint_settings_retained(null_mut(), cw, ch);
+        check(&mut st, "proxy result cleared");
         st.on_mouse_move(g.language_select.cx(), g.language_select.cy());
         st.open_lang_menu();
         assert!(st.repaint_full && !st.page_backdrop_dirty, "opening the menu may only rebuild the overlay baseline");
@@ -7260,6 +8210,46 @@ mod tests {
         st.paint_settings_retained(null_mut(), cw, ch);
         check(&mut st, "overlay-only rebuild");
         assert!(!st.page_backdrop_dirty);
+
+        // Turning the proxy off is a structural change: the dialog, card, update row and footer
+        // rebuild at their collapsed geometry, then compose exactly like a full repaint.
+        st.proxy_test_text.clear();
+        st.proxy_test_tone = Tone::Neutral;
+        st.lang_menu_open = false;
+        st.pressed = None;
+        st.hover = None;
+        st.invalidate_overlay_only();
+        st.paint_settings_retained(null_mut(), cw, ch);
+        check(&mut st, "clean dialog before collapse");
+        st.on_proxy_enable_clicked();
+        assert!(!st.proxy.enabled && st.repaint_full);
+        st.paint_settings_retained(null_mut(), cw, ch);
+        assert!(!st.repaint_full && st.settings_retained && !st.page_backdrop_dirty);
+        check(&mut st, "proxy collapsed");
+        let closed = settings_layout(1252.0, 920.0, false);
+        assert!(closed.panel.h < g.panel.h && closed.proxy_host == Rect::default());
+        // Start from no hovered control so each relocated target is a real highlight change.
+        st.on_mouse_move(closed.panel.x - 12.0, closed.panel.y - 12.0);
+        st.paint_settings_retained(null_mut(), cw, ch);
+        check(&mut st, "pointer outside collapsed dialog");
+        // Pointer-local highlights on the relocated controls still match a complete redraw.
+        for (name, r) in [("collapsed update", closed.update_btn), ("collapsed done", closed.done_btn), ("collapsed toggle", closed.proxy_toggle)] {
+            st.on_mouse_move(r.cx(), r.cy());
+            assert!(!st.repaint_full, "{name}: hover after collapse must remain local");
+            assert!(!st.pending_damage.is_empty(), "{name}: expected local damage for new hover {:?}", st.hover);
+            st.paint_settings_retained(null_mut(), cw, ch);
+            check(&mut st, name);
+        }
+        // Moving where an expanded-only control used to be never restores a hidden highlight.
+        st.on_mouse_move(g.proxy_host.cx(), g.proxy_host.cy());
+        st.paint_settings_retained(null_mut(), cw, ch);
+        check(&mut st, "hover old field location while collapsed");
+        // Re-enabling reopens the details and pushes the footer back down, again pixel-exact.
+        st.on_mouse_move(closed.proxy_toggle.cx(), closed.proxy_toggle.cy());
+        st.on_proxy_enable_clicked();
+        assert!(st.proxy.enabled && st.repaint_full);
+        st.paint_settings_retained(null_mut(), cw, ch);
+        check(&mut st, "proxy expanded again");
         drop(st);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7274,6 +8264,9 @@ mod tests {
         st.focus = Some(Focus::Settings);
         st.mask_keys = false;
         st.settings_retained = false;
+        // Deterministic animation-enabled fixture, independent of the host Windows setting
+        // (the toast composition test below already uses the same convention).
+        st.motion.reduced = false;
         let t0 = Instant::now();
         // Start on the "on" pixel position even though the real target value is already off:
         // this is exactly the hand-off after flipping the persisted boolean.
@@ -7282,7 +8275,7 @@ mod tests {
         st.paint_settings_retained_at(null_mut(), cw, ch, t0);
         assert!(!st.repaint_full && st.settings_retained && !st.page_backdrop_dirty);
         assert!(st.pending_damage.is_empty(), "damage consumed by the local pass");
-        let g = settings_layout(1252.0, 920.0);
+        let g = settings_layout(1252.0, 920.0, true);
         let toggle = g.mask_toggle;
         assert_eq!((toggle.w, toggle.h), (SETTINGS_TOGGLE_W, SETTINGS_TOGGLE_H));
         let start_pixels = st.frame_surface.as_ref().unwrap().pixels().to_vec();
@@ -7300,7 +8293,10 @@ mod tests {
         assert!(!st.mask_keys);
         let off_reference = pixels_of(&mut st);
         let first_diff = |a: &[u32], b: &[u32]| a.iter().zip(b).enumerate().find(|(_, (x, y))| x != y).map(|(i, _)| (i % cw as usize, i / cw as usize));
-        assert_eq!(first_diff(&start_pixels, &on_reference), None, "at t0 live fx must draw the old ON pixels over the settled baseline");
+        if let Some((dx, dy)) = first_diff(&start_pixels, &on_reference) {
+            let idx = dy * cw as usize + dx;
+            panic!("at t0 live fx must draw the old ON pixels over the settled baseline: diff at ({dx},{dy}) start={:08X} on={:08X} off={:08X}", start_pixels[idx], on_reference[idx], off_reference[idx]);
+        }
         assert_ne!(first_diff(&start_pixels, &off_reference), None);
 
         // A timer tick mid-flight queues only local rectangles and never asks for a rebuild.
@@ -7311,7 +8307,7 @@ mod tests {
         st.invalidate_toggle_local(&ToggleKind::ALL);
         assert!(!st.repaint_full, "a tween tick must never request a full-window rebuild");
         assert!(!st.page_backdrop_dirty);
-        assert_eq!(st.pending_damage.len(), 2, "only the two tiny toggle pills are damaged");
+        assert_eq!(st.pending_damage.len(), ToggleKind::ALL.len(), "only the tiny toggle pills are damaged; idle proxy toggle is harmlessly included");
         for r in &st.pending_damage {
             assert!(r.w <= 52.0 && r.h <= 34.0, "toggle damage must stay local: {r:?}");
         }

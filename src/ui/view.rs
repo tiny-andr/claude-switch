@@ -9,6 +9,7 @@
 use super::icons::Icon;
 use super::theme::*;
 use claude_switch::i18n::{self, t};
+use claude_switch::proxy::ProxyScheme;
 
 /// 右侧拉取卡片底部说明的默认文案；`EditorVm::fetch_caption` 为空时布局按它回退。
 pub fn default_fetch_caption() -> &'static str {
@@ -118,6 +119,10 @@ pub enum Hit {
     SettingsLanguage,
     SettingsAutostart,
     SettingsMask,
+    SettingsProxyToggle,
+    SettingsProxySocks5,
+    SettingsProxyHttp,
+    SettingsProxyTest,
     SettingsUpdate,
     SettingsDone,
     /// Primary action of the connection-test dialog (cancel while running, close when done).
@@ -1926,20 +1931,45 @@ pub fn toast_layout(width: f32, height: f32, vm: &ToastVm, avoid: &[Rect]) -> (R
 // 设置弹窗、连接测试弹窗、模型行右键菜单
 // ---------------------------------------------------------------------------
 
+/// Keyboard focus order inside Settings. Self-drawn controls and the four native proxy inputs
+/// share one list so Tab / Shift+Tab walks the whole dialog in visual order.
+pub const SETTINGS_FOCUS_LANGUAGE: usize = 0;
+pub const SETTINGS_FOCUS_AUTOSTART: usize = 1;
+pub const SETTINGS_FOCUS_MASK: usize = 2;
+pub const SETTINGS_FOCUS_PROXY_ENABLE: usize = 3;
+pub const SETTINGS_FOCUS_PROXY_SCHEME: usize = 4;
+pub const SETTINGS_FOCUS_PROXY_HOST: usize = 5;
+pub const SETTINGS_FOCUS_PROXY_PORT: usize = 6;
+pub const SETTINGS_FOCUS_PROXY_USERNAME: usize = 7;
+pub const SETTINGS_FOCUS_PROXY_PASSWORD: usize = 8;
+pub const SETTINGS_FOCUS_PROXY_TEST: usize = 9;
+pub const SETTINGS_FOCUS_UPDATE: usize = 10;
+pub const SETTINGS_FOCUS_DONE: usize = 11;
+pub const SETTINGS_FOCUS_COUNT: usize = 12;
+
 #[derive(Clone, Debug, Default)]
 pub struct SettingsVm {
     pub autostart_on: bool,
     pub mask_keys: bool,
+    pub proxy_enabled: bool,
+    pub proxy_scheme: ProxyScheme,
+    pub proxy_test_busy: bool,
+    pub proxy_test_text: String,
+    pub proxy_test_tone: Tone,
     pub update_busy: bool,
     pub update_text: String,
     pub update_tone: Tone,
     pub focus: Option<usize>,
+    /// Focus-visible modality: false after pointer interaction on self-drawn controls, so only
+    /// the actual 40×22 switch silhouette is shown; keyboard traversal and native text fields
+    /// set it true to draw their focus rings.
+    pub focus_visible: bool,
     pub hover: Option<Hit>,
     pub pressed: Option<Hit>,
     pub spin_angle: f32,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SettingsGeometry {
     pub panel: Rect,
     pub icon: Rect,
@@ -1950,6 +1980,24 @@ pub struct SettingsGeometry {
     pub language_select: Rect,
     pub autostart_toggle: Rect,
     pub mask_toggle: Rect,
+    /// Whether the proxy detail controls below the switch are expanded. When collapsed,
+    /// `proxy_card` is only header-high and every detail rect below is `Rect::default()`.
+    pub proxy_expanded: bool,
+    /// Proxy card below the general preferences group.
+    pub proxy_card: Rect,
+    pub proxy_toggle: Rect,
+    pub proxy_socks5_btn: Rect,
+    pub proxy_http_btn: Rect,
+    pub proxy_host_label: Rect,
+    pub proxy_port_label: Rect,
+    pub proxy_host: Rect,
+    pub proxy_port: Rect,
+    pub proxy_username_label: Rect,
+    pub proxy_password_label: Rect,
+    pub proxy_username: Rect,
+    pub proxy_password: Rect,
+    pub proxy_test_btn: Rect,
+    pub proxy_test_result: Rect,
     pub update_btn: Rect,
     pub update_result: Rect,
     pub version: Rect,
@@ -1957,17 +2005,29 @@ pub struct SettingsGeometry {
 }
 
 pub const SETTINGS_W: f32 = 560.0;
+pub const SETTINGS_H: f32 = 640.0;
 pub const SETTINGS_ROW_H: f32 = 54.0;
 pub const SETTINGS_TOGGLE_W: f32 = 40.0;
 pub const SETTINGS_TOGGLE_H: f32 = 22.0;
+pub const SETTINGS_PROXY_CARD_H: f32 = 282.0;
+/// Header + switch only. `13px` top/bottom balance around the 34px title/description block.
+pub const SETTINGS_PROXY_CARD_COLLAPSED_H: f32 = 60.0;
+pub const SETTINGS_PROXY_FIELD_H: f32 = 36.0;
+/// The dialog keeps its top anchored so the switch stays under the pointer while the card,
+/// update button and footer fold upward by the same height.
+pub const SETTINGS_H_COLLAPSED: f32 =
+    SETTINGS_H - (SETTINGS_PROXY_CARD_H - SETTINGS_PROXY_CARD_COLLAPSED_H);
 
-/// Compact, centred settings surface. Rows share one grouping card; each control is aligned
-/// to a single right column so labels never compete with controls for horizontal space.
-pub fn settings_layout(width: f32, height: f32) -> SettingsGeometry {
+/// Settings surface. With `proxy_enabled` the lower card holds the outbound proxy switch,
+/// scheme segment, four fields and inline test result. When it is off, everything below the
+/// header row is collapsed: the card shrinks to `SETTINGS_PROXY_CARD_COLLAPSED_H`, update and
+/// footer controls move up, and the bottom of the dialog rises while the top stays put.
+pub fn settings_layout(width: f32, height: f32, proxy_enabled: bool) -> SettingsGeometry {
     let w = SETTINGS_W.min((width - 32.0).max(280.0));
-    let h = 352.0f32.min((height - 24.0).max(200.0));
+    let max_h = if proxy_enabled { SETTINGS_H } else { SETTINGS_H_COLLAPSED };
+    let h = max_h.min((height - 24.0).max(200.0));
     let x = ((width - w) / 2.0).round();
-    let y = ((height - h) / 2.0).round().max(8.0);
+    let y = ((height - SETTINGS_H) / 2.0).round().max(8.0);
     let pad = space::S24;
     let inner_x = x + pad;
     let inner_w = w - pad * 2.0;
@@ -1982,9 +2042,47 @@ pub fn settings_layout(width: f32, height: f32) -> SettingsGeometry {
     let lang_w = 188.0f32.min((inner_w * 0.42).max(140.0));
     let ctrl_x = group.right() - space::S12;
     let language_select = Rect::new(ctrl_x - lang_w, rows[0].cy() - control::BUTTON_COMPACT / 2.0, lang_w, control::BUTTON_COMPACT);
-    let toggle = |row: Rect| Rect::new(ctrl_x - SETTINGS_TOGGLE_W, row.cy() - SETTINGS_TOGGLE_H / 2.0, SETTINGS_TOGGLE_W, SETTINGS_TOGGLE_H);
-    let autostart_toggle = toggle(rows[1]);
-    let mask_toggle = toggle(rows[2]);
+    let toggle_at = |right_top: Rect| Rect::new(right_top.x - SETTINGS_TOGGLE_W, right_top.y, SETTINGS_TOGGLE_W, SETTINGS_TOGGLE_H);
+    let autostart_toggle = toggle_at(Rect::new(ctrl_x, rows[1].cy() - SETTINGS_TOGGLE_H / 2.0, 0.0, 0.0));
+    let mask_toggle = toggle_at(Rect::new(ctrl_x, rows[2].cy() - SETTINGS_TOGGLE_H / 2.0, 0.0, 0.0));
+
+    // Proxy card geometry is shared by the painter, native EDIT placement and hit testing.
+    let proxy_expanded = proxy_enabled;
+    let proxy_card_h = if proxy_expanded { SETTINGS_PROXY_CARD_H } else { SETTINGS_PROXY_CARD_COLLAPSED_H };
+    let proxy_card = Rect::new(inner_x, group.bottom() + 12.0, inner_w, proxy_card_h);
+    let px = proxy_card.x + 16.0;
+    let pw = proxy_card.w - 32.0;
+    let proxy_toggle = Rect::new(proxy_card.right() - 12.0 - SETTINGS_TOGGLE_W, proxy_card.y + 15.0, SETTINGS_TOGGLE_W, SETTINGS_TOGGLE_H);
+    let half = pw / 2.0;
+    let proxy_socks5_btn = Rect::new(px, proxy_card.y + 62.0, half, 32.0);
+    let proxy_http_btn = Rect::new(px + half, proxy_card.y + 62.0, half, 32.0);
+    let label_h = 16.0;
+    let port_w = 112.0;
+    let field_gap = 10.0;
+    let host_w = pw - port_w - field_gap;
+    let row1_label_y = proxy_card.y + 102.0;
+    let row1_y = proxy_card.y + 121.0;
+    let proxy_host_label = Rect::new(px, row1_label_y, host_w, label_h);
+    let proxy_port_label = Rect::new(px + host_w + field_gap, row1_label_y, port_w, label_h);
+    let proxy_host = Rect::new(px, row1_y, host_w, SETTINGS_PROXY_FIELD_H);
+    let proxy_port = Rect::new(px + host_w + field_gap, row1_y, port_w, SETTINGS_PROXY_FIELD_H);
+    let cred_w = (pw - field_gap) / 2.0;
+    let row2_label_y = proxy_card.y + 168.0;
+    let row2_y = proxy_card.y + 187.0;
+    let proxy_username_label = Rect::new(px, row2_label_y, cred_w, label_h);
+    let proxy_password_label = Rect::new(px + cred_w + field_gap, row2_label_y, cred_w, label_h);
+    let proxy_username = Rect::new(px, row2_y, cred_w, SETTINGS_PROXY_FIELD_H);
+    let proxy_password = Rect::new(px + cred_w + field_gap, row2_y, cred_w, SETTINGS_PROXY_FIELD_H);
+    let test_idle = t("settings.proxy.test");
+    let test_busy = t("settings.proxy.testing");
+    let test_w = btn_width(test_idle, None, 16.0, 13.0, 8.0)
+        .max(btn_width(test_busy, None, 16.0, 13.0, 8.0))
+        .max(104.0);
+    let test_h = 34.0;
+    let test_y = proxy_card.y + 235.0;
+    let proxy_test_btn = Rect::new(px, test_y, test_w, test_h);
+    let proxy_test_result = Rect::new(proxy_test_btn.right() + 10.0, test_y - 2.0, (px + pw - proxy_test_btn.right() - 10.0).max(40.0), test_h + 4.0);
+
     // Reserve room for the WIDEST label, not whichever string is lexicographically larger:
     // "Check for updates" is wider than "Checking…" even though ' ' sorts before 'i'.
     // Icon/gap/padding here must match the paint call (Refresh 18, gap 8, Medium 14, pad 16).
@@ -1993,28 +2091,82 @@ pub fn settings_layout(width: f32, height: f32) -> SettingsGeometry {
     let upd_w = btn_width(upd_idle, Some(18.0), 16.0, 14.0, 8.0)
         .max(btn_width(upd_busy, Some(18.0), 16.0, 14.0, 8.0))
         .max(148.0);
-    let update_btn = Rect::new(inner_x, group.bottom() + 14.0, upd_w, control::BUTTON);
+    let update_btn = Rect::new(inner_x, proxy_card.bottom() + 14.0, upd_w, control::BUTTON);
     let update_result = Rect::new(update_btn.right() + 12.0, update_btn.y - 3.0, (inner_x + inner_w - update_btn.right() - 12.0).max(40.0), update_btn.h + 6.0);
     let footer_y = y + h - 16.0 - control::BUTTON_PRIMARY;
     let version = Rect::new(inner_x, footer_y, inner_w - 110.0, control::BUTTON_PRIMARY);
     let done_w = btn_width(t("settings.done"), None, 16.0, 14.0, 8.0).max(76.0);
     let done_btn = Rect::new(inner_x + inner_w - done_w, footer_y, done_w, control::BUTTON_PRIMARY);
-    SettingsGeometry { panel: Rect::new(x, y, w, h), icon, title_y, close_btn, group, rows, language_select, autostart_toggle, mask_toggle, update_btn, update_result, version, done_btn }
+    let mut g = SettingsGeometry {
+        panel: Rect::new(x, y, w, h), icon, title_y, close_btn, group, rows, language_select, autostart_toggle, mask_toggle,
+        proxy_expanded, proxy_card, proxy_toggle, proxy_socks5_btn, proxy_http_btn, proxy_host_label, proxy_port_label, proxy_host, proxy_port,
+        proxy_username_label, proxy_password_label, proxy_username, proxy_password, proxy_test_btn, proxy_test_result,
+        update_btn, update_result, version, done_btn,
+    };
+    if !proxy_expanded {
+        for r in [
+            &mut g.proxy_socks5_btn, &mut g.proxy_http_btn,
+            &mut g.proxy_host_label, &mut g.proxy_port_label, &mut g.proxy_host, &mut g.proxy_port,
+            &mut g.proxy_username_label, &mut g.proxy_password_label, &mut g.proxy_username, &mut g.proxy_password,
+            &mut g.proxy_test_btn, &mut g.proxy_test_result,
+        ] {
+            *r = Rect::default();
+        }
+    }
+    g
 }
 
 impl SettingsGeometry {
+    /// Legacy hit test: proxy controls are enabled and the proxy test button is idle.
     pub fn hit(&self, x: f32, y: f32, update_busy: bool) -> Option<Hit> {
+        self.hit_with_proxy(x, y, update_busy, true, false)
+    }
+
+    pub fn hit_with_proxy(&self, x: f32, y: f32, update_busy: bool, proxy_enabled: bool, proxy_busy: bool) -> Option<Hit> {
         if !self.panel.contains(x, y) { return None; }
         if self.close_btn.contains(x, y) { return Some(Hit::SettingsClose); }
         if self.language_select.contains(x, y) { return Some(Hit::SettingsLanguage); }
         if self.autostart_toggle.inset(-6.0, -8.0).contains(x, y) { return Some(Hit::SettingsAutostart); }
         if self.mask_toggle.inset(-6.0, -8.0).contains(x, y) { return Some(Hit::SettingsMask); }
+        if self.proxy_toggle.inset(-6.0, -8.0).contains(x, y) { return Some(Hit::SettingsProxyToggle); }
+        if proxy_enabled && self.proxy_expanded {
+            if self.proxy_socks5_btn.contains(x, y) { return Some(Hit::SettingsProxySocks5); }
+            if self.proxy_http_btn.contains(x, y) { return Some(Hit::SettingsProxyHttp); }
+            if self.proxy_test_btn.contains(x, y) && !proxy_busy { return Some(Hit::SettingsProxyTest); }
+        }
         if self.update_btn.contains(x, y) && !update_busy { return Some(Hit::SettingsUpdate); }
         if self.done_btn.contains(x, y) { return Some(Hit::SettingsDone); }
         None
     }
+
     pub fn focus_rect(&self, focus: Option<usize>) -> Option<Rect> {
-        match focus? { 0 => Some(self.language_select), 1 => Some(self.autostart_toggle.inset(-4.0,-4.0)), 2 => Some(self.mask_toggle.inset(-4.0,-4.0)), 3 => Some(self.update_btn), 4 => Some(self.done_btn), _ => None }
+        match focus? {
+            SETTINGS_FOCUS_LANGUAGE => Some(self.language_select),
+            SETTINGS_FOCUS_AUTOSTART => Some(self.autostart_toggle.inset(-4.0, -4.0)),
+            SETTINGS_FOCUS_MASK => Some(self.mask_toggle.inset(-4.0, -4.0)),
+            SETTINGS_FOCUS_PROXY_ENABLE => Some(self.proxy_toggle.inset(-4.0, -4.0)),
+            // Collapsed proxy details have no focus ring or keyboard stop.
+            SETTINGS_FOCUS_PROXY_SCHEME | SETTINGS_FOCUS_PROXY_HOST | SETTINGS_FOCUS_PROXY_PORT
+            | SETTINGS_FOCUS_PROXY_USERNAME | SETTINGS_FOCUS_PROXY_PASSWORD | SETTINGS_FOCUS_PROXY_TEST
+                if !self.proxy_expanded => None,
+            // The ring is drawn on whichever segment is selected, so the focus bounds cover
+            // the whole segmented track.
+            SETTINGS_FOCUS_PROXY_SCHEME => {
+                let a = self.proxy_socks5_btn;
+                let b = self.proxy_http_btn;
+                let x = a.x.min(b.x);
+                let y = a.y.min(b.y);
+                Some(Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y))
+            }
+            SETTINGS_FOCUS_PROXY_HOST => Some(self.proxy_host),
+            SETTINGS_FOCUS_PROXY_PORT => Some(self.proxy_port),
+            SETTINGS_FOCUS_PROXY_USERNAME => Some(self.proxy_username),
+            SETTINGS_FOCUS_PROXY_PASSWORD => Some(self.proxy_password),
+            SETTINGS_FOCUS_PROXY_TEST => Some(self.proxy_test_btn),
+            SETTINGS_FOCUS_UPDATE => Some(self.update_btn),
+            SETTINGS_FOCUS_DONE => Some(self.done_btn),
+            _ => None,
+        }
     }
 }
 
@@ -3167,15 +3319,28 @@ mod tests {
     #[test]
     fn settings_dialog_is_compact_grouped_and_every_control_is_reachable() {
         for (w, h) in [(1000.0f32, 720.0f32), (1252.0, 920.0), (1920.0, 1040.0)] {
-            let g = settings_layout(w, h);
+            let g = settings_layout(w, h, true);
             assert!(g.panel.x >= 0.0 && g.panel.right() <= w && g.panel.y >= 8.0 && g.panel.bottom() <= h);
-            assert!(g.panel.w <= SETTINGS_W && g.panel.h <= 352.0);
+            assert!(g.panel.w <= SETTINGS_W && g.panel.h <= SETTINGS_H);
+            assert!(g.proxy_expanded);
+            assert_eq!((g.panel.h, g.proxy_card.h), (SETTINGS_H, SETTINGS_PROXY_CARD_H));
             assert_eq!(g.rows[0].bottom(), g.rows[1].y);
             assert_eq!(g.rows[1].bottom(), g.rows[2].y);
             for row in g.rows { assert!(row.x >= g.panel.x && row.right() <= g.panel.right()); }
             assert!(g.language_select.right() <= g.group.right() - space::S12 + 0.01);
             assert!(g.autostart_toggle.right() == g.mask_toggle.right());
-            assert!(g.update_btn.y >= g.group.bottom() && g.update_btn.bottom() < g.done_btn.y);
+            assert_eq!(g.proxy_card.y, g.group.bottom() + 12.0);
+            assert!(g.proxy_toggle.right() == g.proxy_card.right() - 12.0);
+            assert!(g.proxy_toggle.right() == g.mask_toggle.right());
+            for r in [g.proxy_socks5_btn, g.proxy_http_btn, g.proxy_host, g.proxy_port, g.proxy_username, g.proxy_password, g.proxy_test_btn, g.proxy_test_result] {
+                assert!(r.x >= g.proxy_card.x && r.right() <= g.proxy_card.right() + 0.01, "{r:?} inside proxy card");
+                assert!(r.y >= g.proxy_card.y && r.bottom() <= g.proxy_card.bottom(), "{r:?} inside proxy card vertically");
+            }
+            assert!(g.proxy_socks5_btn.right() <= g.proxy_http_btn.x + 0.01);
+            assert!(g.proxy_host.right() <= g.proxy_port.x);
+            assert!(g.proxy_username.right() <= g.proxy_password.x);
+            assert!(g.proxy_test_btn.right() <= g.proxy_test_result.x);
+            assert!(g.update_btn.y >= g.proxy_card.bottom() && g.update_btn.bottom() < g.done_btn.y);
             assert!(g.update_result.x >= g.update_btn.right() + 12.0 - 0.01 && g.update_result.right() <= g.panel.right());
             assert!(g.version.right() <= g.done_btn.x && g.done_btn.bottom() < g.panel.bottom());
             for (pt, expected) in [
@@ -3183,10 +3348,122 @@ mod tests {
                 ((g.language_select.cx(), g.language_select.cy()), Hit::SettingsLanguage),
                 ((g.autostart_toggle.cx(), g.autostart_toggle.cy()), Hit::SettingsAutostart),
                 ((g.mask_toggle.cx(), g.mask_toggle.cy()), Hit::SettingsMask),
+                ((g.proxy_toggle.cx(), g.proxy_toggle.cy()), Hit::SettingsProxyToggle),
+                ((g.proxy_socks5_btn.cx(), g.proxy_socks5_btn.cy()), Hit::SettingsProxySocks5),
+                ((g.proxy_http_btn.cx(), g.proxy_http_btn.cy()), Hit::SettingsProxyHttp),
+                ((g.proxy_test_btn.cx(), g.proxy_test_btn.cy()), Hit::SettingsProxyTest),
                 ((g.update_btn.cx(), g.update_btn.cy()), Hit::SettingsUpdate),
                 ((g.done_btn.cx(), g.done_btn.cy()), Hit::SettingsDone),
             ] { assert_eq!(g.hit(pt.0, pt.1, false), Some(expected)); }
             assert_eq!(g.hit(g.update_btn.cx(), g.update_btn.cy(), true), None, "busy update check cannot be restarted");
+            // Disabling the proxy leaves its switch reachable but disables scheme and test.
+            assert_eq!(g.hit_with_proxy(g.proxy_toggle.cx(), g.proxy_toggle.cy(), false, false, false), Some(Hit::SettingsProxyToggle));
+            assert_eq!(g.hit_with_proxy(g.proxy_socks5_btn.cx(), g.proxy_socks5_btn.cy(), false, false, false), None);
+            assert_eq!(g.hit_with_proxy(g.proxy_test_btn.cx(), g.proxy_test_btn.cy(), false, false, false), None);
+            assert_eq!(g.hit_with_proxy(g.proxy_test_btn.cx(), g.proxy_test_btn.cy(), false, true, true), None, "in-flight proxy test cannot be restarted");
+            for (index, r) in [
+                (SETTINGS_FOCUS_PROXY_ENABLE, g.proxy_toggle),
+                (SETTINGS_FOCUS_PROXY_SCHEME, g.proxy_socks5_btn),
+                (SETTINGS_FOCUS_PROXY_HOST, g.proxy_host),
+                (SETTINGS_FOCUS_PROXY_PORT, g.proxy_port),
+                (SETTINGS_FOCUS_PROXY_USERNAME, g.proxy_username),
+                (SETTINGS_FOCUS_PROXY_PASSWORD, g.proxy_password),
+                (SETTINGS_FOCUS_PROXY_TEST, g.proxy_test_btn),
+                (SETTINGS_FOCUS_UPDATE, g.update_btn),
+                (SETTINGS_FOCUS_DONE, g.done_btn),
+            ] {
+                let fr = g.focus_rect(Some(index)).unwrap();
+                let r = if index == SETTINGS_FOCUS_PROXY_ENABLE {
+                    r.inset(-4.0, -4.0)
+                } else if index == SETTINGS_FOCUS_PROXY_SCHEME {
+                    // The ring follows the selected half; bounds cover both segments.
+                    Rect::new(r.x, r.y, g.proxy_http_btn.right() - g.proxy_socks5_btn.x, r.h)
+                } else {
+                    r
+                };
+                assert_eq!((fr.x, fr.y, fr.w, fr.h), (r.x, r.y, r.w, r.h), "focus rect {index}");
+            }
+            assert_eq!(g.focus_rect(Some(SETTINGS_FOCUS_COUNT)), None);
+        }
+    }
+
+    #[test]
+    fn proxy_off_collapses_every_detail_control_and_folds_following_rows_up() {
+        let fold = SETTINGS_PROXY_CARD_H - SETTINGS_PROXY_CARD_COLLAPSED_H;
+        for (w, h) in [(1000.0f32, 720.0f32), (1252.0, 920.0), (1920.0, 1040.0)] {
+            let open = settings_layout(w, h, true);
+            let closed = settings_layout(w, h, false);
+            assert!(open.proxy_expanded && !closed.proxy_expanded);
+            // Top stays anchored under the pointer; only the bottom and rows below fold.
+            assert_eq!(closed.panel.y, open.panel.y);
+            assert_eq!(closed.panel.x, open.panel.x);
+            assert_eq!(closed.panel.w, open.panel.w);
+            assert_eq!(closed.panel.h, SETTINGS_H_COLLAPSED);
+            assert!((open.panel.h - closed.panel.h - fold).abs() < 0.01);
+            assert!(closed.panel.bottom() <= h);
+            assert_eq!(closed.proxy_card.x, open.proxy_card.x);
+            assert_eq!(closed.proxy_card.y, open.proxy_card.y);
+            assert_eq!(closed.proxy_card.w, open.proxy_card.w);
+            assert_eq!(closed.proxy_card.h, SETTINGS_PROXY_CARD_COLLAPSED_H);
+            // Header copy, toggle and the general preference group do not move.
+            assert_eq!(closed.proxy_toggle, open.proxy_toggle);
+            assert_eq!(closed.group, open.group);
+            assert_eq!(closed.title_y, open.title_y);
+            for (title, desc, toggle) in [(closed.proxy_card.y + 8.0, closed.proxy_card.y + 27.0, closed.proxy_toggle)] {
+                assert!(title >= closed.proxy_card.y && desc + 16.0 <= closed.proxy_card.bottom());
+                assert!(toggle.y >= closed.proxy_card.y && toggle.bottom() <= closed.proxy_card.bottom());
+            }
+            // Everything beneath the header is absent from both geometry and hit testing.
+            for r in [
+                closed.proxy_socks5_btn, closed.proxy_http_btn,
+                closed.proxy_host_label, closed.proxy_port_label, closed.proxy_host, closed.proxy_port,
+                closed.proxy_username_label, closed.proxy_password_label, closed.proxy_username, closed.proxy_password,
+                closed.proxy_test_btn, closed.proxy_test_result,
+            ] {
+                assert_eq!(r, Rect::default(), "collapsed proxy detail rect must be empty");
+            }
+            for hidden in [
+                open.proxy_socks5_btn, open.proxy_http_btn, open.proxy_host, open.proxy_port,
+                open.proxy_username, open.proxy_password, open.proxy_test_btn,
+            ] {
+                // The old positions may now belong to a genuinely visible control that folded up
+                // (the update button covers the former scheme row), but never to a hidden proxy detail.
+                for enabled_arg in [false, true] {
+                    let hit = closed.hit_with_proxy(hidden.cx(), hidden.cy(), false, enabled_arg, false);
+                    assert!(!matches!(hit, Some(Hit::SettingsProxySocks5 | Hit::SettingsProxyHttp | Hit::SettingsProxyTest)), "{hidden:?} resolved to hidden proxy detail {hit:?}");
+                }
+            }
+            assert_eq!(closed.hit_with_proxy(closed.proxy_toggle.cx(), closed.proxy_toggle.cy(), false, false, false), Some(Hit::SettingsProxyToggle));
+            assert_eq!(closed.hit(closed.update_btn.cx(), closed.update_btn.cy(), false), Some(Hit::SettingsUpdate));
+            assert_eq!(closed.hit(closed.done_btn.cx(), closed.done_btn.cy(), false), Some(Hit::SettingsDone));
+            // Following rows move up by exactly the removed card height and still fit above the bottom.
+            assert!((open.update_btn.y - closed.update_btn.y - fold).abs() < 0.01);
+            assert!((open.update_result.y - closed.update_result.y - fold).abs() < 0.01);
+            assert!((open.version.y - closed.version.y - fold).abs() < 0.01);
+            assert!((open.done_btn.y - closed.done_btn.y - fold).abs() < 0.01);
+            assert!(closed.update_btn.y >= closed.proxy_card.bottom());
+            assert!(closed.update_result.right() <= closed.panel.right());
+            assert!(closed.done_btn.bottom() < closed.panel.bottom());
+            assert!(closed.version.right() <= closed.done_btn.x);
+            // Hidden details are not keyboard focus stops either.
+            for index in [
+                SETTINGS_FOCUS_PROXY_SCHEME, SETTINGS_FOCUS_PROXY_HOST, SETTINGS_FOCUS_PROXY_PORT,
+                SETTINGS_FOCUS_PROXY_USERNAME, SETTINGS_FOCUS_PROXY_PASSWORD, SETTINGS_FOCUS_PROXY_TEST,
+            ] {
+                assert_eq!(closed.focus_rect(Some(index)), None, "focus rect {index} must collapse");
+            }
+            assert_eq!(closed.focus_rect(Some(SETTINGS_FOCUS_PROXY_ENABLE)), Some(closed.proxy_toggle.inset(-4.0, -4.0)));
+            assert_eq!(closed.focus_rect(Some(SETTINGS_FOCUS_UPDATE)), Some(closed.update_btn));
+            assert_eq!(closed.focus_rect(Some(SETTINGS_FOCUS_DONE)), Some(closed.done_btn));
+            // Expanding restores the original geometry bit for bit.
+            assert_eq!(settings_layout(w, h, true), open);
+        }
+        // Even a viewport shorter than the expanded dialog still fits the collapsed one whole.
+        for h in [480.0f32, 600.0] {
+            let small = settings_layout(1252.0, h, false);
+            assert_eq!(small.panel.h, SETTINGS_H_COLLAPSED);
+            assert!(small.panel.y >= 8.0 && small.panel.bottom() <= h);
+            assert!(small.update_btn.bottom() < small.done_btn.y && small.done_btn.bottom() < small.panel.bottom());
         }
     }
 
@@ -3336,7 +3613,7 @@ mod tests {
         for lang in [Lang::En, Lang::ZhCn] {
             i18n::with_lang(lang, || {
                 for (w, h) in [(1000.0, 720.0), (1252.0, 920.0), (1920.0, 1040.0)] {
-                    let g = settings_layout(w, h);
+                    let g = settings_layout(w, h, true);
                     for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
                         let mut c = Canvas::new(64, 64, scale);
                         let f = Font::new(Family::Body, 14.0, Weight::Medium);

@@ -24,6 +24,7 @@ use crate::model::{
     SwitchRecord,
 };
 use crate::netcheck::{self, KeyCheckResult, KeyCheckStatus, ModelListResult, ModelListStatus};
+use crate::proxy;
 use crate::service::{self, AppService, ApplyError, ApplyErrorKind, ApplyOutcome};
 use crate::vault::{self, Vault};
 
@@ -1174,6 +1175,14 @@ fn visible_provider(data: &AppData, provider_id: u64) -> Option<&Provider> {
         .find(|provider| provider.id == provider_id)
 }
 
+/// Saved proxy preferences for CLI online actions (`models` / `check`), stored beside the vault
+/// and shared with the GUI. No file yet means legacy behavior (system/environment proxy rules).
+fn load_request_proxy(vault_path: &Path) -> Result<Option<proxy::ProxyConfig>, CliFailure> {
+    proxy::load_proxy(&proxy::proxy_path_for_vault(vault_path)).map_err(|err| {
+        CliFailure::state_error("Unable to load saved proxy settings", &err)
+    })
+}
+
 fn load_visible_provider(backend: &mut dyn Backend, provider_id: u64) -> Result<Provider, CliFailure> {
     let vault_path = backend.vault_path()?;
     let data = load_vault(&vault_path)?;
@@ -1394,7 +1403,12 @@ fn command_remove(backend: &mut dyn Backend, provider_id: u64, json: bool) -> Re
 
 fn command_models(backend: &mut dyn Backend, provider_id: u64, json: bool) -> Result<String, CliFailure> {
     let provider = load_visible_provider(backend, provider_id)?;
-    let result = netcheck::fetch_models(&provider, &AtomicBool::new(false));
+    let proxy_config = load_request_proxy(&backend.vault_path()?)?;
+    let cancel = AtomicBool::new(false);
+    let result = match proxy_config.as_ref() {
+        Some(config) => netcheck::fetch_models_with_proxy(&provider, &cancel, netcheck::DEFAULT_TIMEOUT, config),
+        None => netcheck::fetch_models(&provider, &cancel),
+    };
     match result.status {
         ModelListStatus::Success | ModelListStatus::Empty => {
             let dto = ModelsDto {
@@ -1446,7 +1460,12 @@ fn command_check(
             CliFailure::invalid_provider("Provider has no models to check.")
         })?,
     };
-    let result = netcheck::check_key(&provider, &model, &AtomicBool::new(false));
+    let proxy_config = load_request_proxy(&backend.vault_path()?)?;
+    let cancel = AtomicBool::new(false);
+    let result = match proxy_config.as_ref() {
+        Some(config) => netcheck::check_key_with_proxy(&provider, &model, &cancel, netcheck::DEFAULT_TIMEOUT, config),
+        None => netcheck::check_key(&provider, &model, &cancel),
+    };
     match result.status {
         KeyCheckStatus::Usable => {
             let dto = CheckDto {
@@ -3716,6 +3735,78 @@ mod tests {
         };
         let failure = map_check_failure(&timeout_check);
         assert_eq!((failure.exit, failure.code, failure.retryable), (EXIT_FAILURE, "TIMEOUT", true));
+    }
+
+    #[test]
+    fn models_and_check_online_actions_use_saved_proxy_and_report_broken_proxy_file() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        let env = CliEnv::new("proxy-online");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let proxy = std::thread::spawn(move || {
+            let mut targets = Vec::new();
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else { break; };
+                let Some(request) = read_mock_request(&mut stream) else { continue; };
+                let had_proxy_auth = request.header("proxy-authorization").is_some();
+                targets.push((request.method, request.path, had_proxy_auth));
+                let _ = stream.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"fake\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.flush();
+            }
+            targets
+        });
+        let fake_proxy_password = "fake-cli-proxy-password-not-real";
+        let config = crate::proxy::ProxyConfig {
+            enabled: true,
+            scheme: crate::proxy::ProxyScheme::Http,
+            host: "127.0.0.1".into(),
+            port: proxy_port,
+            username: "fake-cli-proxy-user".into(),
+            password: fake_proxy_password.into(),
+        };
+        crate::proxy::save_proxy(&crate::proxy::proxy_path_for_vault(&env.vault), &config).unwrap();
+        let provider = write_vault_provider(
+            &env,
+            ProviderDraft {
+                name: "ProxyCli".into(),
+                // Direct connection to this port is never expected: the saved HTTP proxy must answer.
+                base_url: "http://127.0.0.1:9".into(),
+                models_url: String::new(),
+                auth: AuthMode::Bearer,
+                api_key: KEY.into(),
+                models: vec![NEW_MODEL.into()],
+            },
+        );
+        let id = provider.id.to_string();
+        for args in [["models", "--provider", id.as_str(), "--json"], ["check", "--provider", id.as_str(), "--json"]] {
+            let rendered = invoke(&env, &args, None);
+            assert_eq!(rendered.exit, EXIT_FAILURE, "args={args:?} stdout={} stderr={}", rendered.stdout, rendered.stderr);
+            let value = json(&rendered.stdout);
+            assert_eq!(value["ok"], false);
+            assert_eq!(value["error"]["code"], "NETWORK_ERROR");
+            assert!(value["error"]["message"].as_str().unwrap().contains("代理认证失败"), "{}", rendered.stdout);
+            for secret in [fake_proxy_password, KEY] {
+                assert!(!rendered.stdout.contains(secret) && !rendered.stderr.contains(secret));
+            }
+        }
+        let targets = proxy.join().unwrap();
+        assert_eq!(targets.len(), 2);
+        for (method, target, had_proxy_auth) in targets {
+            assert!(target.starts_with("http://127.0.0.1:9/"), "explicit proxy must receive absolute-form target: {target}");
+            assert!(had_proxy_auth, "plain-HTTP forward request carries proxy auth only toward the proxy");
+            assert!(method == "GET" || method == "POST");
+        }
+
+        // A damaged settings file must fail closed instead of silently going direct.
+        fs::write(crate::proxy::proxy_path_for_vault(&env.vault), b"corrupt proxy settings").unwrap();
+        for args in [["models", "--provider", id.as_str(), "--json"], ["check", "--provider", id.as_str(), "--json"]] {
+            let rendered = invoke(&env, &args, None);
+            assert_eq!(rendered.exit, EXIT_FAILURE);
+            let value = json(&rendered.stdout);
+            assert_eq!(value["error"]["code"], "STATE_ERROR");
+            assert!(!rendered.stdout.contains(KEY));
+        }
     }
 
     #[test]
