@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 
 use crate::guard;
 use crate::model::{
-    normalize_base_url, AppData, AuthMode, PendingOperation, Provider, ProviderDraft, SwitchRecord,
+    normalize_base_url, valid_context_window, AppData, AuthMode, PendingOperation, Provider,
+    ProviderDraft, SwitchRecord, MAX_CONTEXT_TOKENS_KEY,
 };
 use crate::settings::{self, ApplyTarget, ChangePosition, DetectedConfig, SettingsInspection};
 use crate::vault::{self, Vault};
@@ -348,6 +349,18 @@ impl AppService {
     /// 新增（`id=None`）或修改（`id=Some`）供应商。先在克隆上修改并成功落库，
     /// 才替换内存中的状态；任何失败都不改变内存、不改变磁盘上的库。
     pub fn save_provider(&mut self, id: Option<u64>, draft: ProviderDraft) -> Result<u64, String> {
+        self.save_provider_with_context(id, draft, None)
+    }
+
+    /// GUI save with verified context-window metadata captured during model-list fetch.
+    /// `None` preserves existing metadata for surviving models (plain edits); `Some(map)`
+    /// replaces it atomically together with the provider.
+    pub fn save_provider_with_context(
+        &mut self,
+        id: Option<u64>,
+        draft: ProviderDraft,
+        context_windows: Option<std::collections::BTreeMap<String, u64>>,
+    ) -> Result<u64, String> {
         let mut new_data = self.data.clone();
         let saved_id = match id {
             Some(existing_id) => {
@@ -356,6 +369,9 @@ impl AppService {
             }
             None => new_data.add_provider(draft)?,
         };
+        if let Some(windows) = context_windows {
+            new_data.set_provider_context_windows(saved_id, windows)?;
+        }
 
         self.vault
             .save(&new_data)
@@ -486,11 +502,24 @@ impl AppService {
         guard_check().map_err(ApplyError::guard)?;
 
         observer(ApplyStage::Preparing);
+        let max_context_tokens = provider
+            .model_context_windows
+            .get(model)
+            .copied()
+            .or_else(|| crate::templates::bundled_context_window(&provider, model))
+            .filter(|tokens| valid_context_window(*tokens));
+        let remove_owned_context_value = self
+            .data
+            .last_record()
+            .and_then(|record| record.changes.iter().find(|c| c.env_key == MAX_CONTEXT_TOKENS_KEY))
+            .and_then(|change| change.after.clone());
         let target = ApplyTarget {
             base_url: provider.base_url.clone(),
             auth: provider.auth,
             api_key: provider.api_key.clone(),
             model: model.to_string(),
+            max_context_tokens,
+            remove_owned_context_value,
         };
         let plan = settings::plan_apply(&self.settings_path, &target)?;
         if plan.changes.is_empty() {
@@ -1437,6 +1466,8 @@ mod tests {
                 auth: AuthMode::Bearer,
                 api_key: TEST_KEY.to_string(),
                 model: NEW_MODEL.to_string(),
+                max_context_tokens: None,
+                remove_owned_context_value: None,
             },
         )
         .unwrap()
@@ -1871,6 +1902,8 @@ mod tests {
             auth: AuthMode::Bearer,
             api_key: TEST_KEY.to_string(),
             model: NEW_MODEL.to_string(),
+            max_context_tokens: None,
+            remove_owned_context_value: None,
         };
         let plan = plan_apply(&env.settings, &target).expect("plan apply");
         assert!(!plan.changes.is_empty());
@@ -2758,5 +2791,89 @@ mod tests {
         let mut ok = || -> Result<(), String> { Ok(()) };
         assert!(recovered.update_injector_with_guard(&inject_choices(&[]), false, false, &mut ok).is_err());
         assert_eq!(fs::read(&env.settings).unwrap(), before);
+    }
+
+    fn env_map(path: &std::path::Path) -> serde_json::Map<String, serde_json::Value> {
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        value["env"].as_object().expect("env object").clone()
+    }
+
+    #[test]
+    fn verified_context_window_is_applied_undone_and_persisted_with_the_provider() {
+        let env = TempEnv::new("ctx-apply-undo");
+        env.write_settings(r#"{"env": {}}"#);
+        let mut svc = env.service();
+        let mut windows = std::collections::BTreeMap::new();
+        windows.insert(NEW_MODEL.to_string(), 1_000_000u64);
+        windows.insert("claude-test-second-model".to_string(), 200_000);
+        let id = svc.save_provider_with_context(
+            None,
+            draft("测试供应商", "https://api.example.com", AuthMode::Bearer, TEST_KEY, &[NEW_MODEL, "claude-test-second-model"]),
+            Some(windows.clone()),
+        ).unwrap();
+        assert_eq!(svc.providers().iter().find(|p| p.id == id).unwrap().model_context_windows, windows);
+        // A plain service save (CLI-style edit) preserves metadata for models still listed.
+        svc.save_provider(Some(id), draft("测试供应商", "https://api.example.com", AuthMode::Bearer, TEST_KEY, &[NEW_MODEL])).unwrap();
+        assert_eq!(svc.providers().iter().find(|p| p.id == id).unwrap().model_context_windows.get(NEW_MODEL), Some(&1_000_000));
+        assert!(!svc.providers().iter().find(|p| p.id == id).unwrap().model_context_windows.contains_key("claude-test-second-model"));
+
+        let mut guard = || -> Result<(), String> { Ok(()) };
+        let outcome = svc.apply_with_guard(id, NEW_MODEL, &mut guard).unwrap();
+        let record = outcome.record.expect("apply record");
+        let record_changes = change_map(&record);
+        let max = record_changes.get(MAX_CONTEXT_TOKENS_KEY).expect("MAX context field recorded");
+        assert_eq!(max.before, None);
+        assert_eq!(max.after.as_deref(), Some("1000000"));
+        assert_eq!(env_map(&env.settings).get(MAX_CONTEXT_TOKENS_KEY).and_then(|v| v.as_str()), Some("1000000"));
+
+        // Reopening from the encrypted vault keeps verified metadata alongside the provider.
+        let reloaded = AppService::with_paths(env.settings.clone(), env.vault.clone()).unwrap();
+        assert_eq!(reloaded.providers().iter().find(|p| p.id == id).unwrap().model_context_windows.get(NEW_MODEL), Some(&1_000_000));
+        drop(reloaded);
+
+        let undone = svc.undo_last_with_guard(&mut guard).unwrap();
+        assert!(undone.changes.iter().any(|c| c.env_key == MAX_CONTEXT_TOKENS_KEY && c.after.as_deref() == Some("1000000")), "undo returns the forward record and accepts the new key");
+        assert!(!env_map(&env.settings).contains_key(MAX_CONTEXT_TOKENS_KEY), "undo removes the tool-added variable it created");
+    }
+
+    #[test]
+    fn owned_context_value_is_cleared_when_next_model_has_no_metadata_but_manual_value_is_preserved() {
+        // Path 1: settings still equal the value recorded by the last apply -> owned, safe to clear
+        // when switching to a model whose vendor/bundled metadata is absent.
+        let env = TempEnv::new("ctx-owned-clear");
+        env.write_settings(r#"{"env": {}}"#);
+        let mut svc = env.service();
+        let mut windows = std::collections::BTreeMap::new();
+        windows.insert(NEW_MODEL.to_string(), 262_144u64);
+        let a = svc.save_provider_with_context(None, draft("A", "https://a.example.com", AuthMode::Bearer, TEST_KEY, &[NEW_MODEL]), Some(windows)).unwrap();
+        let b = svc.save_provider_with_context(None, draft("B", "https://b.example.com", AuthMode::Bearer, TEST_KEY_2, &["custom-unknown-model"]), None).unwrap();
+        let mut guard = || -> Result<(), String> { Ok(()) };
+        svc.apply_with_guard(a, NEW_MODEL, &mut guard).unwrap();
+        assert_eq!(env_map(&env.settings).get(MAX_CONTEXT_TOKENS_KEY).and_then(|v| v.as_str()), Some("262144"));
+        let switched = svc.apply_with_guard(b, "custom-unknown-model", &mut guard).unwrap();
+        let record = switched.record.expect("switch record");
+        let record_changes = change_map(&record);
+        let max = record_changes.get(MAX_CONTEXT_TOKENS_KEY).expect("owned removal recorded for undo");
+        assert_eq!(max.before.as_deref(), Some("262144"));
+        assert_eq!(max.after, None);
+        assert!(!env_map(&env.settings).contains_key(MAX_CONTEXT_TOKENS_KEY));
+
+        // Path 2: the user manually changed the value after our apply -> not ours anymore; leave
+        // it byte-for-byte while switching to a model without metadata.
+        let manual_env = TempEnv::new("ctx-manual-preserve");
+        manual_env.write_settings(r#"{"env": {}}"#);
+        let mut manual = manual_env.service();
+        let mut windows = std::collections::BTreeMap::new();
+        windows.insert(NEW_MODEL.to_string(), 262_144u64);
+        let a = manual.save_provider_with_context(None, draft("A", "https://a.example.com", AuthMode::Bearer, TEST_KEY, &[NEW_MODEL]), Some(windows)).unwrap();
+        let b = manual.save_provider_with_context(None, draft("B", "https://b.example.com", AuthMode::Bearer, TEST_KEY_2, &["custom-unknown-model"]), None).unwrap();
+        manual.apply_with_guard(a, NEW_MODEL, &mut guard).unwrap();
+        let mut document: serde_json::Value = serde_json::from_slice(&fs::read(&manual_env.settings).unwrap()).unwrap();
+        document["env"][MAX_CONTEXT_TOKENS_KEY] = serde_json::Value::String("999999".into());
+        fs::write(&manual_env.settings, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+        let switched = manual.apply_with_guard(b, "custom-unknown-model", &mut guard).unwrap();
+        assert!(!change_map(&switched.record.expect("switch record")).contains_key(MAX_CONTEXT_TOKENS_KEY));
+        assert_eq!(env_map(&manual_env.settings).get(MAX_CONTEXT_TOKENS_KEY).and_then(|v| v.as_str()), Some("999999"));
+        assert!(String::from_utf8_lossy(&fs::read(&manual_env.settings).unwrap()).contains("999999"));
     }
 }

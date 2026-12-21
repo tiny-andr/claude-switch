@@ -288,6 +288,7 @@ fn provider(upstream: &str) -> Provider {
         auth: AuthMode::Bearer,
         api_key: FAKE_API_KEY.to_string(),
         models: vec!["fake-model".to_string()],
+        model_context_windows: Default::default(),
     }
 }
 

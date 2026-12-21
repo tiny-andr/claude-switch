@@ -403,6 +403,27 @@ pub const TABLE_EN: &[(&str, &str)] = &[
     ("settings.update.invalid", "GitHub returned an unexpected response."),
     ("settings.update.too_large", "GitHub's response was too large."),
     ("settings.update.cancelled", "Update check cancelled."),
+    ("settings.update.available_size", "v{version} is available · {size} MB"),
+    ("settings.update.install", "Download & install"),
+    ("settings.update.downloading", "Downloading… {percent}%"),
+    ("settings.update.restarting", "Verified. Restarting to finish the update…"),
+    ("settings.update.auto_check", "Check at startup"),
+    ("settings.update.skip", "Skip this version"),
+    ("settings.update.unskip", "Offer again"),
+    ("settings.update.skipped", "Skipped v{version}. You can still check manually."),
+    ("settings.update.not_installable", "v{version} is available, but this release has no installable Windows x64 package."),
+    ("settings.update.auto_notice", "New version v{version} is available. Open Settings to upgrade."),
+    ("settings.update.download.network", "Could not reach the update server. Check your connection and try again."),
+    ("settings.update.download.timeout", "The update download timed out. Try again."),
+    ("settings.update.download.http", "The update download returned HTTP {status}."),
+    ("settings.update.download.corrupt", "The downloaded update failed SHA-256 verification and was discarded. Nothing was installed."),
+    ("settings.update.download.size", "The downloaded update size did not match the manifest and was discarded. Nothing was installed."),
+    ("settings.update.download.invalid", "The update package is invalid or cannot be installed. Nothing was installed."),
+    ("settings.update.download.io", "Could not save the update. Check free disk space and folder permissions."),
+    ("settings.update.download.cancelled", "Update download cancelled."),
+    ("settings.update.download.start_failed", "Could not start the updater. Try again."),
+    ("settings.update.helper_failed", "The update could not be installed. The previous version was kept; ClaudeSwitch will try to reopen it. If it does not appear, start it again."),
+    ("settings.update.restart_failed", "The update was installed, but ClaudeSwitch could not restart. Start it again to use the new version."),
     ("settings.done", "Done"),
 
     // Tools panel — official Claude Code installer / local status / latest update hint.
@@ -1086,6 +1107,27 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
     ("settings.update.invalid", "GitHub 返回了无法识别的响应。"),
     ("settings.update.too_large", "GitHub 返回的内容过大。"),
     ("settings.update.cancelled", "已取消检查更新。"),
+    ("settings.update.available_size", "发现新版本 v{version} · {size} MB"),
+    ("settings.update.install", "下载并升级"),
+    ("settings.update.downloading", "正在下载… {percent}%"),
+    ("settings.update.restarting", "校验通过，正在重启以完成升级…"),
+    ("settings.update.auto_check", "启动时检查更新"),
+    ("settings.update.skip", "跳过此版本"),
+    ("settings.update.unskip", "恢复提示"),
+    ("settings.update.skipped", "已跳过 v{version}，仍可手动检查更新。"),
+    ("settings.update.not_installable", "发现新版本 v{version}，但此版本没有可安装的 Windows x64 安装包。"),
+    ("settings.update.auto_notice", "发现新版本 v{version}，可在设置中升级。"),
+    ("settings.update.download.network", "无法连接更新服务器，请检查网络后重试。"),
+    ("settings.update.download.timeout", "下载更新超时，请重试。"),
+    ("settings.update.download.http", "下载更新时服务器返回 HTTP {status}。"),
+    ("settings.update.download.corrupt", "下载的更新包未通过 SHA-256 校验，已丢弃，未安装。"),
+    ("settings.update.download.size", "下载的更新包大小与清单不符，已丢弃，未安装。"),
+    ("settings.update.download.invalid", "更新包无效或无法安装，未安装任何文件。"),
+    ("settings.update.download.io", "无法保存更新文件，请检查磁盘空间和目录写入权限。"),
+    ("settings.update.download.cancelled", "已取消下载更新。"),
+    ("settings.update.download.start_failed", "无法启动更新程序，请重试。"),
+    ("settings.update.helper_failed", "更新未能安装，已保留原版本，正在尝试重新打开。如果没有出现窗口，请重新启动 ClaudeSwitch。"),
+    ("settings.update.restart_failed", "更新已安装，但无法自动重启。请重新启动 ClaudeSwitch 使用新版本。"),
     ("settings.done", "完成"),
 
     ("tools.title", "工具"),
@@ -1699,6 +1741,12 @@ fn default_minimize_to_tray() -> bool {
     true
 }
 
+/// Upgrade checks at launch are on by default; the user may turn them off without losing the
+/// manual Check for updates action.
+fn default_auto_update_check() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize)]
 struct PrefsFile {
     language: String,
@@ -1713,6 +1761,13 @@ struct PrefsFile {
     /// files means the default-on value. Greyed out (and ignored at startup) while autostart is off.
     #[serde(default = "default_minimize_to_tray")]
     minimize_to_tray: bool,
+    /// Proactive upgrade manifest check at each launch. Absent in older files means on.
+    #[serde(default = "default_auto_update_check")]
+    auto_update_check: bool,
+    /// Exact normalized manifest version the user asked not to be offered automatically again,
+    /// or `None`. A newer version is offered normally; manual checks still show skipped versions.
+    #[serde(default)]
+    skipped_update_version: Option<String>,
 }
 
 /// Non-secret GUI preferences persisted next to the vault.
@@ -1721,6 +1776,8 @@ pub struct UiPrefs {
     pub mask_keys: bool,
     pub autostart_default_applied: bool,
     pub minimize_to_tray: bool,
+    pub auto_update_check: bool,
+    pub skipped_update_version: Option<String>,
 }
 
 impl Default for UiPrefs {
@@ -1729,6 +1786,8 @@ impl Default for UiPrefs {
             mask_keys: true,
             autostart_default_applied: false,
             minimize_to_tray: true,
+            auto_update_check: true,
+            skipped_update_version: None,
         }
     }
 }
@@ -1740,6 +1799,8 @@ impl UiPrefs {
                 mask_keys: p.mask_keys,
                 autostart_default_applied: p.autostart_default_applied,
                 minimize_to_tray: p.minimize_to_tray,
+                auto_update_check: p.auto_update_check,
+                skipped_update_version: p.skipped_update_version,
             })
             .unwrap_or_default()
     }
@@ -1752,7 +1813,7 @@ impl UiPrefs {
     }
 }
 
-/// Atomically persist language plus the three GUI preferences. Unknown future fields are
+/// Atomically persist language plus the GUI preferences. Unknown future fields are
 /// intentionally not preserved (the file has always been owned by this application).
 pub fn save_prefs(path: &Path, lang: Lang, prefs: &UiPrefs) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -1765,6 +1826,8 @@ pub fn save_prefs(path: &Path, lang: Lang, prefs: &UiPrefs) -> Result<(), String
         mask_keys: prefs.mask_keys,
         autostart_default_applied: prefs.autostart_default_applied,
         minimize_to_tray: prefs.minimize_to_tray,
+        auto_update_check: prefs.auto_update_check,
+        skipped_update_version: prefs.skipped_update_version.clone(),
     })
     .map_err(|e| format!("serialize prefs: {e}"))?;
     let tmp = path.with_extension("json.tmp");
@@ -1817,6 +1880,8 @@ pub fn save_prefs_file(path: &Path, lang: Lang) -> Result<(), String> {
         mask_keys: true,
         autostart_default_applied: false,
         minimize_to_tray: true,
+        auto_update_check: true,
+        skipped_update_version: None,
     })
     .map_err(|e| format!("serialize prefs: {e}"))?;
     let tmp = path.with_extension("json.tmp");
@@ -2580,10 +2645,14 @@ mod tests {
         assert!(!p.autostart_default_applied);
         assert!(p.minimize_to_tray, "older prefs without the tray field adopt the default-on choice");
         assert!(UiPrefs::from_json("{broken").minimize_to_tray);
+        assert!(p.auto_update_check, "older prefs adopt proactive launch checks by default");
+        assert_eq!(p.skipped_update_version, None);
+        let broken = UiPrefs::from_json("{broken");
+        assert!(broken.auto_update_check && broken.skipped_update_version.is_none());
         let dir = std::env::temp_dir().join(format!("claude-switch-ui-prefs-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("prefs.json");
-        let chosen = UiPrefs { mask_keys: false, autostart_default_applied: true, minimize_to_tray: false };
+        let chosen = UiPrefs { mask_keys: false, autostart_default_applied: true, minimize_to_tray: false, auto_update_check: false, skipped_update_version: Some("1.2.3".into()) };
         save_prefs(&path, Lang::ZhCn, &chosen).unwrap();
         assert_eq!(UiPrefs::load(&path), chosen);
         assert_eq!(load_prefs_file(&path), Some(Lang::ZhCn));
@@ -2591,6 +2660,8 @@ mod tests {
         assert!(!disk.contains("registered") && !disk.contains("enabled"), "prefs must not mirror live registry state");
         // The key name is part of the on-disk preference file.
         assert!(disk.contains(r#""minimize_to_tray":false"#), "{disk}");
+        assert!(disk.contains(r#""auto_update_check":false"#), "{disk}");
+        assert!(disk.contains(r#""skipped_update_version":"1.2.3""#), "{disk}");
         let _ = fs::remove_dir_all(&dir);
     }
 

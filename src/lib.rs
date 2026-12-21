@@ -15,4 +15,5 @@ pub mod settings;
 pub mod templates;
 pub mod tools;
 pub mod update;
+pub mod upgrade;
 pub mod vault;

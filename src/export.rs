@@ -16,6 +16,7 @@
 //! Passing `None` or an empty password deliberately produces an unencrypted archive; the GUI
 //! warns about that choice before export.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
@@ -26,7 +27,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::model::{AppData, AuthMode, Provider, ProviderDraft, validate_provider_draft};
+use crate::model::{
+    validate_context_windows, validate_provider_draft, AppData, AuthMode, Provider, ProviderDraft,
+};
 
 pub const EXPORT_SCHEMA: u32 = 1;
 /// Entry name inside the archive. Extract it and pass the file to `ClaudeSwitchCli import`.
@@ -208,6 +211,8 @@ struct ExportProviderDto<'a> {
     api_key: &'a str,
     models: &'a [String],
     default_model: &'a str,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    model_context_windows: &'a BTreeMap<String, u64>,
 }
 
 #[derive(Serialize)]
@@ -229,6 +234,7 @@ pub fn encode_visible(visible: &[&Provider]) -> Result<Zeroizing<Vec<u8>>, Expor
             api_key: &provider.api_key,
             models: &provider.models,
             default_model: provider.models.first().map(String::as_str).unwrap_or(""),
+            model_context_windows: &provider.model_context_windows,
         })
         .collect();
     let file = ExportFileDto {
@@ -545,12 +551,15 @@ struct ImportProvider {
     models: Vec<String>,
     #[serde(default)]
     default_model: Option<String>,
+    #[serde(default)]
+    model_context_windows: BTreeMap<String, u64>,
 }
 
 /// One decoded entry, not yet validated or merged. Deliberately has no `Debug`/`Clone`.
 pub struct ImportEntry {
     pub draft: ProviderDraft,
     pub default_model: Option<String>,
+    pub model_context_windows: BTreeMap<String, u64>,
 }
 
 /// A completely decoded and parsed source. Entries are validated and merged only by
@@ -609,6 +618,7 @@ pub fn parse_import_json(raw: &[u8]) -> Result<Vec<ImportEntry>, ImportError> {
                 models: entry.models,
             },
             default_model: entry.default_model,
+            model_context_windows: entry.model_context_windows,
         })
         .collect())
 }
@@ -721,9 +731,10 @@ pub fn merge_imported(data: &mut AppData, entries: Vec<ImportEntry>) -> Result<I
     let mut counts = ImportCounts::default();
     for (index, entry) in entries.into_iter().enumerate() {
         let position = index + 1;
-        let mut normalized = validate_provider_draft(&entry.draft)
+        let ImportEntry { draft, default_model, mut model_context_windows } = entry;
+        let mut normalized = validate_provider_draft(&draft)
             .map_err(|reason| ImportError::InvalidProvider { position, reason })?;
-        if let Some(default) = entry.default_model {
+        if let Some(default) = default_model {
             let default = default.trim();
             if default.is_empty() || default.chars().any(char::is_control) {
                 return Err(ImportError::InvalidDefaultModel { position });
@@ -765,8 +776,15 @@ pub fn merge_imported(data: &mut AppData, entries: Vec<ImportEntry>) -> Result<I
             api_key: normalized.api_key.clone(),
             models: normalized.models.clone(),
         };
-        data.add_provider(draft)
+        validate_context_windows(&normalized.models, &model_context_windows)
+            .map_err(|reason| ImportError::InvalidProvider { position, reason })?;
+        let added = data
+            .add_provider(draft)
             .map_err(|reason| ImportError::AddProvider { position, reason })?;
+        if !model_context_windows.is_empty() {
+            data.set_provider_context_windows(added, std::mem::take(&mut model_context_windows))
+                .map_err(|reason| ImportError::AddProvider { position, reason })?;
+        }
         counts.imported += 1;
     }
     Ok(counts)
@@ -804,6 +822,7 @@ mod tests {
                 auth: AuthMode::Bearer,
                 api_key: FAKE_KEY.into(),
                 models: vec!["claude-opus-5-5".into(), "claude-sonnet-5-5".into()],
+                model_context_windows: Default::default(),
             },
             Provider {
                 id: 9,
@@ -813,6 +832,7 @@ mod tests {
                 auth: AuthMode::ApiKey,
                 api_key: FAKE_KEY_2.into(),
                 models: vec!["lab-model".into()],
+                model_context_windows: Default::default(),
             },
         ]
     }
@@ -842,6 +862,38 @@ mod tests {
             assert!(entries[0].get(forbidden).is_none(), "internal field leaked: {forbidden}");
         }
         assert!(json.ends_with(b"\n"));
+    }
+
+    #[test]
+    fn verified_context_windows_round_trip_and_invalid_import_metadata_is_rejected() {
+        let mut providers = sample();
+        providers[0].model_context_windows.insert("claude-sonnet-5-5".into(), 1_000_000);
+        providers[0].model_context_windows.insert("claude-opus-5-5".into(), 200_000);
+        let json = encode_visible(&[&providers[0]]).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(value["providers"][0]["model_context_windows"]["claude-sonnet-5-5"], 1_000_000);
+        let entries = parse_import_json(&json).unwrap();
+        let mut data = AppData::default();
+        let counts = merge_imported(&mut data, entries).unwrap();
+        assert_eq!(counts.imported, 1);
+        let imported = data.providers.iter().find(|p| p.name == "Work").unwrap();
+        assert_eq!(imported.model_context_windows.get("claude-opus-5-5"), Some(&200_000));
+        assert_eq!(imported.model_context_windows.get("claude-sonnet-5-5"), Some(&1_000_000));
+        // An empty map is omitted on export, preserving the old document shape for plain providers.
+        let plain = encode_visible(&[&providers[1]]).unwrap();
+        let plain_value: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        assert!(plain_value["providers"][0].get("model_context_windows").is_none());
+
+        let mut bad = value.clone();
+        bad["providers"][0]["model_context_windows"] = serde_json::json!({"not-listed-model": 131072});
+        let entries = parse_import_json(bad.to_string().as_bytes()).unwrap();
+        let mut fresh = AppData::default();
+        assert!(matches!(merge_imported(&mut fresh, entries), Err(ImportError::InvalidProvider { position: 1, .. })));
+        assert!(fresh.providers.is_empty(), "metadata validation must happen on the cloned vault before merge commits");
+        let mut bad_value = value;
+        bad_value["providers"][0]["model_context_windows"] = serde_json::json!({"claude-sonnet-5-5": 5});
+        let entries = parse_import_json(bad_value.to_string().as_bytes()).unwrap();
+        assert!(matches!(merge_imported(&mut fresh, entries), Err(ImportError::InvalidProvider { position: 1, .. })));
     }
 
     #[test]

@@ -57,6 +57,18 @@ Get-FileHash target\release\ClaudeSwitch.exe, target\release\ClaudeSwitchCli.exe
 Get-FileHash $zip -Algorithm SHA256
 ```
 
+**桌面自升级清单（发布时必做）**：每个包含自升级器的 Release 必须随便携 zip 一起上传一个名为 `latest.json` 的资产。客户端固定请求 `https://github.com/tiny-andr/claude-switch/releases/latest/download/latest.json`（GitHub 的 latest 跳转由客户端手动跟随，限制 5 次且 HTTPS 不得降级），所以该文件必须直接作为最新 Release 的资产提供，不要只放进 zip：
+
+```json
+{"schema":1,"version":"1.2.0","notes":"用户可见的版本说明","assets":[{"platform":"windows-x64","name":"ClaudeSwitch-v1.2.0-win-x64.zip","size":2780000,"sha256":"<zip 的 64 位小写 SHA-256>","url":"https://github.com/tiny-andr/claude-switch/releases/download/v1.2.0/ClaudeSwitch-v1.2.0-win-x64.zip"}]}
+```
+
+- `version` 使用不带 `v` 的 SemVer 且必须大于旧版；仅当远端的 `compare_semver` 结果为 Greater 才提供。`notes` 是纯文本（不是 HTML/Markdown），上限 16 KiB。
+- `assets` 中 `platform` 为 `windows-x64` 的条目必须有 `.zip` 文件名、非零 `size`（不超过 256 MiB）、恰好 64 位十六进制 `sha256` 和绝对 HTTPS `url`；建议 url 指向同一版本 tag 下不可变的 Release 资产。缺失或非法时客户端只提示有新版本并拒绝自动下载。
+- 生成顺序：先按本节完成 release 构建和 zip → 对最终 zip 计算 `(Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()` 与 `(Get-Item $zip).Length` → 写入 `dist/latest.json` → 先上传 zip 和 `latest.json` 到同一 Release。不要在生成 zip 的 `Compress-Archive` 之外再改动 zip 内容。
+- portable zip 根目录布局必须保持只有 `ClaudeSwitch.exe`、`ClaudeSwitchCli.exe`、`README.md`；下载端只解压两个 exe，忽略 README，任何其他条目/目录/符号链接/加密条目/重复项都会拒绝整包。
+- 首个随 Release 发布 `latest.json` 的版本是引导版本：旧客户端不认识它，无法靠它升级到该版本；之后的更高版本才能由已安装的新客户端自动发现。切勿在本机测试时对真实用户库或真实 `%LOCALAPPDATA%\ClaudeSwitch\updates` 触发安装；单元测试使用临时目录与回环 HTTP。
+
 收尾报告里请写明：release 是否构建成功、zip 的路径与生成时间、测试真实结果（有失败就原样说明）。除非用户明确要求，否则不要自行 `git commit` 或 `git push`；一旦提交，就必须已经按本节生成了新 zip。用户要求发布说明或更新校验值时，zip 的 SHA-256 可用于 `tmp/release-notes-*.md`（该目录被忽略，不随仓库发布）。
 
 ## 1. 项目概览

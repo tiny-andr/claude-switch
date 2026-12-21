@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::model::{
-    mask_key, normalize_base_url, validate_claude_base_url, AuthMode, FieldChange, SwitchRecord,
-    API_KEY_KEY, AUTH_TOKEN_KEY, BASE_URL_KEY, OPTIONAL_MODEL_SLOTS, PRIMARY_MODEL_KEY,
+    mask_key, normalize_base_url, valid_context_window, validate_claude_base_url, AuthMode, FieldChange,
+    SwitchRecord, API_KEY_KEY, AUTH_TOKEN_KEY, BASE_URL_KEY, MAX_CONTEXT_TOKENS_KEY,
+    OPTIONAL_MODEL_SLOTS, PRIMARY_MODEL_KEY,
 };
 
 const MAX_SETTINGS_BYTES: usize = 16 * 1024 * 1024;
@@ -90,6 +91,12 @@ pub struct ApplyTarget {
     pub auth: AuthMode,
     pub api_key: String,
     pub model: String,
+    /// Verified context window for the selected model; when present it is written as
+    /// `CLAUDE_CODE_MAX_CONTEXT_TOKENS`.
+    pub max_context_tokens: Option<u64>,
+    /// When the selected model has no known window, remove this key only if it still equals
+    /// the value ClaudeSwitch itself last wrote (stale value from a previous model).
+    pub remove_owned_context_value: Option<String>,
 }
 
 /// 一份可审计的修改计划：原始字节、替换字节与逐字段变化。
@@ -255,6 +262,7 @@ fn is_whitelist_key(key: &str) -> bool {
         || key == AUTH_TOKEN_KEY
         || key == API_KEY_KEY
         || key == PRIMARY_MODEL_KEY
+        || key == MAX_CONTEXT_TOKENS_KEY
         || OPTIONAL_MODEL_SLOTS.iter().any(|slot| *slot == key)
 }
 
@@ -942,6 +950,12 @@ pub fn plan_apply(path: &Path, target: &ApplyTarget) -> Result<WritePlan, String
     if model.chars().count() > 200 {
         return Err("模型 ID 最长 200 个字符".to_string());
     }
+    if let Some(tokens) = target.max_context_tokens {
+        if !valid_context_window(tokens) {
+            return Err("模型上下文窗口无效".to_string());
+        }
+    }
+    let desired_max = target.max_context_tokens.map(|v| v.to_string());
 
     let original = fs::read(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -964,15 +978,18 @@ pub fn plan_apply(path: &Path, target: &ApplyTarget) -> Result<WritePlan, String
 
     if find_member(root_members, "env").is_none() {
         // env 缺失：在根对象内最小插入一个全新的 env 对象。
-        let pairs = vec![
+        let mut pairs = vec![
             member_pair(BASE_URL_KEY, &base_url),
             member_pair(target.auth.env_key(), api_key),
             member_pair(PRIMARY_MODEL_KEY, model),
         ];
+        if let Some(tokens) = &desired_max {
+            pairs.push(member_pair(MAX_CONTEXT_TOKENS_KEY, tokens));
+        }
         let env_member_text = format!("{}:{{{}}}", json_quote("env"), pairs.join(","));
         let edit = insert_members_edit(&doc.root, &[env_member_text])?;
         let replacement = apply_edits(&original, vec![edit])?;
-        let changes = vec![
+        let mut changes = vec![
             FieldChange {
                 env_key: BASE_URL_KEY.to_string(),
                 before: None,
@@ -989,6 +1006,13 @@ pub fn plan_apply(path: &Path, target: &ApplyTarget) -> Result<WritePlan, String
                 after: Some(model.to_string()),
             },
         ];
+        if let Some(tokens) = &desired_max {
+            changes.push(FieldChange {
+                env_key: MAX_CONTEXT_TOKENS_KEY.to_string(),
+                before: None,
+                after: Some(tokens.clone()),
+            });
+        }
         return Ok(WritePlan { path: path.to_path_buf(), original, replacement, changes });
     }
 
@@ -1008,6 +1032,10 @@ pub fn plan_apply(path: &Path, target: &ApplyTarget) -> Result<WritePlan, String
     let before_auth = get_initial(target.auth.env_key());
     let before_other = get_initial(target.auth.other_env_key());
     let before_model = get_initial(PRIMARY_MODEL_KEY);
+    let before_max = get_initial(MAX_CONTEXT_TOKENS_KEY);
+    let remove_owned_max = desired_max.is_none()
+        && before_max.is_some()
+        && target.remove_owned_context_value.as_deref() == before_max.as_deref();
     let slot_before: Vec<(&str, String)> = OPTIONAL_MODEL_SLOTS
         .iter()
         .filter_map(|slot| get_initial(slot).map(|v| (*slot, v)))
@@ -1018,6 +1046,9 @@ pub fn plan_apply(path: &Path, target: &ApplyTarget) -> Result<WritePlan, String
         (target.auth.env_key(), api_key.to_string()),
         (PRIMARY_MODEL_KEY, model.to_string()),
     ];
+    if let Some(tokens) = &desired_max {
+        set_values.push((MAX_CONTEXT_TOKENS_KEY, tokens.clone()));
+    }
     for slot in OPTIONAL_MODEL_SLOTS.iter() {
         if find_member(env_members, slot).is_some() {
             set_values.push((*slot, model.to_string()));
@@ -1051,6 +1082,21 @@ pub fn plan_apply(path: &Path, target: &ApplyTarget) -> Result<WritePlan, String
             env_key: PRIMARY_MODEL_KEY.to_string(),
             before: before_model.clone(),
             after: Some(model.to_string()),
+        });
+    }
+    if let Some(tokens) = &desired_max {
+        if before_max.as_deref() != Some(tokens.as_str()) {
+            changes.push(FieldChange {
+                env_key: MAX_CONTEXT_TOKENS_KEY.to_string(),
+                before: before_max.clone(),
+                after: Some(tokens.clone()),
+            });
+        }
+    } else if remove_owned_max {
+        changes.push(FieldChange {
+            env_key: MAX_CONTEXT_TOKENS_KEY.to_string(),
+            before: before_max.clone(),
+            after: None,
         });
     }
     for (slot, before) in &slot_before {
@@ -1107,6 +1153,18 @@ pub fn plan_apply(path: &Path, target: &ApplyTarget) -> Result<WritePlan, String
             .iter()
             .position(|m| m.key == target.auth.other_env_key())
         {
+            let edit = delete_member_edit(members2, idx)?;
+            state = apply_edits(&state, vec![edit])?;
+        }
+    }
+
+    // 阶段 2b：新模型没有已核实的窗口时，只清除本工具上次写下的过期值。
+    if remove_owned_max {
+        let doc2 = parse_settings_document(&state)?;
+        let members2 = env_object_node(&doc2)
+            .and_then(|n| n.as_object())
+            .ok_or_else(|| "配置文件结构错误：env 必须是 JSON 对象".to_string())?;
+        if let Some(idx) = members2.iter().position(|m| m.key == MAX_CONTEXT_TOKENS_KEY) {
             let edit = delete_member_edit(members2, idx)?;
             state = apply_edits(&state, vec![edit])?;
         }
@@ -2113,6 +2171,8 @@ mod tests {
             auth: AuthMode::Bearer,
             api_key: "new-token-xyz-789".to_string(),
             model: "claude-new-model".to_string(),
+            max_context_tokens: None,
+            remove_owned_context_value: None,
         }
     }
 
@@ -2402,6 +2462,8 @@ mod tests {
                 auth: AuthMode::ApiKey,
                 api_key: "new-api-key".into(),
                 model: "same-model".into(),
+                max_context_tokens: None,
+                remove_owned_context_value: None,
             };
             let plan = plan_apply(&path, &target).unwrap();
             let keys: Vec<&str> = plan.changes.iter().map(|c| c.env_key.as_str()).collect();
@@ -2582,6 +2644,8 @@ mod tests {
             auth: AuthMode::Bearer,
             api_key: special_key.into(),
             model: special_model.into(),
+            max_context_tokens: None,
+            remove_owned_context_value: None,
         };
         let plan = plan_apply(&path, &target).unwrap();
         let s = std::str::from_utf8(&plan.replacement).unwrap();
@@ -2694,7 +2758,7 @@ mod tests {
         // 换 auth 删除的旧键在 rollback 时要写回原值。
         let path3 = dir.path.join("auth.json");
         fs::write(&path3, r#"{"env":{"ANTHROPIC_BASE_URL":"https://same.example.com","ANTHROPIC_AUTH_TOKEN":"old-bearer-token","ANTHROPIC_MODEL":"same-model"}}"#).unwrap();
-        let target = ApplyTarget { base_url: "https://same.example.com".into(), auth: AuthMode::ApiKey, api_key: "new-api-key".into(), model: "same-model".into() };
+        let target = ApplyTarget { base_url: "https://same.example.com".into(), auth: AuthMode::ApiKey, api_key: "new-api-key".into(), model: "same-model".into(), max_context_tokens: None, remove_owned_context_value: None };
         let plan3 = plan_apply(&path3, &target).unwrap();
         let rec3 = make_record(plan3.changes.clone());
         apply_plan(&plan3).unwrap();

@@ -105,6 +105,8 @@ fn settings_apply_then_rollback_is_byte_exact_outside_model_fields() {
         auth: AuthMode::Bearer,
         api_key: NEW_BEARER.to_string(),
         model: "vendor/model-a".to_string(),
+        max_context_tokens: None,
+        remove_owned_context_value: None,
     };
     let plan = plan_apply(&path, &target).expect("plan apply");
     assert_eq!(plan.path, path);

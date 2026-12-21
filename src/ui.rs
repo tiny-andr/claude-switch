@@ -27,12 +27,12 @@ pub mod view_overlay;
 pub mod view_settings;
 pub mod view_tools;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_void;
 use std::mem::zeroed;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -308,9 +308,25 @@ struct FetchInFlight {
     join: Option<JoinHandle<()>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateJobKind {
+    /// Manual = explicit Settings click; silent = proactive launch check which never spins and
+    /// never surfaces transport failures. Downloads are always user-confirmed (second click).
+    Check { manual: bool },
+    Download,
+}
+
+enum UpgradeEvent {
+    Checked(claude_switch::upgrade::CheckResult),
+    Staged(Result<claude_switch::upgrade::StagedUpdate, claude_switch::upgrade::UpgradeError>),
+}
+
 struct UpdateInFlight {
+    kind: UpdateJobKind,
     cancel: Arc<AtomicBool>,
-    slot: Arc<Mutex<Option<claude_switch::update::UpdateCheckResult>>>,
+    slot: Arc<Mutex<Option<UpgradeEvent>>>,
+    /// Bytes received for the current download; read lock-free by the UI timer.
+    progress: Arc<AtomicU64>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -338,6 +354,8 @@ struct ToolsReleaseJob {
 #[derive(Default)]
 struct CatalogState {
     fetched: Vec<String>,
+    /// Context windows reported by the vendor alongside the fetched model IDs.
+    context_windows: BTreeMap<String, u64>,
     selected: HashSet<String>,
     extras: Vec<String>,
     query: String,
@@ -654,9 +672,20 @@ struct UiState {
     proxy_test_in_flight: Option<ProxyTestInFlight>,
     proxy_test_text: String,
     proxy_test_tone: Tone,
-    /// Background GitHub release check, if any.
+    /// Background static-manifest check or verified download, if any.
     update_in_flight: Option<UpdateInFlight>,
-    update_result: Option<claude_switch::update::UpdateCheckResult>,
+    update_result: Option<claude_switch::upgrade::CheckResult>,
+    /// Transient inline upgrade message (e.g. after pressing Skip this version).
+    update_notice: Option<(String, Tone)>,
+    /// Download/verification/staging failure shown instead of the previous check result.
+    update_download_error: Option<String>,
+    /// True when `update_result` is a failed background launch check that stays silent.
+    update_hide_failure: bool,
+    update_percent_shown: u8,
+    /// Opt out of proactive launch checks; manual checks stay available.
+    auto_update_check: bool,
+    /// Exact manifest version skipped for automatic offers. Manual checks still show it.
+    skipped_update_version: Option<String>,
     /// Raw connection-test dialog; remains open after completion until dismissed.
     test_result: Option<TestResultVm>,
     test_raw_scroll: f32,
@@ -806,6 +835,8 @@ fn settings_focus_for_hit(hit: Hit) -> Option<usize> {
         Hit::SettingsProxySocks5 | Hit::SettingsProxyHttp => Some(SETTINGS_FOCUS_PROXY_SCHEME),
         Hit::SettingsProxyTest => Some(SETTINGS_FOCUS_PROXY_TEST),
         Hit::SettingsUpdate => Some(SETTINGS_FOCUS_UPDATE),
+        Hit::SettingsAutoUpdate => Some(SETTINGS_FOCUS_AUTO_UPDATE),
+        Hit::SettingsSkip => Some(SETTINGS_FOCUS_SKIP_UPDATE),
         Hit::SettingsDone => Some(SETTINGS_FOCUS_DONE),
         _ => None,
     }
@@ -1090,6 +1121,12 @@ impl UiState {
             proxy_test_tone: Tone::Neutral,
             update_in_flight: None,
             update_result: None,
+            update_notice: None,
+            update_download_error: None,
+            update_hide_failure: false,
+            update_percent_shown: 0,
+            auto_update_check: true,
+            skipped_update_version: None,
             test_result: None,
             test_raw_scroll: 0.0,
             ctx_menu: None,
@@ -1215,6 +1252,14 @@ impl UiState {
             Hit::SettingsProxyHttp => Some(pad(settings_layout(self.client_w, self.client_h, self.proxy.enabled).proxy_http_btn)),
             Hit::SettingsProxyTest => Some(pad(settings_layout(self.client_w, self.client_h, self.proxy.enabled).proxy_test_btn)),
             Hit::SettingsUpdate => Some(pad(settings_layout(self.client_w, self.client_h, self.proxy.enabled).update_btn)),
+            Hit::SettingsAutoUpdate => {
+                let r = settings_layout(self.client_w, self.client_h, self.proxy.enabled).auto_update_check;
+                (r.w > 0.0).then(|| pad(r))
+            }
+            Hit::SettingsSkip => {
+                let r = settings_layout(self.client_w, self.client_h, self.proxy.enabled).skip_update;
+                (r.w > 0.0 && self.settings_open && self.update_result.as_ref().and_then(|r| r.available()).is_some() && self.update_in_flight.is_none()).then(|| pad(r))
+            }
             Hit::SettingsDone => Some(pad(settings_layout(self.client_w, self.client_h, self.proxy.enabled).done_btn)),
             Hit::LanguageItem(i) if self.lang_menu_open => {
                 let menu = self.lang_menu_layout()?;
@@ -1454,7 +1499,7 @@ impl UiState {
 /// motion uses ~60 fps; a lone busy spinner keeps its original 33 ms cadence.
     fn update_anim_timer(&mut self) {
         let now = Instant::now();
-        let busy = self.check.is_some() || self.fetch.is_some() || self.update_in_flight.is_some() || self.proxy_test_in_flight.is_some() || (self.tools_open && self.tools_busy());
+        let busy = self.check.is_some() || self.fetch.is_some() || self.update_anim_needed() || self.proxy_test_in_flight.is_some() || (self.tools_open && self.tools_busy());
         let local_motion = self.motion.has_active_tween(now) || self.toast_entrance_active(now);
         let needed = busy || local_motion;
         let interval = if local_motion { MOTION_TICK_MS } else { SPINNER_TICK_MS };
@@ -1486,7 +1531,7 @@ impl UiState {
     /// toast ticks only queue local damage, and never trigger a whole-window rebuild.
     fn on_anim_tick(&mut self) {
         let now = Instant::now();
-        let busy = self.check.is_some() || self.fetch.is_some() || self.update_in_flight.is_some() || self.proxy_test_in_flight.is_some() || (self.tools_open && self.tools_busy());
+        let busy = self.check.is_some() || self.fetch.is_some() || self.update_anim_needed() || self.proxy_test_in_flight.is_some() || (self.tools_open && self.tools_busy());
         if busy {
             self.spin_angle = (self.spin_angle + 21.0) % 360.0;
             // Update/proxy-test/tool spinners live on overlay dialogs only. Reuse the dimmed
@@ -1495,12 +1540,12 @@ impl UiState {
                 && self.check.is_none()
                 && self.fetch.is_none()
                 && self.apply_in_flight.is_none()
-                && (self.update_in_flight.is_some() || self.proxy_test_in_flight.is_some()))
+                && (self.update_anim_needed() || self.proxy_test_in_flight.is_some()))
                 || (self.tools_retained_active()
                     && self.check.is_none()
                     && self.fetch.is_none()
                     && self.apply_in_flight.is_none()
-                    && self.update_in_flight.is_none()
+                    && !self.update_anim_needed()
                     && self.proxy_test_in_flight.is_none()
                     && self.tools_busy());
             if overlay_only {
@@ -1765,27 +1810,65 @@ impl UiState {
         self.invalidate();
     }
 
+    fn settings_skip_visible(&self) -> bool {
+        self.update_in_flight.is_none() && self.update_result.as_ref().and_then(|r| r.available()).is_some()
+    }
+
     fn make_settings_vm(&self) -> SettingsVm {
-        use claude_switch::update::{UpdateCheckResult, UpdateStatus};
-        let (busy, text, tone) = if self.update_in_flight.is_some() {
-            (true, t("settings.checking_updates").to_string(), Tone::Info)
+        use claude_switch::upgrade::{CheckResult, UpgradeStatus};
+        let available_info = self.update_result.as_ref().and_then(|r| r.available());
+        let percent = available_info.map(|info| {
+            let total = info.asset.size.max(1);
+            let done = self.update_in_flight.as_ref().map(|inf| inf.progress.load(Ordering::Relaxed)).unwrap_or(0);
+            ((done.min(total).saturating_mul(100)) / total).min(100) as u8
+        }).unwrap_or(0);
+        let (busy, text, tone, action) = if let Some(inf) = self.update_in_flight.as_ref() {
+            match inf.kind {
+                UpdateJobKind::Check { .. } => (true, t("settings.checking_updates").to_string(), Tone::Info, t("settings.checking_updates").to_string()),
+                UpdateJobKind::Download => {
+                    let p = percent.to_string();
+                    let label = tf("settings.update.downloading", &[("percent", p.as_str())]);
+                    (true, label.clone(), Tone::Info, label)
+                }
+            }
+        } else if let Some(err) = self.update_download_error.as_ref() {
+            (false, err.clone(), Tone::Error, if available_info.is_some() { t("settings.update.install") } else { t("settings.check_updates") }.to_string())
+        } else if let Some((notice, notice_tone)) = self.update_notice.as_ref() {
+            let action = if available_info.is_some() { t("settings.update.install") } else { t("settings.check_updates") };
+            (false, notice.clone(), *notice_tone, action.to_string())
+        } else if self.update_hide_failure {
+            (false, String::new(), Tone::Neutral, t("settings.check_updates").to_string())
         } else if let Some(r) = self.update_result.as_ref() {
             let (tone, text) = match &r.status {
-                UpdateStatus::UpdateAvailable { latest, .. } => (Tone::Info, tf("settings.update.available", &[("version", latest)])),
-                UpdateStatus::UpToDate | UpdateStatus::NoReleases => (Tone::Success, tf("settings.update.current", &[("version", r.current_version)])),
-                UpdateStatus::Cancelled => (Tone::Neutral, t("settings.update.cancelled").to_string()),
-                UpdateStatus::Timeout => (Tone::Warning, t("settings.update.timeout").to_string()),
-                UpdateStatus::Network => (Tone::Error, t("settings.update.network").to_string()),
-                UpdateStatus::ProxyAuth => (Tone::Error, t("settings.update.proxy_auth").to_string()),
-                UpdateStatus::ProxyInvalid => (Tone::Error, t("settings.update.proxy_invalid").to_string()),
-                UpdateStatus::RateLimited => (Tone::Warning, t("settings.update.rate_limited").to_string()),
-                UpdateStatus::Http(code) => { let code = code.to_string(); (Tone::Error, tf("settings.update.http", &[("status", &code)])) }
-                UpdateStatus::TooLarge => (Tone::Error, t("settings.update.too_large").to_string()),
-                UpdateStatus::InvalidResponse | UpdateStatus::InvalidInput => (Tone::Error, t("settings.update.invalid").to_string()),
+                UpgradeStatus::Available(info) => {
+                    let size = info.size_mb();
+                    let mut summary = tf("settings.update.available_size", &[("version", &info.version), ("size", &size)]);
+                    let notes = info.notes.trim();
+                    if !notes.is_empty() {
+                        summary.push('\n');
+                        summary.push_str(notes);
+                    }
+                    (Tone::Info, summary)
+                }
+                UpgradeStatus::NotInstallable { latest, .. } => (Tone::Warning, tf("settings.update.not_installable", &[("version", latest)])),
+                UpgradeStatus::UpToDate { .. } => (Tone::Success, tf("settings.update.current", &[("version", r.current_version)])),
+                UpgradeStatus::Cancelled => (Tone::Neutral, t("settings.update.cancelled").to_string()),
+                UpgradeStatus::Timeout => (Tone::Warning, t("settings.update.timeout").to_string()),
+                UpgradeStatus::Network => (Tone::Error, t("settings.update.network").to_string()),
+                UpgradeStatus::ProxyAuth => (Tone::Error, t("settings.update.proxy_auth").to_string()),
+                UpgradeStatus::ProxyInvalid => (Tone::Error, t("settings.update.proxy_invalid").to_string()),
+                UpgradeStatus::Http(code) => { let code = code.to_string(); (Tone::Error, tf("settings.update.http", &[("status", &code)])) }
+                UpgradeStatus::TooLarge => (Tone::Error, t("settings.update.too_large").to_string()),
+                UpgradeStatus::InvalidManifest(_) | UpgradeStatus::InvalidInput => (Tone::Error, t("settings.update.invalid").to_string()),
             };
-            (false, text, tone)
-        } else { (false, String::new(), Tone::Neutral) };
-        let _ = std::mem::size_of::<UpdateCheckResult>();
+            let action = if r.available().is_some() { t("settings.update.install") } else { t("settings.check_updates") };
+            (false, text, tone, action.to_string())
+        } else {
+            (false, String::new(), Tone::Neutral, t("settings.check_updates").to_string())
+        };
+        let _ = std::mem::size_of::<CheckResult>();
+        let update_available = available_info.is_some() && self.update_in_flight.is_none();
+        let update_skipped = available_info.is_some_and(|info| self.skipped_update_version.as_deref() == Some(info.version.as_str()));
         let proxy_busy = self.proxy_test_in_flight.is_some();
         let (proxy_text, proxy_tone) = if proxy_busy {
             (t("settings.proxy.testing").to_string(), Tone::Info)
@@ -1804,6 +1887,10 @@ impl UiState {
             update_busy: busy,
             update_text: text,
             update_tone: tone,
+            update_action_text: action,
+            update_available,
+            auto_update_check: self.auto_update_check,
+            update_skipped,
             focus: self.settings_open.then_some(self.settings_focus),
             focus_visible: self.settings_focus_visible,
             hover: self.hover,
@@ -1847,14 +1934,43 @@ impl UiState {
         if self.proxy_native_focus().is_some() && !self.hwnd.is_null() {
             unsafe { SetFocus(self.hwnd); }
         }
-        if let Some(inf) = self.update_in_flight.take() {
-            inf.cancel.store(true, Ordering::SeqCst);
-            unsafe { KillTimer(self.hwnd, TIMER_UPDATE_ID); }
-            if let Some(j) = inf.join { let _ = j.join(); }
+        // Only a short manual check is joined here. A silent launch check is cancelled and
+        // discarded. A download is marked cancelled but kept until its worker reports (or
+        // discards a just-finished payload), so closing and quickly reopening Settings cannot
+        // start a second writer in the same staging directory.
+        match self.update_in_flight.as_ref().map(|inf| inf.kind) {
+            Some(UpdateJobKind::Download) => {
+                if let Some(inf) = self.update_in_flight.as_ref() { inf.cancel.store(true, Ordering::SeqCst); }
+            }
+            Some(UpdateJobKind::Check { manual: true }) => self.cancel_update_in_flight(true),
+            Some(UpdateJobKind::Check { manual: false }) => self.cancel_update_in_flight(false),
+            None => {}
         }
         self.sync_children();
         self.update_anim_timer();
         self.invalidate();
+    }
+
+    fn cancel_update_in_flight(&mut self, wait: bool) {
+        if let Some(mut inf) = self.update_in_flight.take() {
+            inf.cancel.store(true, Ordering::SeqCst);
+            if !self.hwnd.is_null() {
+                unsafe { KillTimer(self.hwnd, TIMER_UPDATE_ID); }
+            }
+            if wait {
+                if let Some(j) = inf.join.take() { let _ = j.join(); }
+            }
+        }
+    }
+
+    fn update_anim_needed(&self) -> bool {
+        match self.update_in_flight.as_ref().map(|inf| inf.kind) {
+            Some(UpdateJobKind::Check { manual }) => manual,
+            // A cancelled download left winding down behind closed Settings must not keep
+            // animating the main page; its lightweight poll timer still collects completion.
+            Some(UpdateJobKind::Download) => self.settings_open,
+            None => false,
+        }
     }
 
     fn toggle_mask_keys(&mut self) {
@@ -1868,59 +1984,247 @@ impl UiState {
         self.repaint_after_toggle_changed(ToggleKind::Mask);
     }
 
-    fn on_update_clicked(&mut self) {
-        if !self.settings_open || self.update_in_flight.is_some() { return; }
-        self.update_result = None;
+    /// Spawn a static-manifest check. `manual` is the explicit Settings click; otherwise this
+    /// is the once-per-launch proactive check, which stays silent on failures and is skipped
+    /// when the user disabled launch checks or skipped exactly this version.
+    fn update_check_allowed(&self, manual: bool) -> bool {
+        self.update_in_flight.is_none() && (manual || self.auto_update_check)
+    }
+
+    fn begin_update_check(&mut self, manual: bool) {
+        if !self.update_check_allowed(manual) { return; }
+        if manual {
+            self.update_result = None;
+            self.update_hide_failure = false;
+        }
+        self.update_notice = None;
+        self.update_download_error = None;
+        let kind = UpdateJobKind::Check { manual };
         let cancel = Arc::new(AtomicBool::new(false));
-        let slot: Arc<Mutex<Option<claude_switch::update::UpdateCheckResult>>> = Arc::new(Mutex::new(None));
+        let slot: Arc<Mutex<Option<UpgradeEvent>>> = Arc::new(Mutex::new(None));
+        let progress = Arc::new(AtomicU64::new(0));
         let c2 = cancel.clone();
         let s2 = slot.clone();
         let proxy_config = self.proxy.clone();
-        let spawned = std::thread::Builder::new().name("claude-update-check".to_string()).spawn(move || {
+        let spawned = std::thread::Builder::new().name("claude-upgrade-check".to_string()).spawn(move || {
             let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                claude_switch::update::check_latest_with_proxy(&proxy_config, &c2, claude_switch::update::DEFAULT_TIMEOUT)
+                claude_switch::upgrade::check_with_proxy(&proxy_config, &c2, Duration::from_secs(15))
             })) {
                 Ok(r) => r,
-                Err(_) => claude_switch::update::UpdateCheckResult {
-                    status: claude_switch::update::UpdateStatus::InvalidResponse,
-                    current_version: env!("CARGO_PKG_VERSION"),
-                    latest_version: None, release_url: None, is_prerelease: false, http_status: None, elapsed_ms: 0,
+                Err(_) => claude_switch::upgrade::CheckResult {
+                    status: claude_switch::upgrade::UpgradeStatus::InvalidManifest("panic"),
+                    current_version: env!("CARGO_PKG_VERSION"), elapsed_ms: 0,
                 },
             };
-            if let Ok(mut g) = s2.lock() { *g = Some(res); }
+            // A cancelled/detached check must never publish into a slot reused by a later job.
+            if !c2.load(Ordering::SeqCst) {
+                if let Ok(mut g) = s2.lock() { *g = Some(UpgradeEvent::Checked(res)); }
+            }
         });
         match spawned {
             Ok(handle) => {
-                self.update_in_flight = Some(UpdateInFlight { cancel, slot, join: Some(handle) });
-                unsafe { SetTimer(self.hwnd, TIMER_UPDATE_ID, 100, None); }
+                self.update_in_flight = Some(UpdateInFlight { kind, cancel, slot, progress, join: Some(handle) });
+                if !self.hwnd.is_null() { unsafe { SetTimer(self.hwnd, TIMER_UPDATE_ID, 100, None); } }
                 self.update_anim_timer();
                 self.invalidate();
             }
             Err(_) => {
-                self.update_result = Some(claude_switch::update::UpdateCheckResult {
-                    status: claude_switch::update::UpdateStatus::Network,
-                    current_version: env!("CARGO_PKG_VERSION"),
-                    latest_version: None, release_url: None, is_prerelease: false, http_status: None, elapsed_ms: 0,
+                self.update_result = Some(claude_switch::upgrade::CheckResult {
+                    status: claude_switch::upgrade::UpgradeStatus::Network,
+                    current_version: env!("CARGO_PKG_VERSION"), elapsed_ms: 0,
                 });
+                self.update_hide_failure = !manual;
                 self.invalidate();
             }
         }
     }
 
-    fn poll_update(&mut self) {
-        let taken = match self.update_in_flight.as_ref() {
-            None => { unsafe { KillTimer(self.hwnd, TIMER_UPDATE_ID); } return; }
-            Some(inf) => match inf.slot.lock() { Ok(mut g) => g.take(), Err(_) => None },
-        };
-        if let Some(res) = taken {
-            if let Some(inf) = self.update_in_flight.take() {
-                unsafe { KillTimer(self.hwnd, TIMER_UPDATE_ID); }
-                if let Some(j) = inf.join { let _ = j.join(); }
+    /// Second click on an offered release: stream, size/SHA-256 verify and stage it. This
+    /// never installs until the verified payload is ready and the helper is launched.
+    fn begin_update_download(&mut self, info: claude_switch::upgrade::ReleaseInfo) {
+        if self.update_in_flight.is_some() { return; }
+        self.update_download_error = None;
+        self.update_notice = None;
+        self.update_percent_shown = 0;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let slot: Arc<Mutex<Option<UpgradeEvent>>> = Arc::new(Mutex::new(None));
+        let progress = Arc::new(AtomicU64::new(0));
+        let c2 = cancel.clone();
+        let s2 = slot.clone();
+        let p2 = progress.clone();
+        let proxy_config = self.proxy.clone();
+        let spawned = std::thread::Builder::new().name("claude-upgrade-download".to_string()).spawn(move || {
+            let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                claude_switch::upgrade::download_and_stage(&info, &proxy_config, &c2, &|done, total| {
+                    p2.store(done.min(total), Ordering::Relaxed);
+                })
+            })) {
+                Ok(r) => r,
+                Err(_) => Err(claude_switch::upgrade::UpgradeError::Archive("panic")),
+            };
+            if let Ok(mut g) = s2.lock() { *g = Some(UpgradeEvent::Staged(outcome)); }
+        });
+        match spawned {
+            Ok(handle) => {
+                self.update_in_flight = Some(UpdateInFlight { kind: UpdateJobKind::Download, cancel, slot, progress, join: Some(handle) });
+                if !self.hwnd.is_null() { unsafe { SetTimer(self.hwnd, TIMER_UPDATE_ID, 100, None); } }
+                self.update_anim_timer();
+                self.invalidate();
             }
-            self.update_result = Some(res);
-            self.update_anim_timer();
-            self.invalidate();
+            Err(_) => {
+                self.update_download_error = Some(t("settings.update.download.start_failed").to_string());
+                self.invalidate();
+            }
         }
+    }
+
+    fn on_update_clicked(&mut self) {
+        if !self.settings_open || self.update_in_flight.is_some() { return; }
+        if let Some(info) = self.update_result.as_ref().and_then(|r| r.available()).cloned() {
+            // The offered release is already on screen. A prior failed download keeps the offer
+            // visible so the same second click simply retries it.
+            self.begin_update_download(info);
+        } else {
+            self.begin_update_check(true);
+        }
+    }
+
+    fn finish_update_check(&mut self, res: claude_switch::upgrade::CheckResult, manual: bool) {
+        use claude_switch::upgrade::UpgradeStatus;
+        if !manual {
+            if let Some(info) = res.available() {
+                if self.skipped_update_version.as_deref() == Some(info.version.as_str()) {
+                    self.update_result = None;
+                    self.update_hide_failure = false;
+                    self.update_notice = Some((tf("settings.update.skipped", &[("version", &info.version)]), Tone::Neutral));
+                    return;
+                }
+                let version = info.version.clone();
+                self.update_result = Some(res);
+                self.update_hide_failure = false;
+                self.update_notice = None;
+                self.toast_now(Tone::Info, &tf("settings.update.auto_notice", &[("version", &version)]));
+                return;
+            }
+            let quiet_failure = !matches!(res.status, UpgradeStatus::UpToDate { .. } | UpgradeStatus::NotInstallable { .. });
+            self.update_result = Some(res);
+            self.update_hide_failure = quiet_failure;
+        } else {
+            self.update_result = Some(res);
+            self.update_hide_failure = false;
+            self.update_notice = None;
+        }
+    }
+
+    fn download_error_text(&self, err: &claude_switch::upgrade::UpgradeError) -> String {
+        use claude_switch::upgrade::UpgradeError as E;
+        match err {
+            E::Cancelled => t("settings.update.download.cancelled").to_string(),
+            E::ProxyInvalid => t("settings.update.proxy_invalid").to_string(),
+            E::ProxyAuth => t("settings.update.proxy_auth").to_string(),
+            E::Timeout => t("settings.update.download.timeout").to_string(),
+            E::Network => t("settings.update.download.network").to_string(),
+            E::Http(code) => tf("settings.update.download.http", &[("status", &code.to_string())]),
+            E::HashMismatch => t("settings.update.download.corrupt").to_string(),
+            E::SizeMismatch | E::TooLarge => t("settings.update.download.size").to_string(),
+            E::InvalidAsset(_) | E::Archive(_) => t("settings.update.download.invalid").to_string(),
+            E::Io => t("settings.update.download.io").to_string(),
+        }
+    }
+
+    fn poll_update(&mut self) {
+        let (taken, kind, percent, cancel_requested) = {
+            let Some(inf) = self.update_in_flight.as_ref() else {
+                if !self.hwnd.is_null() { unsafe { KillTimer(self.hwnd, TIMER_UPDATE_ID); } }
+                return;
+            };
+            let mut percent = None;
+            if inf.kind == UpdateJobKind::Download {
+                let total = self.update_result.as_ref().and_then(|r| r.available()).map(|i| i.asset.size.max(1)).unwrap_or(1);
+                let done = inf.progress.load(Ordering::Relaxed);
+                percent = Some(((done.min(total).saturating_mul(100)) / total).min(100) as u8);
+            }
+            let taken = match inf.slot.lock() { Ok(mut g) => g.take(), Err(_) => None };
+            (taken, inf.kind, percent, inf.cancel.load(Ordering::SeqCst))
+        };
+        if let Some(pct) = percent {
+            if pct != self.update_percent_shown {
+                self.update_percent_shown = pct;
+                self.invalidate();
+            }
+        }
+        let Some(event) = taken else { return; };
+        if let Some(inf) = self.update_in_flight.take() {
+            if !self.hwnd.is_null() { unsafe { KillTimer(self.hwnd, TIMER_UPDATE_ID); } }
+            if let Some(j) = inf.join { let _ = j.join(); }
+        }
+        match event {
+            UpgradeEvent::Checked(res) => self.finish_update_check(res, matches!(kind, UpdateJobKind::Check { manual: true })),
+            UpgradeEvent::Staged(Ok(staged)) if cancel_requested => {
+                // The user closed Settings while the worker was finishing. Verified bytes
+                // exist only in the staging cache; discard them and never launch the helper.
+                let _ = std::fs::remove_dir_all(&staged.staging_dir);
+                self.update_download_error = None;
+                self.update_notice = Some((t("settings.update.download.cancelled").to_string(), Tone::Neutral));
+            }
+            UpgradeEvent::Staged(Ok(staged)) => {
+                self.update_download_error = None;
+                self.update_notice = Some((t("settings.update.restarting").to_string(), Tone::Info));
+                match claude_switch::upgrade::launch_staged_installer(&staged) {
+                    Ok(()) => {
+                        // The verified helper waits for this PID and relaunches the new GUI.
+                        self.tray.take();
+                        std::process::exit(0);
+                    }
+                    Err(err) => {
+                        self.update_notice = None;
+                        let message = if err == claude_switch::upgrade::UpgradeError::Io {
+                            t("settings.update.download.start_failed").to_string()
+                        } else {
+                            self.download_error_text(&err)
+                        };
+                        self.update_download_error = Some(message);
+                    }
+                }
+            }
+            UpgradeEvent::Staged(Err(claude_switch::upgrade::UpgradeError::Cancelled)) => {
+                self.update_download_error = None;
+                self.update_notice = Some((t("settings.update.download.cancelled").to_string(), Tone::Neutral));
+            }
+            UpgradeEvent::Staged(Err(err)) => {
+                self.update_notice = None;
+                self.update_download_error = Some(self.download_error_text(&err));
+            }
+        }
+        self.update_anim_timer();
+        self.invalidate();
+    }
+
+    fn toggle_auto_update_check(&mut self) {
+        self.auto_update_check = !self.auto_update_check;
+        if !self.auto_update_check && self.update_in_flight.as_ref().is_some_and(|inf| matches!(inf.kind, UpdateJobKind::Check { manual: false })) {
+            self.cancel_update_in_flight(false);
+        }
+        self.persist_prefs();
+        self.invalidate();
+    }
+
+    /// Persistently skip exactly the version currently offered. Manual checks still offer it
+    /// and the footer link lets the user undo the skip immediately.
+    fn toggle_skip_update_version(&mut self) {
+        if self.update_in_flight.is_some() { return; }
+        let Some(version) = self.update_result.as_ref().and_then(|r| r.available()).map(|i| i.version.clone()) else { return; };
+        if self.skipped_update_version.as_deref() == Some(version.as_str()) {
+            self.skipped_update_version = None;
+            self.update_notice = None;
+        } else {
+            self.skipped_update_version = Some(version.clone());
+            self.update_result = None;
+            self.update_download_error = None;
+            self.update_notice = Some((tf("settings.update.skipped", &[("version", &version)]), Tone::Neutral));
+        }
+        self.persist_prefs();
+        self.invalidate();
     }
 
     // -----------------------------------------------------------------------
@@ -5011,6 +5315,8 @@ impl UiState {
             mask_keys: self.mask_keys,
             autostart_default_applied: self.autostart_default_applied,
             minimize_to_tray: self.minimize_to_tray,
+            auto_update_check: self.auto_update_check,
+            skipped_update_version: self.skipped_update_version.clone(),
         };
         let _ = i18n::save_prefs(&path, i18n::current_lang(), &prefs);
     }
@@ -5250,7 +5556,7 @@ impl UiState {
         }
         if self.settings_open {
             let g = settings_layout(self.client_w, self.client_h, self.proxy.enabled);
-            return g.hit_with_state(x, y, self.update_in_flight.is_some(), self.proxy.enabled, self.proxy_test_in_flight.is_some(), self.autostart_on);
+            return g.hit_with_upgrade_state(x, y, self.update_in_flight.is_some(), self.proxy.enabled, self.proxy_test_in_flight.is_some(), self.autostart_on, self.settings_skip_visible());
         }
         if let Some((ax, ay)) = self.ctx_menu {
             let g = context_menu_layout(ax, ay, self.client_w, self.client_h, t("menu.test_model"));
@@ -5390,7 +5696,7 @@ impl UiState {
         }
         if self.settings_open {
             let g = settings_layout(self.client_w, self.client_h, self.proxy.enabled);
-            let next = g.hit_with_state(x, y, self.update_in_flight.is_some(), self.proxy.enabled, self.proxy_test_in_flight.is_some(), self.autostart_on);
+            let next = g.hit_with_upgrade_state(x, y, self.update_in_flight.is_some(), self.proxy.enabled, self.proxy_test_in_flight.is_some(), self.autostart_on, self.settings_skip_visible());
             let old = self.hover;
             // The registry can change behind our back; only a real value change invalidates
             // cached pixels. Ordinary hover/language-list movement is a localized repaint.
@@ -5399,7 +5705,7 @@ impl UiState {
                 || g.tray_toggle.inset(-6.0, -8.0).contains(x, y);
             let state_changed = watches_autostart && self.refresh_autostart_state();
             let next = if state_changed {
-                g.hit_with_state(x, y, self.update_in_flight.is_some(), self.proxy.enabled, self.proxy_test_in_flight.is_some(), self.autostart_on)
+                g.hit_with_upgrade_state(x, y, self.update_in_flight.is_some(), self.proxy.enabled, self.proxy_test_in_flight.is_some(), self.autostart_on, self.settings_skip_visible())
             } else {
                 next
             };
@@ -5553,7 +5859,7 @@ impl UiState {
                 return;
             }
             let g = settings_layout(self.client_w, self.client_h, self.proxy.enabled);
-            let h = g.hit_with_state(x, y, self.update_in_flight.is_some(), self.proxy.enabled, self.proxy_test_in_flight.is_some(), self.autostart_on);
+            let h = g.hit_with_upgrade_state(x, y, self.update_in_flight.is_some(), self.proxy.enabled, self.proxy_test_in_flight.is_some(), self.autostart_on, self.settings_skip_visible());
             if h.is_none() {
                 if self.proxy_native_focus().is_some() && !self.hwnd.is_null() {
                     unsafe { SetFocus(self.hwnd); }
@@ -6078,6 +6384,8 @@ impl UiState {
             Hit::SettingsProxyHttp => self.select_proxy_scheme(ProxyScheme::Http),
             Hit::SettingsProxyTest => self.on_proxy_test_clicked(),
             Hit::SettingsUpdate => self.on_update_clicked(),
+            Hit::SettingsAutoUpdate => self.toggle_auto_update_check(),
+            Hit::SettingsSkip => self.toggle_skip_update_version(),
             Hit::TestResultButton => {
                 if self.check.is_some() { self.on_cancel_check_clicked(); } else { self.close_test_result(); }
             }
@@ -6706,6 +7014,7 @@ impl UiState {
                         elapsed_ms: 0,
                         summary: t("editor.fetch_thread_panicked").to_string(),
                         models: Vec::new(),
+                        context_windows: Default::default(),
                     },
                 };
                 if let Ok(mut g) = s2.lock() {
@@ -6754,6 +7063,7 @@ impl UiState {
                 if let Some(tpl) = partial {
                     let total = res.models.len();
                     res.models.retain(|id| templates::is_known_messages_model(tpl, id));
+                    res.context_windows.retain(|id, _| res.models.contains(id));
                     let kept = res.models.len();
                     if kept == 0 {
                         // 混合目录里一个已知支持 Messages 的模型都没有：保留左侧原内容，
@@ -6771,6 +7081,9 @@ impl UiState {
                             SetWindowTextW(self.h_models, text.as_ptr());
                         }
                         self.init_catalog(&res.models);
+                        if let Some(st) = self.catalog.as_mut() {
+                            st.context_windows = std::mem::take(&mut res.context_windows);
+                        }
                         self.tpl_fallback_available = false;
                         let kept_s = kept.to_string();
                         let total_s = total.to_string();
@@ -6790,6 +7103,9 @@ impl UiState {
                         SetWindowTextW(self.h_models, text.as_ptr());
                     }
                     self.init_catalog(&res.models);
+                    if let Some(st) = self.catalog.as_mut() {
+                        st.context_windows = std::mem::take(&mut res.context_windows);
+                    }
                     self.tpl_fallback_available = false;
                     self.set_fetch_status(
                         Tone::Success,
@@ -6883,7 +7199,16 @@ impl UiState {
         };
 
         let editing = self.editing_id;
-        match self.service.save_provider(editing, draft) {
+        let mut context_windows = editing
+            .and_then(|id| self.service.provider(id))
+            .map(|provider| provider.model_context_windows.clone())
+            .unwrap_or_default();
+        if let Some(st) = self.catalog.as_ref() {
+            context_windows.extend(st.context_windows.iter().map(|(k, &v)| (k.clone(), v)));
+        }
+        let listed = draft.models.clone();
+        context_windows.retain(|model, &mut tokens| listed.contains(model) && claude_switch::model::valid_context_window(tokens));
+        match self.service.save_provider_with_context(editing, draft, Some(context_windows)) {
             Ok(saved_id) => {
                 self.editing_id = None;
                 self.selected_provider = Some(saved_id);
@@ -7857,7 +8182,11 @@ impl UiState {
                 SETTINGS_FOCUS_PROXY_TEST,
             ]);
         }
-        list.extend([SETTINGS_FOCUS_UPDATE, SETTINGS_FOCUS_DONE]);
+        list.extend([SETTINGS_FOCUS_UPDATE, SETTINGS_FOCUS_AUTO_UPDATE]);
+        if self.settings_skip_visible() {
+            list.push(SETTINGS_FOCUS_SKIP_UPDATE);
+        }
+        list.push(SETTINGS_FOCUS_DONE);
         list
     }
 
@@ -7922,6 +8251,8 @@ impl UiState {
             }
             SETTINGS_FOCUS_PROXY_TEST => self.on_proxy_test_clicked(),
             SETTINGS_FOCUS_UPDATE => self.on_update_clicked(),
+            SETTINGS_FOCUS_AUTO_UPDATE => self.toggle_auto_update_check(),
+            SETTINGS_FOCUS_SKIP_UPDATE if self.settings_skip_visible() => self.toggle_skip_update_version(),
             SETTINGS_FOCUS_DONE => self.close_settings(),
             _ => {}
         }
@@ -8662,9 +8993,13 @@ impl Drop for UiState {
                 let _ = j.join();
             }
         }
-        if let Some(inf) = self.update_in_flight.take() {
+        if let Some(mut inf) = self.update_in_flight.take() {
             inf.cancel.store(true, Ordering::SeqCst);
-            if let Some(j) = inf.join { let _ = j.join(); }
+            // Joining a manual loopback-sized check is quick; never block exit on a large
+            // download or a silent launch request whose socket read is still timing out.
+            if matches!(inf.kind, UpdateJobKind::Check { manual: true }) {
+                if let Some(j) = inf.join.take() { let _ = j.join(); }
+            }
         }
         if let Some(job) = self.tools_release.take() {
             job.cancel.store(true, Ordering::SeqCst);
@@ -9032,6 +9367,7 @@ fn build_fetch_provider(
         auth,
         api_key,
         models: Vec::new(),
+        model_context_windows: Default::default(),
     })
 }
 
@@ -9752,6 +10088,8 @@ pub fn run_ui() -> Result<(), String> {
         state.mask_keys = prefs.mask_keys;
         state.autostart_default_applied = prefs.autostart_default_applied;
         state.minimize_to_tray = prefs.minimize_to_tray;
+        state.auto_update_check = prefs.auto_update_check;
+        state.skipped_update_version = prefs.skipped_update_version.clone();
         // Load the protected proxy preferences before any native child is created. Existing
         // installations without proxy.dat adopt the new local default once and persist it.
         let proxy_path = proxy::proxy_path_for_vault(state.service.vault_path());
@@ -9842,6 +10180,12 @@ pub fn run_ui() -> Result<(), String> {
             state.client_h = (client.bottom - client.top) as f32 / scale;
             state.create_children();
             state.refresh_all();
+            // Remove leftover staging dirs from an earlier finished upgrade, then proactively
+            // check for an upgrade on every launch unless the user opted out. The request runs
+            // off the UI thread and silent failures never toast; a newer version not skipped
+            // notifies once and stays ready for the second-click install in Settings.
+            claude_switch::upgrade::cleanup_stale_updates();
+            state.begin_update_check(false);
             // 启动时校准开机自启：已登记则把旧路径改写为当前 exe，并读回真实开关状态。
             state.init_autostart();
             state.compute_geometries();
@@ -9935,6 +10279,7 @@ mod tests {
             auth: AuthMode::Bearer,
             api_key: String::new(),
             models: Vec::new(),
+            model_context_windows: Default::default(),
         }
     }
 
@@ -11153,7 +11498,7 @@ fn proxy_controls_persist_choices_validate_before_testing_and_render_results() {
     let path = proxy::proxy_path_for_vault(st.service.vault_path());
     assert_eq!(proxy::load_proxy(&path).unwrap(), None, "UiState alone performs no disk writes");
     assert!(st.proxy.enabled && st.proxy.scheme == ProxyScheme::Http);
-    assert_eq!(st.settings_focusable(), (0..=12).collect::<Vec<_>>(), "all proxy controls and the active tray row are keyboard reachable when enabled");
+    assert_eq!(st.settings_focusable(), (0..=SETTINGS_FOCUS_AUTO_UPDATE).chain(std::iter::once(SETTINGS_FOCUS_DONE)).collect::<Vec<_>>(), "all proxy controls, the active tray row and the launch-check opt-out are keyboard reachable when enabled; Skip stays absent until a version is offered");
 
     // Switching the master toggle off persists immediately, collapses the detail card and
 // moves focus off a field that has just disappeared.
@@ -11177,7 +11522,7 @@ fn proxy_controls_persist_choices_validate_before_testing_and_render_results() {
     assert!(!saved.enabled && saved.scheme == ProxyScheme::Http && saved.host == proxy::DEFAULT_HOST && saved.port == proxy::DEFAULT_PORT);
     assert!(saved.username.is_empty() && saved.password.is_empty());
     assert!(!st.make_settings_vm().proxy_enabled);
-    assert_eq!(st.settings_focusable(), vec![SETTINGS_FOCUS_LANGUAGE, SETTINGS_FOCUS_AUTOSTART, SETTINGS_FOCUS_TRAY, SETTINGS_FOCUS_MASK, SETTINGS_FOCUS_PROXY_ENABLE, SETTINGS_FOCUS_UPDATE, SETTINGS_FOCUS_DONE], "collapsed scheme, fields and test leave the Tab order");
+    assert_eq!(st.settings_focusable(), vec![SETTINGS_FOCUS_LANGUAGE, SETTINGS_FOCUS_AUTOSTART, SETTINGS_FOCUS_TRAY, SETTINGS_FOCUS_MASK, SETTINGS_FOCUS_PROXY_ENABLE, SETTINGS_FOCUS_UPDATE, SETTINGS_FOCUS_AUTO_UPDATE, SETTINGS_FOCUS_DONE], "collapsed scheme, fields and test leave the Tab order");
     // Scheme and Test are inert while disabled.
     st.select_proxy_scheme(ProxyScheme::Socks5);
     st.on_proxy_test_clicked();
@@ -12961,6 +13306,7 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
             auth: base.auth,
             api_key: different_key.into(),
             models: base.models.clone(),
+            model_context_windows: Default::default(),
         };
         let other_key = "sk-ant-test-not-real-import-ui-other-000";
         let other = Provider {
@@ -12971,6 +13317,7 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
             auth: AuthMode::ApiKey,
             api_key: other_key.into(),
             models: vec!["other-opus".into(), "other-sonnet".into()],
+            model_context_windows: Default::default(),
         };
         let json = claude_export::encode_visible(&[&base, &same_name_different_key, &other]).unwrap();
         let batch_pass = "假密码-组合导入-中文";
@@ -13007,6 +13354,7 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
             auth: AuthMode::Bearer,
             api_key: plain_key.into(),
             models: vec!["plain-model".into()],
+            model_context_windows: Default::default(),
         };
         let plain_json = claude_export::encode_visible(&[&plain]).unwrap();
         let plain_archive = claude_export::build_archive(&plain_json, None).unwrap();
@@ -13037,6 +13385,7 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
             auth: AuthMode::ApiKey,
             api_key: json_key.into(),
             models: vec!["json-model".into()],
+            model_context_windows: Default::default(),
         };
         let cli_json = claude_export::encode_visible(&[&json_only]).unwrap();
         let json_path = dir.join("CLI 明文导出.json");
@@ -13078,6 +13427,7 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
             auth: AuthMode::Bearer,
             api_key: new_key.into(),
             models: vec!["should-not-exist-model".into()],
+            model_context_windows: Default::default(),
         };
         let invalid_second = Provider {
             id: 0,
@@ -13087,6 +13437,7 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
             auth: valid_first.auth,
             api_key: valid_first.api_key.clone(),
             models: valid_first.models.clone(),
+            model_context_windows: Default::default(),
         };
         let bad_json = claude_export::encode_visible(&[&valid_first, &invalid_second]).unwrap();
         let bad_path = dir.join("部分无效.json");
@@ -13267,4 +13618,110 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         (exp.message.clone(), exp.message_tone)
     }
 
+    fn upgrade_result(version: &str) -> claude_switch::upgrade::CheckResult {
+        claude_switch::upgrade::CheckResult {
+            status: claude_switch::upgrade::UpgradeStatus::Available(claude_switch::upgrade::ReleaseInfo {
+                version: version.to_string(),
+                notes: "Faster provider switching\nSecond note line".to_string(),
+                asset: claude_switch::upgrade::Asset {
+                    platform: claude_switch::upgrade::PLATFORM.to_string(),
+                    name: format!("ClaudeSwitch-v{version}-win-x64.zip"),
+                    size: 2_500_000,
+                    sha256: "a".repeat(64),
+                    url: format!("https://github.com/tiny-andr/claude-switch/releases/download/v{version}/ClaudeSwitch-v{version}-win-x64.zip"),
+                },
+            }),
+            current_version: env!("CARGO_PKG_VERSION"),
+            elapsed_ms: 12,
+        }
+    }
+
+    #[test]
+    fn upgrade_offer_second_click_opt_out_and_per_version_skip_are_reflected_in_ui_and_prefs() {
+        let (mut st, dir) = settings_test_state(1.0);
+        let prefs_path = i18n::prefs_path_for_vault(st.service.vault_path());
+        assert!(st.auto_update_check && st.skipped_update_version.is_none());
+        let initial = st.make_settings_vm();
+        assert!(!initial.update_available && !initial.update_busy && !initial.update_skipped);
+        assert_eq!(initial.update_action_text, t("settings.check_updates"));
+        assert!(initial.auto_update_check);
+
+        // First click result: notes and download size are shown; the primary action is now the
+        // explicit second click, not an automatic download.
+        st.update_result = Some(upgrade_result("1.2.0"));
+        let offered = st.make_settings_vm();
+        assert!(offered.update_available && !offered.update_busy && !offered.update_skipped);
+        assert_eq!(offered.update_action_text, t("settings.update.install"));
+        assert!(offered.update_text.contains("v1.2.0") && offered.update_text.contains("2.4") && offered.update_text.contains("Faster provider switching"), "{}", offered.update_text);
+        let g = settings_layout(st.client_w, st.client_h, st.proxy.enabled);
+        assert!(g.auto_update_check.w > 0.0 && g.skip_update.w > 0.0);
+        assert_eq!(g.hit_with_upgrade_state(g.auto_update_check.cx(), g.auto_update_check.cy(), false, st.proxy.enabled, false, true, true), Some(Hit::SettingsAutoUpdate));
+        assert_eq!(g.hit_with_upgrade_state(g.skip_update.cx(), g.skip_update.cy(), false, st.proxy.enabled, false, true, true), Some(Hit::SettingsSkip));
+        assert_eq!(g.hit_with_upgrade_state(g.skip_update.cx(), g.skip_update.cy(), false, st.proxy.enabled, false, true, false), None, "hidden skip link is not interactive");
+        assert!(st.settings_focusable().contains(&SETTINGS_FOCUS_SKIP_UPDATE));
+        assert_eq!(st.auto_update_check, true, "merely displaying an available update never downloads or opts out");
+
+        // Launch-check opt-out is persisted immediately and leaves the manual action available.
+        st.toggle_auto_update_check();
+        assert!(!st.auto_update_check && !st.make_settings_vm().auto_update_check);
+        let saved = i18n::UiPrefs::load(&prefs_path);
+        assert!(!saved.auto_update_check && saved.skipped_update_version.is_none());
+        assert!(!st.update_check_allowed(false), "launch check must not start while opted out");
+        assert!(st.update_check_allowed(true), "manual checks remain allowed while launch checks are off");
+        assert!(st.update_result.is_some(), "toggling the opt-out does not discard an already offered version");
+        st.toggle_auto_update_check();
+        assert!(st.auto_update_check && st.update_check_allowed(false));
+        assert!(i18n::UiPrefs::load(&prefs_path).auto_update_check);
+
+        // Skip is stored by exact normalized version; it dismisses the offer and unlocks manual checks.
+        st.toggle_skip_update_version();
+        let skipped_vm = st.make_settings_vm();
+        assert_eq!(st.skipped_update_version.as_deref(), Some("1.2.0"));
+        assert!(!skipped_vm.update_available && st.update_result.is_none());
+        assert_eq!(skipped_vm.update_action_text, t("settings.check_updates"));
+        assert!(skipped_vm.update_text.contains("v1.2.0"), "{}", skipped_vm.update_text);
+        assert!(!st.settings_focusable().contains(&SETTINGS_FOCUS_SKIP_UPDATE));
+        assert_eq!(i18n::UiPrefs::load(&prefs_path).skipped_update_version.as_deref(), Some("1.2.0"));
+
+        // The proactive check suppresses exactly the skipped version, without a toast.
+        st.toast = None;
+        st.finish_update_check(upgrade_result("1.2.0"), false);
+        assert!(st.update_result.is_none() && st.toast.is_none());
+        assert_eq!(st.update_notice.as_ref().map(|(_, tone)| *tone), Some(Tone::Neutral));
+        // A newer version is offered normally with the one-time launch toast.
+        st.finish_update_check(upgrade_result("1.3.0"), false);
+        assert_eq!(st.update_result.as_ref().and_then(|r| r.available()).map(|i| i.version.as_str()), Some("1.3.0"));
+        assert!(st.toast.is_some(), "new non-skipped version produces the launch notification");
+        assert!(!st.make_settings_vm().update_skipped);
+
+        // Manual check still offers the skipped version and lets the user undo the skip.
+        st.finish_update_check(upgrade_result("1.2.0"), true);
+        let manual = st.make_settings_vm();
+        assert!(manual.update_available && manual.update_skipped);
+        assert!(st.settings_focusable().contains(&SETTINGS_FOCUS_SKIP_UPDATE));
+        assert_eq!(manual.update_action_text, t("settings.update.install"), "second click remains available for a manually requested skipped version");
+        st.toggle_skip_update_version();
+        assert!(st.skipped_update_version.is_none() && st.update_result.is_some());
+        assert!(i18n::UiPrefs::load(&prefs_path).skipped_update_version.is_none());
+        assert!(st.make_settings_vm().update_available && !st.make_settings_vm().update_skipped);
+
+        // Background transport failures stay silent; explicit manual failures are visible.
+        let failure = |status| claude_switch::upgrade::CheckResult { status, current_version: env!("CARGO_PKG_VERSION"), elapsed_ms: 1 };
+        let before = st.toast.as_ref().map(|t| t.vm.text.clone());
+        st.finish_update_check(failure(claude_switch::upgrade::UpgradeStatus::Timeout), false);
+        let auto_vm = st.make_settings_vm();
+        assert!(auto_vm.update_text.is_empty() && !auto_vm.update_available && auto_vm.update_action_text == t("settings.check_updates"));
+        assert_eq!(st.toast.as_ref().map(|t| t.vm.text.clone()), before, "background timeout must not toast");
+        st.finish_update_check(failure(claude_switch::upgrade::UpgradeStatus::Timeout), true);
+        assert_eq!(st.make_settings_vm().update_text, t("settings.update.timeout"));
+
+        // A malformed manifest is never presented as an actionable install.
+        let bad = failure(claude_switch::upgrade::UpgradeStatus::InvalidManifest("schema"));
+        st.finish_update_check(bad, true);
+        let bad_vm = st.make_settings_vm();
+        assert!(!bad_vm.update_available && bad_vm.update_action_text == t("settings.check_updates"));
+        assert_eq!(bad_vm.update_text, t("settings.update.invalid"));
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

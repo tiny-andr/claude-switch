@@ -126,6 +126,10 @@ pub enum Hit {
     SettingsProxyHttp,
     SettingsProxyTest,
     SettingsUpdate,
+    /// Footer checkbox controlling proactive upgrade checks at each launch.
+    SettingsAutoUpdate,
+    /// Footer link to skip the offered version (or undo the skip while it is offered manually).
+    SettingsSkip,
     SettingsDone,
     /// Workbench header button immediately to the right of Settings.
     Tools,
@@ -1994,8 +1998,10 @@ pub const SETTINGS_FOCUS_PROXY_USERNAME: usize = 8;
 pub const SETTINGS_FOCUS_PROXY_PASSWORD: usize = 9;
 pub const SETTINGS_FOCUS_PROXY_TEST: usize = 10;
 pub const SETTINGS_FOCUS_UPDATE: usize = 11;
-pub const SETTINGS_FOCUS_DONE: usize = 12;
-pub const SETTINGS_FOCUS_COUNT: usize = 13;
+pub const SETTINGS_FOCUS_AUTO_UPDATE: usize = 12;
+pub const SETTINGS_FOCUS_SKIP_UPDATE: usize = 13;
+pub const SETTINGS_FOCUS_DONE: usize = 14;
+pub const SETTINGS_FOCUS_COUNT: usize = 15;
 
 #[derive(Clone, Debug, Default)]
 pub struct SettingsVm {
@@ -2011,6 +2017,14 @@ pub struct SettingsVm {
     pub update_busy: bool,
     pub update_text: String,
     pub update_tone: Tone,
+    /// Label for the primary upgrade action: check, download & install, or a progress label.
+    pub update_action_text: String,
+    /// A newer release is ready for the second click (download, verify, install).
+    pub update_available: bool,
+    /// Persistent opt-out for the proactive check performed at every launch.
+    pub auto_update_check: bool,
+    /// The currently offered version is already in the user's skip list.
+    pub update_skipped: bool,
     pub focus: Option<usize>,
     /// Focus-visible modality: false after pointer interaction on self-drawn controls, so only
     /// the actual 40×22 switch silhouette is shown; keyboard traversal and native text fields
@@ -2055,6 +2069,10 @@ pub struct SettingsGeometry {
     pub proxy_test_result: Rect,
     pub update_btn: Rect,
     pub update_result: Rect,
+    /// Footer checkbox (box + label): disable/enable checks at launch without hiding manual check.
+    pub auto_update_check: Rect,
+    /// Footer link reserving room for the widest Skip/Offer again label; only interactive when offered.
+    pub skip_update: Rect,
     pub version: Rect,
     pub done_btn: Rect,
 }
@@ -2148,20 +2166,35 @@ pub fn settings_layout(width: f32, height: f32, proxy_enabled: bool) -> Settings
     // Icon/gap/padding here must match the paint call (Refresh 18, gap 8, Medium 14, pad 16).
     let upd_idle = t("settings.check_updates");
     let upd_busy = t("settings.checking_updates");
+    let upd_install = t("settings.update.install");
+    let upd_progress = t("settings.update.downloading").replace("{percent}", "100");
     let upd_w = btn_width(upd_idle, Some(18.0), 16.0, 14.0, 8.0)
         .max(btn_width(upd_busy, Some(18.0), 16.0, 14.0, 8.0))
+        .max(btn_width(upd_install, Some(18.0), 16.0, 14.0, 8.0))
+        .max(btn_width(&upd_progress, Some(18.0), 16.0, 14.0, 8.0))
         .max(148.0);
     let update_btn = Rect::new(inner_x, proxy_card.bottom() + 14.0, upd_w, control::BUTTON);
     let update_result = Rect::new(update_btn.right() + 12.0, update_btn.y - 3.0, (inner_x + inner_w - update_btn.right() - 12.0).max(40.0), update_btn.h + 6.0);
     let footer_y = y + h - 16.0 - control::BUTTON_PRIMARY;
-    let version = Rect::new(inner_x, footer_y, inner_w - 110.0, control::BUTTON_PRIMARY);
+    let version = Rect::new(inner_x, footer_y, 104.0, control::BUTTON_PRIMARY);
     let done_w = btn_width(t("settings.done"), None, 16.0, 14.0, 8.0).max(76.0);
     let done_btn = Rect::new(inner_x + inner_w - done_w, footer_y, done_w, control::BUTTON_PRIMARY);
+    // Upgrade opt-out controls share the footer with the version label and Done button. At
+    // the supported ≥1000px logical width they fit with room to spare; on unusually narrow
+    // forced layouts the checkbox/link are omitted rather than overlapping Done.
+    let footer_control_y = footer_y + (control::BUTTON_PRIMARY - 24.0) / 2.0;
+    let upgrade_extras_fit = inner_w >= 430.0;
+    let auto_update_check = if upgrade_extras_fit {
+        Rect::new(inner_x + 110.0, footer_control_y, 150.0, 24.0)
+    } else { Rect::default() };
+    let skip_update = if upgrade_extras_fit {
+        Rect::new(done_btn.x - 10.0 - 124.0, footer_control_y, 124.0, 24.0)
+    } else { Rect::default() };
     let mut g = SettingsGeometry {
         panel: Rect::new(x, y, w, h), icon, title_y, close_btn, group, rows, language_select, autostart_toggle, tray_toggle, mask_toggle,
         proxy_expanded, proxy_card, proxy_toggle, proxy_socks5_btn, proxy_http_btn, proxy_host_label, proxy_port_label, proxy_host, proxy_port,
         proxy_username_label, proxy_password_label, proxy_username, proxy_password, proxy_test_btn, proxy_test_result,
-        update_btn, update_result, version, done_btn,
+        update_btn, update_result, auto_update_check, skip_update, version, done_btn,
     };
     if !proxy_expanded {
         for r in [
@@ -2189,6 +2222,13 @@ impl SettingsGeometry {
     /// Complete hit test. `tray_enabled` mirrors the autostart switch: when false the
     /// subordinate tray row is greyed out and consumes no pointer input at all.
     pub fn hit_with_state(&self, x: f32, y: f32, update_busy: bool, proxy_enabled: bool, proxy_busy: bool, tray_enabled: bool) -> Option<Hit> {
+        self.hit_with_upgrade_state(x, y, update_busy, proxy_enabled, proxy_busy, tray_enabled, false)
+    }
+
+    /// Live Settings hit test. `skip_visible` is true only while a newer installable release
+    /// is offered; the launch-check preference remains adjustable even during a manual check.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hit_with_upgrade_state(&self, x: f32, y: f32, update_busy: bool, proxy_enabled: bool, proxy_busy: bool, tray_enabled: bool, skip_visible: bool) -> Option<Hit> {
         if !self.panel.contains(x, y) { return None; }
         if self.close_btn.contains(x, y) { return Some(Hit::SettingsClose); }
         if self.language_select.contains(x, y) { return Some(Hit::SettingsLanguage); }
@@ -2203,6 +2243,8 @@ impl SettingsGeometry {
             if self.proxy_http_btn.contains(x, y) { return Some(Hit::SettingsProxyHttp); }
             if self.proxy_test_btn.contains(x, y) && !proxy_busy { return Some(Hit::SettingsProxyTest); }
         }
+        if self.auto_update_check.w > 0.0 && self.auto_update_check.contains(x, y) { return Some(Hit::SettingsAutoUpdate); }
+        if skip_visible && self.skip_update.w > 0.0 && self.skip_update.contains(x, y) { return Some(Hit::SettingsSkip); }
         if self.update_btn.contains(x, y) && !update_busy { return Some(Hit::SettingsUpdate); }
         if self.done_btn.contains(x, y) { return Some(Hit::SettingsDone); }
         None
@@ -2241,6 +2283,8 @@ impl SettingsGeometry {
             SETTINGS_FOCUS_PROXY_PASSWORD => Some(self.proxy_password),
             SETTINGS_FOCUS_PROXY_TEST => Some(self.proxy_test_btn),
             SETTINGS_FOCUS_UPDATE => Some(self.update_btn),
+            SETTINGS_FOCUS_AUTO_UPDATE if self.auto_update_check.w > 0.0 => Some(self.auto_update_check),
+            SETTINGS_FOCUS_SKIP_UPDATE if self.skip_update.w > 0.0 => Some(self.skip_update),
             SETTINGS_FOCUS_DONE => Some(self.done_btn),
             _ => None,
         }

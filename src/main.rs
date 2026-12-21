@@ -12,6 +12,11 @@ use claude_switch::instance;
 
 #[cfg(windows)]
 fn main() {
+    // 自升级维护模式：由已校验的新版 GUI 在旧进程退出前以隐藏参数启动，不走单实例锁，
+    // 不初始化供应商库，只等待旧进程退出、替换两个 exe 并重新启动新版。
+    if let Some(code) = claude_switch::upgrade::run_update_helper_if_requested() {
+        std::process::exit(code);
+    }
     // 语言必须在任何首帧/错误弹窗之前确定（prefs.json → 系统 UI 语言）。
     let _ = i18n::init_default_language();
     // 锁必须覆盖整个 UI 生命周期，且在其他初始化之前获取。

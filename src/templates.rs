@@ -14,7 +14,7 @@
 //! 用于部分支持模板的拉取结果过滤与拉取失败时的一键兜底；运行时不会自动写入模型框。
 //! 该文件中的清单是静态数据；更新时请带来源提交重新生成并审阅 diff。
 
-use crate::model::AuthMode;
+use crate::model::{AuthMode, Provider};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TemplateGroup {
@@ -1809,6 +1809,40 @@ pub fn is_known_messages_model(template: &ProviderTemplate, model_id: &str) -> b
     template.fallback_models.iter().any(|m| *m == id)
 }
 
+/// Bundled offline fallback generated from the public models.dev catalog for the same 45
+/// template providers (`{provider_id: {model_id: limit.context}}`). It is consulted only when
+/// the vendor's own model-list response did not supply a verified value. Providers are matched
+/// by normalized Base URL first; unrelated/custom providers fall back to an unambiguous global
+/// model-ID match. Provider-specific values always win over this snapshot.
+pub fn bundled_context_window(provider: &Provider, model: &str) -> Option<u64> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static CATALOG: OnceLock<HashMap<String, HashMap<String, u64>>> = OnceLock::new();
+    let catalog = CATALOG.get_or_init(|| {
+        serde_json::from_str(include_str!("../resources/model_context.json")).unwrap_or_default()
+    });
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    if let Some(template) = all().iter().find(|t| t.base_url.eq_ignore_ascii_case(&provider.base_url)) {
+        // A recognized provider is answered strictly from its own snapshot entry. A model
+        // missing there must not borrow another provider's value via the global fallback.
+        return catalog.get(template.id).and_then(|models| models.get(model)).copied();
+    }
+    let mut agreed: Option<u64> = None;
+    for models in catalog.values() {
+        if let Some(&tokens) = models.get(model) {
+            match agreed {
+                None => agreed = Some(tokens),
+                Some(previous) if previous != tokens => return None,
+                _ => {}
+            }
+        }
+    }
+    agreed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2016,5 +2050,52 @@ mod tests {
             (zai.fallback_models.len(), zai.support),
             (24, ModelSupport::Partial)
         );
+    }
+
+    #[test]
+    fn bundled_context_windows_are_provider_scoped_and_never_guess_ambiguous_ids() {
+        let provider = |base_url: &str| Provider {
+            id: 1,
+            name: "test".into(),
+            base_url: base_url.into(),
+            models_url: None,
+            auth: AuthMode::Bearer,
+            api_key: "test-not-real".into(),
+            models: vec!["deepseek-v4.1-flash".into(), "deepseek-v4.1-flash-1214".into(), "claude-opus-4-5".into()],
+            model_context_windows: Default::default(),
+        };
+        // The exact observed VM endpoint: OpenCode Go's own snapshot entry.
+        let go = find("opencode-go").unwrap();
+        let go_provider = provider(go.base_url);
+        assert_eq!(bundled_context_window(&go_provider, "deepseek-v4.1-flash"), Some(1_000_000));
+        // An OpenCode-only model must not leak into a different template provider.
+        let alibaba = find("alibaba").unwrap();
+        assert_eq!(bundled_context_window(&provider(alibaba.base_url), "claude-opus-4-5"), None);
+        assert_eq!(bundled_context_window(&provider(alibaba.base_url), "deepseek-v4.1-flash-1214"), Some(1_000_000));
+        // Custom/unlisted gateway: globally unambiguous IDs work even when their value differs from another provider's entry for a different model.
+        let custom = provider("https://gateway.example.test/anthropic");
+        assert_eq!(bundled_context_window(&custom, "deepseek-v4.1-flash-1214"), Some(1_000_000));
+        // "deepseek-v4.1-flash" has conflicting provider-reported values (1M vs 1,048,576) in the snapshot; without a matching Base URL it must not guess.
+        assert_eq!(bundled_context_window(&custom, "deepseek-v4.1-flash"), None);
+        assert_eq!(bundled_context_window(&provider(alibaba.base_url), "not-a-real-model"), None);
+        assert_eq!(bundled_context_window(&go_provider, ""), None);
+    }
+
+    #[test]
+    fn bundled_context_snapshot_has_only_valid_template_providers_and_values() {
+        use std::collections::HashMap;
+        let catalog: HashMap<String, HashMap<String, u64>> = serde_json::from_str(include_str!("../resources/model_context.json")).unwrap();
+        assert_eq!(catalog.len(), TEMPLATES.len());
+        let mut total = 0usize;
+        for (id, models) in &catalog {
+            assert!(TEMPLATES.iter().any(|t| t.id == id), "unknown provider {id}");
+            assert!(!models.is_empty());
+            for (model, &tokens) in models {
+                assert!(!model.is_empty() && !model.chars().any(char::is_control));
+                assert!(crate::model::valid_context_window(tokens), "{id}/{model}: {tokens}");
+                total += 1;
+            }
+        }
+        assert!(total > 1500, "unexpectedly small bundled snapshot: {total}");
     }
 }

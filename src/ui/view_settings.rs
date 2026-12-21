@@ -154,19 +154,21 @@ pub fn paint_settings_surface_with_fx(c: &mut Canvas, vm: &SettingsVm, g: &Setti
 
     paint_proxy_card(c, vm, g, group_bg, fx.proxy);
 
-    // Updates: one button, result immediately to its right.
+    // Updates: first click checks and shows notes/size; when a verified-manifest release is
+    // offered the same button becomes the explicit second click (Download & install).
     let ub = g.update_btn;
     let ust = BtnState::under(SURFACE).disabled(vm.update_busy).hover(vm.hover == Some(Hit::SettingsUpdate)).pressed(vm.pressed == Some(Hit::SettingsUpdate)).focused(focus == Some(SETTINGS_FOCUS_UPDATE));
     if vm.update_busy {
         draw_button(c, ub, ButtonStyle::Outline, None, "", 14.0, 18.0, 8.0, 16.0, 13.0, &ust);
-        let label = t("settings.checking_updates");
+        let label = &vm.update_action_text;
         let f = body(14.0, Weight::Medium);
         let tw = c.text_width(label, f);
         let start = ub.x + ((ub.w - 18.0 - 8.0 - tw) / 2.0).max(15.0);
         icons::draw_spinner(c, Rect::new(start, ub.cy() - 8.0, 16.0, 16.0), ACCENT, 1.8, vm.spin_angle);
         c.text(label, Rect::new(start + 18.0 + 8.0, ub.y, tw + 4.0, ub.h), f, FG2, HAlign::Left, VAlign::Middle);
     } else {
-        draw_button(c, ub, ButtonStyle::Outline, Some(Icon::Refresh), t("settings.check_updates"), 14.0, 18.0, 8.0, 16.0, 13.0, &ust);
+        let icon = if vm.update_available { Icon::Check } else { Icon::Refresh };
+        draw_button(c, ub, ButtonStyle::Outline, Some(icon), &vm.update_action_text, 14.0, 18.0, 8.0, 16.0, 13.0, &ust);
     }
     if !vm.update_text.is_empty() && g.update_result.w > 20.0 {
         let col = if vm.update_busy { Tone::Info.text() } else { vm.update_tone.text() };
@@ -180,6 +182,38 @@ pub fn paint_settings_surface_with_fx(c: &mut Canvas, vm: &SettingsVm, g: &Setti
 
     let version = tf("settings.version", &[("version", env!("CARGO_PKG_VERSION"))]);
     c.text(&version, g.version, body(12.0, Weight::Regular), MUTED, HAlign::Left, VAlign::Middle);
+
+    // Launch-check opt-out: a real checkbox next to the version, independent of the manual
+    // Check button. Clicking it never starts or suppresses an explicit manual check.
+    if g.auto_update_check.w > 0.0 {
+        let r = g.auto_update_check;
+        let box_r = Rect::new(r.x, r.y + (r.h - 16.0) / 2.0, 16.0, 16.0);
+        let hover = vm.hover == Some(Hit::SettingsAutoUpdate);
+        let pressed = vm.pressed == Some(Hit::SettingsAutoUpdate);
+        let focused = focus == Some(SETTINGS_FOCUS_AUTO_UPDATE);
+        if vm.auto_update_check {
+            let fill = if pressed { ACCENT_ACTIVE } else if hover { ACCENT_HOVER } else { ACCENT };
+            c.fill_round_rect(box_r, 4.0, fill);
+            icons::draw(c, Icon::Check, box_r.inset(2.0, 2.0), SURFACE, 2.0);
+        } else {
+            c.fill_round_rect(box_r, 4.0, if hover { SURFACE_WARM } else { SURFACE });
+            c.stroke_round_rect(box_r, 4.0, if hover { mix(FG, BORDER, 55) } else { BORDER }, 1.0);
+        }
+        if focused { draw_focus_ring(c, box_r.inset(-2.0, -2.0), 6.0, argb(150, ACCENT)); }
+        let label_col = if hover || pressed { FG } else { FG2 };
+        c.text_ellipsis(t("settings.update.auto_check"), Rect::new(r.x + 22.0, r.y, r.w - 22.0, r.h), body(12.0, Weight::Medium), label_col, HAlign::Left, VAlign::Middle);
+    }
+    if vm.update_available && g.skip_update.w > 0.0 {
+        let r = g.skip_update;
+        let hover = vm.hover == Some(Hit::SettingsSkip);
+        let pressed = vm.pressed == Some(Hit::SettingsSkip);
+        let focused = focus == Some(SETTINGS_FOCUS_SKIP_UPDATE);
+        let label = if vm.update_skipped { t("settings.update.unskip") } else { t("settings.update.skip") };
+        let col = if pressed { ACCENT_ACTIVE } else if hover { ACCENT_HOVER } else { ACCENT };
+        c.text_ellipsis(label, r, body(12.0, Weight::Medium), col, HAlign::Right, VAlign::Middle);
+        if focused { draw_focus_ring(c, r, 8.0, argb(140, ACCENT)); }
+    }
+
     let dst = BtnState::under(SURFACE).hover(vm.hover == Some(Hit::SettingsDone)).pressed(vm.pressed == Some(Hit::SettingsDone)).focused(focus == Some(SETTINGS_FOCUS_DONE));
     draw_button(c, g.done_btn, ButtonStyle::Primary, None, t("settings.done"), 14.0, 18.0, 8.0, 16.0, 16.0, &dst);
 }

@@ -62,6 +62,7 @@ printf '%s\n' "$MY_KEY" | ClaudeSwitchCli add --name Work --base-url https://api
 ```
 
 - `already_active:true` 时 `changed_fields` 为空、`next_action` 为 `none`、`key_trust` 为 `not_attempted`，重复调用是幂等成功。
+- 所选模型有已保存的供应商上下文元数据，或内嵌 models.dev 快照能按供应商/无歧义模型 ID 确定窗口时，`apply` 还会写入 `env.CLAUDE_CODE_MAX_CONTEXT_TOKENS`（纯十进制字符串），`changed_fields` 相应包含该键。两边都查不到时不猜；如果上次 apply 写入的值仍原样留在配置中，会连同切换记录一起清除，此删除出现在 `changed_fields` 中且 `undo` 可恢复。用户手改或自行设置的值不算本工具所有，不会清除。`undo` 对新增的该键直接删除。GUI 拉取模型列表时识别 `limit.context`、`context_window` 等整数上限并随供应商保存；输出上限字段不被采信。
 - 应用成功写入 Claude `settings.json` 后，会 best-effort 把本次写入 Key 的最后 20 个字符加入 Claude Code 信任文件 `~/.claude.json`（`$CLAUDE_CONFIG_DIR/.claude.json` 非空时优先，Windows 为 `%USERPROFILE%\.claude.json`）的 `customApiKeyResponses.approved` 并从 `rejected` 移除，只改该字段、保留其余内容，避免下次启动 Claude Code 再次询问是否信任该 Key。`key_trust` 报告结果：`approved` / `already_approved` / `skipped_short_key`（Key 少于 20 字符）/ `failed`（文件缺失且无法创建、只读或格式异常，只在日志记脱敏告警）；失败不影响退出码、切换结果或撤销，`undo` 也不改动该信任文件。
 
 ```json
@@ -206,6 +207,7 @@ ClaudeSwitchCli.exe tools status claude-code           # 人读短输出（英�
 ```
 
   - `models_url` 仅在已设置时出现；`default_model` 为 `models` 中的默认模型（第一个）。
+  - `model_context_windows` 仅在 GUI 从供应商模型列表取得并保存了至少一个有效窗口时出现，是 `{模型ID: 整数 token 数}` 对象；旧导出文件没有此字段仍可导入。导入时每个键必须是该供应商 `models` 中的模型，值必须是 1000–100000000 的整数，否则整笔按 `INVALID_JSON` 拒绝；元数据只随供应商库和导出文件流动，不写进 Claude 配置或日志，也不改变 `providers`/`export`/`import` 的顶层 JSON 形状。
   - 不包含内部 `id`、`history`、`pending`、settings 或任何 Claude 配置内容。
   - 输出文件含明文 API Key / Token，这是导出功能的目的；请妥善保管，不要提交到版本库或发给不可信的人。
   - Unix（含 Linux）上文件权限固定为 `0600`；写入使用同目录临时文件 + 原子重命名。

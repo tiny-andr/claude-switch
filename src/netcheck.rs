@@ -16,7 +16,7 @@
 //! - 阻塞传输调用放在工作线程里；调用线程以 ≤250ms 的粒度轮询取消与总 deadline。
 //! - 响应体最多读取 1 MiB（超出返回 ProtocolError）。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 #[cfg(windows)]
 use std::ffi::c_void;
 use std::io::Read as _;
@@ -116,6 +116,8 @@ pub struct ModelListResult {
     pub summary: String,
     /// 按服务端返回顺序去重后的模型 ID；仅在 Success 时非空。
     pub models: Vec<String>,
+    /// Context windows returned by the vendor for models in `models` (validated token counts).
+    pub context_windows: BTreeMap<String, u64>,
 }
 
 pub fn check_key(provider: &Provider, model: &str, cancel: &AtomicBool) -> KeyCheckResult {
@@ -353,6 +355,7 @@ fn models_text_result(
         elapsed_ms: ms,
         summary,
         models: Vec::new(),
+        context_windows: BTreeMap::new(),
     }
 }
 
@@ -373,6 +376,7 @@ fn fetch_models_worker(
     route: Option<&ProxyRoute>,
 ) -> ModelListResult {
     let mut models: Vec<String> = Vec::new();
+    let mut context_windows: BTreeMap<String, u64> = BTreeMap::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut seen_cursors: HashSet<String> = HashSet::new();
     let mut cursor: Option<String> = None;
@@ -463,6 +467,11 @@ fn fetch_models_worker(
             }
         };
         pages += 1;
+        for (id, tokens) in page.context_windows {
+            if seen.contains(&id) {
+                context_windows.insert(id, tokens);
+            }
+        }
         for id in page.models {
             if seen.insert(id.clone()) {
                 if models.len() >= MAX_MODELS {
@@ -492,6 +501,7 @@ fn fetch_models_worker(
                     elapsed_ms: ms,
                     summary: format!("接口调用成功，但未返回任何模型（HTTP 200，{ms} ms）"),
                     models,
+                    context_windows: BTreeMap::new(),
                 };
             }
             return ModelListResult {
@@ -503,6 +513,7 @@ fn fetch_models_worker(
                     models.len()
                 ),
                 models,
+                context_windows,
             };
         }
 
@@ -611,8 +622,53 @@ fn models_http_result(status: u16, started: Instant, custom_openai: bool) -> Mod
 
 struct ModelsPage {
     models: Vec<String>,
+    context_windows: BTreeMap<String, u64>,
     has_more: bool,
     last_id: Option<String>,
+}
+
+fn context_tokens_value(value: &serde_json::Value) -> Option<u64> {
+    let tokens = match value {
+        serde_json::Value::Number(number) => number.as_u64()?,
+        serde_json::Value::String(text) => {
+            let text = text.trim();
+            if text.is_empty() || text.len() > 12 || !text.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            text.parse::<u64>().ok()?
+        }
+        _ => return None,
+    };
+    crate::model::valid_context_window(tokens).then_some(tokens)
+}
+
+/// Reviewed vendor extensions that describe the model's input/context window. Deliberately
+/// excludes `max_tokens`/`max_output_tokens`, which are output limits. Missing, malformed or
+/// implausible values are ignored per field, and absence is normal (many gateways only send id).
+fn extract_context_window(item: &serde_json::Value) -> Option<u64> {
+    const FIELDS: [&str; 10] = [
+        "context_window",
+        "contextWindow",
+        "context_length",
+        "contextLength",
+        "max_context_tokens",
+        "max_context_length",
+        "max_input_tokens",
+        "input_token_limit",
+        "max_model_len",
+        "context_size",
+    ];
+    for key in FIELDS {
+        if let Some(value) = item.get(key).and_then(context_tokens_value) {
+            return Some(value);
+        }
+    }
+    for (object, key) in [("limit", "context"), ("top_provider", "context_length")] {
+        if let Some(value) = item.get(object).and_then(|v| v.get(key)).and_then(context_tokens_value) {
+            return Some(value);
+        }
+    }
+    None
 }
 
 /// 解析一页模型列表。只接受顶层 `data` 数组（Anthropic / OpenAI 兼容形状），
@@ -625,6 +681,7 @@ fn parse_models_page(body: &[u8]) -> Result<ModelsPage, &'static str> {
     let items = data.as_array().ok_or("模型列表响应的 data 不是数组")?;
 
     let mut models = Vec::new();
+    let mut context_windows = BTreeMap::new();
     for item in items {
         let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
             continue;
@@ -634,6 +691,9 @@ fn parse_models_page(body: &[u8]) -> Result<ModelsPage, &'static str> {
             continue;
         }
         models.push(id.to_string());
+        if let Some(tokens) = extract_context_window(item) {
+            context_windows.entry(id.to_string()).or_insert(tokens);
+        }
     }
     if !items.is_empty() && models.is_empty() {
         return Err("模型列表中没有有效的模型 ID");
@@ -651,6 +711,7 @@ fn parse_models_page(body: &[u8]) -> Result<ModelsPage, &'static str> {
         .map(str::to_string);
     Ok(ModelsPage {
         models,
+        context_windows,
         has_more,
         last_id,
     })
@@ -1588,6 +1649,7 @@ mod tests {
             auth,
             api_key: TEST_KEY.into(),
             models: vec!["claude-test".into()],
+            model_context_windows: Default::default(),
         }
     }
 
@@ -2650,5 +2712,36 @@ mod tests {
             percent_encode_query_value("aZ09-._~ /+?%候选"),
             "aZ09-._~%20%2F%2B%3F%25%E5%80%99%E9%80%89"
         );
+    }
+
+    #[test]
+    fn models_page_extracts_only_verified_integer_context_limits() {
+        let body = serde_json::json!({"data": [
+            {"id": "vendor-nested", "limit": {"context": 1000000}, "type": "model"},
+            {"id": "vendor-window-string", "context_window": " 262144 "},
+            {"id": "vendor-camel", "contextWindow": 131072},
+            {"id": "vendor-openrouter", "top_provider": {"context_length": 65536}},
+            {"id": "output-only", "max_tokens": 8192, "max_output_tokens": 4096},
+            {"id": "bad-string", "context_window": "1m"},
+            {"id": "bad-negative", "context_window": -5},
+            {"id": "bad-small", "context_window": 999},
+            {"id": "bad-huge", "context_window": 100000001},
+            {"id": "bad-float", "context_window": 131072.5},
+            {"id": "real-opencode-shape", "type": "model", "display_name": "DeepSeek", "created_at": "2026-01-01"}
+        ]});
+        let page = parse_models_page(body.to_string().as_bytes()).unwrap();
+        assert_eq!(page.models.len(), 11);
+        assert_eq!(page.context_windows.len(), 4);
+        assert_eq!(page.context_windows["vendor-nested"], 1_000_000);
+        assert_eq!(page.context_windows["vendor-window-string"], 262_144);
+        assert_eq!(page.context_windows["vendor-camel"], 131_072);
+        assert_eq!(page.context_windows["vendor-openrouter"], 65_536);
+        for absent in ["output-only", "bad-string", "bad-negative", "bad-small", "bad-huge", "bad-float", "real-opencode-shape"] {
+            assert!(!page.context_windows.contains_key(absent), "{absent}");
+        }
+        assert_eq!(context_tokens_value(&serde_json::json!(1000)), Some(1000));
+        assert_eq!(context_tokens_value(&serde_json::json!("100000000")), Some(100_000_000));
+        assert_eq!(context_tokens_value(&serde_json::json!("+1000")), None);
+        assert_eq!(context_tokens_value(&serde_json::json!(null)), None);
     }
 }

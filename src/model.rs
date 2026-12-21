@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -15,8 +15,16 @@ pub const OPTIONAL_MODEL_SLOTS: [&str; 4] = [
     "ANTHROPIC_DEFAULT_HAIKU_MODEL",
     "CLAUDE_CODE_SUBAGENT_MODEL",
 ];
+pub const MAX_CONTEXT_TOKENS_KEY: &str = "CLAUDE_CODE_MAX_CONTEXT_TOKENS";
+pub const MIN_CONTEXT_WINDOW_TOKENS: u64 = 1_000;
+pub const MAX_CONTEXT_WINDOW_TOKENS: u64 = 100_000_000;
 pub const MAX_HISTORY: usize = 20;
 pub const DATA_VERSION: u32 = 1;
+
+/// Context-window values come from remote model catalogs. Only accept plausible whole token counts.
+pub fn valid_context_window(value: u64) -> bool {
+    (MIN_CONTEXT_WINDOW_TOKENS..=MAX_CONTEXT_WINDOW_TOKENS).contains(&value)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,6 +70,11 @@ pub struct Provider {
     pub auth: AuthMode,
     pub api_key: String,
     pub models: Vec<String>,
+    /// Verified context window per model ID, captured when the provider's model list is fetched.
+    /// Older vaults deserialize with an empty map; optional bundled catalog data is consulted
+    /// separately at apply time when this map has no entry.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_context_windows: BTreeMap<String, u64>,
 }
 
 impl Provider {
@@ -104,6 +117,7 @@ impl PartialEq for Provider {
         && self.auth == other.auth
         && self.api_key == other.api_key
         && self.models == other.models
+        && self.model_context_windows == other.model_context_windows
     }
 }
 
@@ -336,7 +350,21 @@ pub fn validate_provider_draft(draft: &ProviderDraft) -> Result<Provider, String
         auth: draft.auth,
         api_key,
         models,
+        model_context_windows: BTreeMap::new(),
     })
+}
+
+/// Validate fetched context-window metadata against the provider's final model list.
+pub fn validate_context_windows(
+    models: &[String],
+    windows: &BTreeMap<String, u64>,
+) -> Result<(), String> {
+    for (model, &tokens) in windows {
+        if !models.iter().any(|candidate| candidate == model) || !valid_context_window(tokens) {
+            return Err("模型上下文窗口元数据无效".to_string());
+        }
+    }
+    Ok(())
 }
 
 /// 校验并应用默认模型：默认模型必须已存在于规范化后的模型列表（首个元素即默认模型），
@@ -476,12 +504,37 @@ impl AppData {
     pub fn update_provider(&mut self, id: u64, draft: ProviderDraft) -> Result<(), String> {
         let mut provider = validate_provider_draft(&draft)?;
         provider.id = id;
-        let slot = self
+        let previous = self
+            .providers
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| "找不到要修改的供应商".to_string())?;
+        // A plain CLI edit keeps verified metadata for models that are still listed.
+        provider.model_context_windows = previous
+            .model_context_windows
+            .iter()
+            .filter(|(model, _)| provider.models.iter().any(|candidate| candidate == *model))
+            .map(|(model, &tokens)| (model.clone(), tokens))
+            .collect();
+        let slot = self.providers.iter_mut().find(|p| p.id == id).expect("provider exists");
+        *slot = provider;
+        Ok(())
+    }
+
+    /// Replace the verified context-window map after a GUI fetch. Validation happens before
+    /// the caller persists the cloned vault.
+    pub fn set_provider_context_windows(
+        &mut self,
+        id: u64,
+        windows: BTreeMap<String, u64>,
+    ) -> Result<(), String> {
+        let provider = self
             .providers
             .iter_mut()
             .find(|p| p.id == id)
             .ok_or_else(|| "找不到要修改的供应商".to_string())?;
-        *slot = provider;
+        validate_context_windows(&provider.models, &windows)?;
+        provider.model_context_windows = windows;
         Ok(())
     }
 
@@ -550,6 +603,9 @@ impl AppData {
             {
                 return Err("本地数据损坏：供应商字段未规范化".to_string());
             }
+            validate_context_windows(&provider.models, &provider.model_context_windows).map_err(|e| {
+                format!("本地数据损坏：{e}")
+            })?;
         }
         for record in &self.history {
             validate_record(record)?;
