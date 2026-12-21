@@ -2440,7 +2440,8 @@ pub struct ExportVm {
 
 #[derive(Clone, Debug, Default)]
 pub struct ExportGeometry {
-    /// Two equal segments in the header, right-aligned above the status pill.
+    /// Two equal segments right-aligned in the header, centred on the icon tile. The outcome
+    /// pill is not part of this header cluster; it sits on the action bar (`ToolsGeometry::status_pill`).
     pub mode_track: Rect,
     pub mode_export_btn: Rect,
     pub mode_import_btn: Rect,
@@ -3053,18 +3054,13 @@ pub fn tools_layout(width: f32, height: f32, vm: &ToolsVm) -> ToolsGeometry {
         g.tile = Rect::new(cx, card_y + 24.0, 48.0, 48.0);
         g.name_y = card_y + 22.0;
         g.tagline_y = card_y + 48.0;
-        let pill_label = &exp.summary;
-        let pill_w = tools_button_width(pill_label, None, 12.0, 12.5, 0.0, 66.0)
-            .max(est_width(pill_label, 12.5).ceil() + 26.0);
-        // Header controls stack at the right: a recessed two-segment mode switch above the
-        // tinted status pill. Both right-align to the card; the wider of the two bounds the
-        // title/tagline lane, which stays over 400px at the minimum supported window.
+        // The recessed two-segment mode switch is the header's only right-hand control. With
+        // no pill stacked beneath it any more it centres on the icon tile, and its left edge
+        // alone bounds the title/tagline lane (still over 400px at the smallest window).
         let seg_text = est_width(t("export.mode.export"), 13.0).max(est_width(t("export.mode.import"), 13.0)).ceil();
         let seg_w = (seg_text + 32.0).max(62.0);
         let track_w = seg_w * 2.0;
-        let cluster_top = g.tile.cy() - 30.0;
-        let mode_track = Rect::new(card_x + card_w - 24.0 - track_w, cluster_top, track_w, 30.0);
-        g.status_pill = Rect::new(card_x + card_w - 24.0 - pill_w, cluster_top + 36.0, pill_w, 24.0);
+        let mode_track = Rect::new(card_x + card_w - 24.0 - track_w, g.tile.cy() - 15.0, track_w, 30.0);
         g.divider_y = card_y + 96.0;
         g.card.h = (y + h - 20.0 - g.card.y).max(120.0);
 
@@ -3107,7 +3103,17 @@ pub fn tools_layout(width: f32, height: f32, vm: &ToolsVm) -> ToolsGeometry {
             .into_iter()
             .map(|key| tools_button_width(t(key), None, 18.0, 14.0, 8.0, 112.0))
             .fold(0.0f32, f32::max);
-        eg.submit_btn = Some(Rect::new(card_x + card_w - 24.0 - widest, action_y, widest, footer_h));
+        let submit = Rect::new(card_x + card_w - 24.0 - widest, action_y, widest, footer_h);
+        eg.submit_btn = Some(submit);
+        // The outcome pill lives on the bottom action bar, tucked just left of the primary
+        // button and vertically centred on it. It keeps its measured width (padding included);
+        // only a copy longer than the whole free lane would be capped and ellipsized.
+        let pill_label = &exp.summary;
+        let pill_w = tools_button_width(pill_label, None, 12.0, 12.5, 0.0, 66.0)
+            .max(est_width(pill_label, 12.5).ceil() + 26.0);
+        let pill_right = submit.x - space::S12;
+        let pill_w = pill_w.min((pill_right - cx).max(40.0));
+        g.status_pill = Rect::new(pill_right - pill_w, action_y + (footer_h - 24.0) / 2.0, pill_w, 24.0);
         g.export = Some(eg);
         return g;
     }

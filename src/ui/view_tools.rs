@@ -461,10 +461,10 @@ fn paint_transfer_mode_button(c: &mut Canvas, r: Rect, label: &str, selected: bo
     }
 }
 
-/// Model-config transfer workspace (export and import share one form): header with mode
-/// switch and status pill, two quiet fields (path + optional ZIP password), one contextual
-/// guidance/result lane, and a single bottom action. Native EDIT children render the field
-/// text; it is never copied into the paint snapshot.
+/// Model-config transfer workspace (export and import share one form): header with the mode
+/// switch, two quiet fields (path + optional ZIP password), one contextual guidance/result
+/// lane, and a bottom action bar carrying the outcome pill just left of the primary button.
+/// Native EDIT children render the field text; it is never copied into the paint snapshot.
 fn paint_export(c: &mut Canvas, vm: &ToolsVm, g: &ToolsGeometry, eg: &ExportGeometry, exp: &ExportVm) {
     let card = g.card;
     let enabled = !exp.busy;
@@ -473,7 +473,7 @@ fn paint_export(c: &mut Canvas, vm: &ToolsVm, g: &ToolsGeometry, eg: &ExportGeom
     c.fill_round_rect(g.tile, 14.0, mix(SURFACE_WARM, SURFACE, 165));
     icons::draw(c, if importing { Icon::Import } else { Icon::Export }, Rect::new(g.tile.cx() - 12.0, g.tile.cy() - 12.0, 24.0, 24.0), ACCENT, 1.8);
 
-    // Export | Import switch in one recessed track; right-aligned above the status pill.
+    // Export | Import switch in one recessed track; the header's only right-hand control.
     let track = eg.mode_track;
     c.fill_round_rect(track, 10.0, if enabled { mix(SURFACE_WARM, SURFACE, 122) } else { mix(SURFACE_WARM, SURFACE, 70) });
     for (hit, rect, key, selected) in [
@@ -492,24 +492,12 @@ fn paint_export(c: &mut Canvas, vm: &ToolsVm, g: &ToolsGeometry, eg: &ExportGeom
         );
     }
 
-    let pill = g.status_pill;
-    let (pill_bg, pill_border, pill_fg) = match exp.summary_tone {
-        Tone::Success => (CURRENT_PILL_BG, CURRENT_PILL_BORDER, CURRENT_TEXT),
-        Tone::Warning => (mix(WARN, SURFACE, 30), mix(WARN, SURFACE, 80), WARN_TEXT),
-        Tone::Error => (mix(DANGER, SURFACE, 24), mix(DANGER, SURFACE, 80), DANGER_TEXT),
-        Tone::Info => (mix(SURFACE_WARM, SURFACE, 150), BORDER_SOFT, INFO_TEXT),
-        Tone::Neutral => (mix(SURFACE_WARM, SURFACE, 150), BORDER_SOFT, FG2),
-    };
-    c.fill_round_rect(pill, pill.h / 2.0, pill_bg);
-    c.stroke_round_rect(pill, pill.h / 2.0, pill_border, 1.0);
-    c.text_ellipsis(&exp.summary, pill, body(12.5, Weight::Medium), pill_fg, HAlign::Center, VAlign::Middle);
-
     let active_tool = vm.active_tool();
     let name = active_tool.map(|t| t.name.as_str()).unwrap_or("");
     let tagline = active_tool.map(|t| t.tagline.as_str()).unwrap_or("");
-    // The right-hand cluster is stacked; the wider element (mode switch or a long
-    // status pill) bounds the title/tagline lane.
-    let controls_left = eg.mode_track.x.min(g.status_pill.x);
+    // Only the mode switch occupies the header's right side, so its left edge bounds the
+    // title/tagline lane. The outcome pill sits on the action bar below and never narrows it.
+    let controls_left = eg.mode_track.x;
     let name_w = (controls_left - 12.0 - (g.tile.right() + 14.0)).max(80.0);
     c.text_ellipsis(name, Rect::new(g.tile.right() + 14.0, g.name_y, name_w, 24.0), body(17.5, Weight::Semibold), FG, HAlign::Left, VAlign::Middle);
     c.text_ellipsis(tagline, Rect::new(g.tile.right() + 14.0, g.tagline_y, name_w, 19.0), body(12.5, Weight::Regular), MUTED, HAlign::Left, VAlign::Middle);
@@ -550,6 +538,19 @@ fn paint_export(c: &mut Canvas, vm: &ToolsVm, g: &ToolsGeometry, eg: &ExportGeom
     if let Some(sep) = eg.action_sep {
         c.fill_rect(sep, BORDER_SOFT);
     }
+    // Outcome pill sits on the action bar directly left of the primary button (both export and
+    // import share this slot), centred on the button's height so short labels read as one bar.
+    let pill = g.status_pill;
+    let (pill_bg, pill_border, pill_fg) = match exp.summary_tone {
+        Tone::Success => (CURRENT_PILL_BG, CURRENT_PILL_BORDER, CURRENT_TEXT),
+        Tone::Warning => (mix(WARN, SURFACE, 30), mix(WARN, SURFACE, 80), WARN_TEXT),
+        Tone::Error => (mix(DANGER, SURFACE, 24), mix(DANGER, SURFACE, 80), DANGER_TEXT),
+        Tone::Info => (mix(SURFACE_WARM, SURFACE, 150), BORDER_SOFT, INFO_TEXT),
+        Tone::Neutral => (mix(SURFACE_WARM, SURFACE, 150), BORDER_SOFT, FG2),
+    };
+    c.fill_round_rect(pill, pill.h / 2.0, pill_bg);
+    c.stroke_round_rect(pill, pill.h / 2.0, pill_border, 1.0);
+    c.text_ellipsis(&exp.summary, pill, body(12.5, Weight::Medium), pill_fg, HAlign::Center, VAlign::Middle);
     if let Some(r) = eg.submit_btn {
         let armed = !importing && exp.overwrite_armed && exp.can_export;
         let style = if armed { ButtonStyle::Danger } else { ButtonStyle::Primary };
@@ -1298,6 +1299,22 @@ mod tests {
                         assert!(sep.y > eg.message.y && submit.y > sep.y && submit.bottom() <= g.card.bottom() - 8.0 + 0.01);
                         assert!(submit.x >= g.card.x + 24.0 && submit.right() <= g.card.right() - 24.0 + 0.01);
 
+                        // The outcome pill lives on the bottom action bar, directly left of the
+                        // primary button: same row, vertically centred, a real gap before the
+                        // button, inside the card, and absent from the header above the divider.
+                        let pill = g.status_pill;
+                        assert_eq!(pill.h, 24.0);
+                        assert!(pill.y > sep.y && pill.bottom() <= submit.bottom(), "{lang:?} state {state_index}: pill sits on the action bar below the separator");
+                        assert!((pill.cy() - submit.cy()).abs() < 0.01, "{lang:?} state {state_index}: pill is vertically centred on the primary button");
+                        assert!(pill.x >= g.card.x + 24.0 - 0.01, "{lang:?} state {state_index}: pill stays inside the card padding");
+                        assert!(pill.right() + 8.0 <= submit.x, "{lang:?} state {state_index}: pill clears the primary button by a real gap");
+                        assert!(pill.bottom() <= g.card.bottom() - 8.0 + 0.01, "{lang:?} state {state_index}: pill stays inside the card");
+                        assert!(!(pill.y < g.divider_y), "{lang:?} state {state_index}: the header above the divider no longer hosts the pill");
+                        // Purely informational: clicking it hits no control.
+                        if !exp.busy {
+                            assert_eq!(g.hit(pill.cx(), pill.cy(), &vm), None, "{lang:?} state {state_index}: status pill is not a control");
+                        }
+
                         let targets = g.focus_targets(&vm);
                         let hits: Vec<Hit> = targets.iter().map(|(hit, _)| *hit).collect();
                         if exp.busy {
@@ -1336,13 +1353,17 @@ mod tests {
                             assert_eq!(g.hit(submit.cx(), submit.cy(), &vm), None, "{lang:?} state {state_index}: disabled/exporting button is inert");
                         }
                         if !exp.busy {
-                            // Segment geometry: two equal halves in one track above the pill,
-                            // both inside the card and separated from the title lane.
+                            // Segment geometry: two equal halves in one track, the header's only
+                            // right-hand control, vertically centred on the icon tile and clear
+                            // of both the divider below and the title/tagline lane on its left.
                             assert_eq!(eg.mode_track, Rect::new(eg.mode_export_btn.x, eg.mode_export_btn.y, eg.mode_export_btn.w + eg.mode_import_btn.w, eg.mode_export_btn.h));
                             assert_eq!(eg.mode_export_btn.right(), eg.mode_import_btn.x);
                             assert_eq!(eg.mode_export_btn.w, eg.mode_import_btn.w);
                             assert!(eg.mode_track.y >= g.card.y && eg.mode_track.right() <= g.card.right() - 24.0 + 0.01);
-                            assert!(eg.mode_track.bottom() + 4.0 <= g.status_pill.y && g.status_pill.bottom() < g.divider_y, "mode switch stacks above the status pill within the header");
+                            assert!((eg.mode_track.cy() - g.tile.cy()).abs() < 0.01, "mode switch centres on the header tile now that the pill moved to the action bar");
+                            assert!(eg.mode_track.bottom() < g.divider_y, "mode switch stays within the header");
+                            assert!(g.status_pill.y > g.divider_y, "the outcome pill no longer sits beneath the mode switch");
+                            assert!(eg.mode_track.x >= g.tile.right() + 14.0 + 80.0 + 12.0, "mode switch leaves the minimum title lane clear");
                             assert_eq!(g.hit(eg.mode_export_btn.cx(), eg.mode_export_btn.cy(), &vm), Some(Hit::ToolsExportModeExport));
                             assert_eq!(g.hit(eg.mode_import_btn.cx(), eg.mode_import_btn.cy(), &vm), Some(Hit::ToolsExportModeImport));
                             vm.hover = Some(Hit::ToolsExportBrowse);
@@ -1390,8 +1411,9 @@ mod tests {
                         let width = probe.text_width(t(key), body(14.0, Weight::Medium));
                         assert!(width + 36.0 <= submit.w + 0.01, "{lang:?} @{scale} {key}: {width:.1}px + padding exceeds button {:.1}px", submit.w);
                     }
-                    // Header: title, tagline, both mode captions and the long import status pill.
-                    let lane_left = eg.mode_track.x.min(g.status_pill.x);
+                    // Header: title, tagline and both mode captions. The outcome pill moved to
+                    // the action bar, so only the mode switch bounds the header lane.
+                    let lane_left = eg.mode_track.x;
                     let header_w = (lane_left - 12.0 - (g.tile.right() + 14.0)).max(80.0);
                     let title_w = probe.text_width(t("tools.export.name"), body(17.5, Weight::Semibold));
                     let tagline_w = probe.text_width(t("tools.export.tagline"), body(12.5, Weight::Regular));
@@ -1408,8 +1430,14 @@ mod tests {
                     }
                     for exp in &states {
                         let width = probe.text_width(&exp.summary, body(12.5, Weight::Medium));
-                        let pill = tools_layout(1000.0, 720.0, &sample_export_tools(exp.clone())).status_pill;
+                        let g = tools_layout(1000.0, 720.0, &sample_export_tools(exp.clone()));
+                        let pill = g.status_pill;
+                        let submit = g.export.as_ref().unwrap().submit_btn.unwrap();
                         assert!(width + 16.0 <= pill.w + 0.01, "{lang:?} @{scale}: status '{}' {width:.1}px exceeds pill {:.1}px", exp.summary, pill.w);
+                        assert!(pill.y > g.export.as_ref().unwrap().action_sep.unwrap().y && pill.bottom() <= submit.bottom(), "{lang:?} @{scale}: status '{}' sits on the bottom action bar", exp.summary);
+                        assert!(pill.right() + 12.0 <= submit.x + 0.01, "{lang:?} @{scale}: status '{}' leaves room before the primary button", exp.summary);
+                        assert!((pill.cy() - submit.cy()).abs() < 0.01, "{lang:?} @{scale}: status '{}' is centred on the primary button", exp.summary);
+                        assert!(pill.x >= g.card.x + 24.0 - 0.01, "{lang:?} @{scale}: status '{}' stays inside the card", exp.summary);
                     }
                     let browse = eg.browse_btn.expect("browse button");
                     let browse_w = probe.text_width(t("export.action.browse"), body(13.0, Weight::Medium));

@@ -1410,3 +1410,18 @@ hero / editor-hero 深色底上的暖白 surface 透明度一览：
 ### P.4 最终构建与交付状态
 
 - 按用户「下次直接杀」的授权，在确认路径为 `H:\Project\claude-switch\target\release\ClaudeSwitch.exe` 后结束了旧构建实例（PID 29464）；未触碰其他进程。`cargo build --release --locked` **退出码 0**：`target/release/ClaudeSwitch.exe` 2,901,504 字节、2026-12-22 01:02:32，SHA-256 `0C565EDAC06947869EF46D73882AE191A2438609F2C4942A1382B0B358592E64`；`target/release/ClaudeSwitchCli.exe` 2,163,712 字节、2026-12-22 01:02:23，SHA-256 `62AD98A4F636541317BA6743192A08F6A3A065234CD87F6DF5C41A0537674E89`。本轮仍未暂存/提交/推送，`dist/ClaudeSwitch-v1.1.1-win-x64.zip` 仍是 2026-12-21 17:15:16 的旧包，不含本轮或导入改动；新可执行文件以 `target/release/` 为准。
+
+## 附录 Q：传输结果胶囊移至底部主按钮左侧（2026-12-22 增量，覆盖附录 N/O 的右上胶囊位置）
+
+### Q.1 布局与交互
+
+- 用户要求把配置导入导出工具的「Exported / 已导出」提示挪到底部 Export 按钮的左边。只改 `ui::view` 的 `tools_layout` 传输分支与 `ui::view_tools::paint_export`；`ExportVm`、`summary/summary_tone`、文案表、控制器、原生 EDIT、后台导出/导入任务均未改。导出的说明行（含明文警示或加密确认、文件名与完整折行）仍在密码框下方原处。
+- 头部右上只保留两段式 **导出 | 导入** 轨道，不再为胶囊预留第二行：`mode_track.y = tile.cy() - 15.0`（高 30，与 48px 图标块垂直居中），仍右对齐卡片内容右边。标题/副标题可用宽度只由 `mode_track.x` 界定，不再被状态胶囊牵制。
+- 底部操作栏先确定 `submit_btn`，再把 `ToolsGeometry::status_pill` 放在 `action_y + (footer_h - 24.0) / 2.0`（与主按钮同排、垂直居中），右缘为 `submit.x - 12.0`。胶囊宽度仍按原公式 `max(tools_button_width(summary, …, min 66), est_width(summary, 12.5).ceil() + 26.0)`，仅在超出按钮左侧可用车道时才收窄，极端长文案由既有 `text_ellipsis` 省略。绿色「Exported / 已导出」与「Imported / 已导入」、中性空闲摘要、蓝色进行中、琥珀「Overwrite? / 确认覆盖？」、红色失败以及导入的「Ready to import / 等待导入」等所有摘要状态共用这个槽位；它是纯状态展示，不可点击、不进入焦点顺序。导入与导出共用同一几何，因此两个方向的胶囊一起移动；轨道第三张卡的摘要与色调、底部主按钮位置与语义均不变。
+
+### Q.2 验证记录（2026-12-22）
+
+- 前端单测：`cargo test --locked --bin ClaudeSwitch export_` → **8 passed, 0 failed**（189 filtered out）。`export_workspace_paints_all_states_and_exposes_only_live_controls` 在中英两语言、1000×720@100% 与 1252×920@150%、导出/导入全部状态上新增断言：胶囊高 24、位于分隔线以下与主按钮同排且垂直居中、距主按钮至少 8px、留在卡片 24px 内边距之内、不再出现在分隔线上方的头部，且非忙碌时点击胶囊中心不命中任何控件；同时断言模式轨道中心与图标块中心重合、不越过分隔线、为标题保留最小车道、胶囊位于分隔线下方。`export_labels_buttons_and_messages_fit_real_gdi_widths` 在 100%–200% 五档缩放下用真实 GDI 字宽核对所有摘要的胶囊宽度及内边距、底栏位置、居中、与主按钮的 12px 间距和卡片内边界；标题/副标题车道改按 `mode_track.x` 校验。既有真实 GDI 离屏绘制覆盖全部状态与悬停/按下/焦点组合，无 panic。
+- 全量：`cargo test --locked --no-fail-fast -- --test-threads=1`（退出码 101，仅两处 AGENTS.md 已记录的基线失败）→ 库 **264 passed, 1 failed**（`i18n::tests::prefs_round_trip_invalid_and_missing`，`left: ZhCn, right: En`）；GUI **195 passed, 1 failed, 1 ignored**（`ui::paint::tests::translucent_text_and_tracked_text_handle_negative_and_offscreen_coordinates`，`got 89`）；`cli_acceptance` **4 passed**、`lead_acceptance` **3 passed**、`proxy_transport` **8 passed**。本轮改动涉及的导出/导入视绘与控制器用例全部通过。
+- 真实桌面探针（release exe，隔离 `LOCALAPPDATA/USERPROFILE/APPDATA/TEMP/CLAUDE_CONFIG_DIR` 沙箱，预置 `autostart_default_applied: true`，只用 CLI 写入两个假供应商与假 Key，真实 `PrintWindow` 截取客户区，进程与沙箱已清理）：英文界面打开「Tools → Config Import & Export」，初始中性胶囊「Providers · 2」位于底栏 Export 按钮左侧；点击 Export 在沙箱 Documents 真实写出 `ClaudeSwitch-export-20261222-022214.zip`，绿色「Exported」胶囊紧邻 Export 按钮左侧并垂直居中，密码框下完整保留琥珀色「Exported 2 provider(s) to … The archive is not encrypted.」。切到 Import 后图标/标签/提示随方向切换，中性「Ready to import」胶囊位于同一底栏槽位、淡色禁用「Import」按钮左侧。头部只剩与图标块居中的 Export | Import 分段控件。全过程未读写真实用户库/设置/Documents。
+- 交付状态：构建前按用户既有授权结束了占用 release 的旧 GUI 实例；`cargo build --release --locked` **退出码 0**：`target/release/ClaudeSwitch.exe` 3,057,152 字节、2026-12-22 02:21:32，SHA-256 `BE54320B4678FA8B504B8D73CA8DD04148F6967C1E1BA775AA2D3747D142006B`；`target/release/ClaudeSwitchCli.exe` 2,304,000 字节、2026-12-22 01:54:34，SHA-256 `331667A5C26F48A2E865573B1000084DB910CC2AF5DF5CDB9917CCD74362BAEB`（CLI 源码本轮未改，cargo 判为最新）。未暂存/提交/推送，未重新生成便携 zip；改动留在工作区，可运行产物以 `target/release/` 为准。
