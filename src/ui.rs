@@ -24,6 +24,7 @@ pub mod view_editor;
 pub mod view_main;
 pub mod view_overlay;
 pub mod view_settings;
+pub mod view_tools;
 
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -51,6 +52,7 @@ use claude_switch::service::{
 };
 use claude_switch::settings::{CheckLevel, ModelField, SettingsInspection};
 use claude_switch::templates::{self, ModelSupport};
+use claude_switch::tools as claude_tools;
 use zeroize::Zeroizing;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -86,7 +88,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONUP, WM_RBUTTONDOWN,
-    WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETICON, WM_SETCURSOR, WM_SIZE,
+    WM_CLOSE, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETICON, WM_SETCURSOR, WM_SIZE,
     WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
     WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
@@ -116,6 +118,7 @@ const TIMER_TOAST_ID: usize = 4;
 const TIMER_ANIM_ID: usize = 5;
 const TIMER_APPLY_ID: usize = 6;
 const TIMER_UPDATE_ID: usize = 7;
+const TIMER_TOOLS_ID: usize = 8;
 
 /// 应用按钮内进度条/流光的刷新间隔（约 60fps）。
 const APPLY_TICK_MS: u32 = 16;
@@ -269,6 +272,17 @@ struct FetchInFlight {
 struct UpdateInFlight {
     cancel: Arc<AtomicBool>,
     slot: Arc<Mutex<Option<claude_switch::update::UpdateCheckResult>>>,
+    join: Option<JoinHandle<()>>,
+}
+
+struct ToolsSlotJob<T> {
+    slot: Arc<Mutex<Option<T>>>,
+    join: Option<JoinHandle<()>>,
+}
+
+struct ToolsReleaseJob {
+    cancel: Arc<AtomicBool>,
+    slot: Arc<Mutex<Option<claude_tools::ReleaseCheckResult>>>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -525,6 +539,23 @@ struct UiState {
     toast_underlay: Option<Canvas>,
     toast_layer: Option<Canvas>,
 
+    // ---- Tools panel: Claude Code install and local status ----
+    tools_open: bool,
+    tools_status: Option<claude_tools::ClaudeStatus>,
+    tools_scan_failed: bool,
+    tools_release_result: Option<claude_tools::ReleaseCheckResult>,
+    tools_install_error: Option<claude_tools::InstallError>,
+    tools_just_installed: bool,
+    tools_path_added: bool,
+    tools_scan: Option<ToolsSlotJob<Result<claude_tools::ClaudeStatus, ()>>>,
+    tools_release: Option<ToolsReleaseJob>,
+    tools_install: Option<ToolsSlotJob<Result<claude_tools::InstallOutcome, claude_tools::InstallError>>>,
+    tools_focus: usize,
+    tools_copied: bool,
+    tools_backdrop: Option<Canvas>,
+    tools_baseline: Option<Canvas>,
+    tools_retained: bool,
+
     // 原生 EDIT 上次落位缓存
     child_shown: [bool; 5],
     child_rect: [(i32, i32, i32, i32); 5],
@@ -736,6 +767,21 @@ impl UiState {
             settings_settle_on_motion_end: false,
             toast_underlay: None,
             toast_layer: None,
+            tools_open: false,
+            tools_status: None,
+            tools_scan_failed: false,
+            tools_release_result: None,
+            tools_install_error: None,
+            tools_just_installed: false,
+            tools_path_added: false,
+            tools_scan: None,
+            tools_release: None,
+            tools_install: None,
+            tools_focus: 0,
+            tools_copied: false,
+            tools_backdrop: None,
+            tools_baseline: None,
+            tools_retained: false,
             child_shown: [false; 5],
             child_rect: [(0, 0, 0, 0); 5],
             child_clipped: [false; 5],
@@ -806,6 +852,12 @@ impl UiState {
                     self.pending_damage.push(r);
                 }
             }
+        } else if self.tools_pointer_local_ready() {
+            for hit in [self.hover, old] {
+                if let Some(r) = self.tools_hover_damage(hit) {
+                    self.pending_damage.push(r);
+                }
+            }
         }
         unsafe {
             InvalidateRect(self.hwnd, null(), 0);
@@ -818,6 +870,7 @@ impl UiState {
         !self.hwnd.is_null()
             && !self.motion.reduced
             && !self.settings_open
+            && !self.tools_open
             && self.modal.is_none()
             && self.test_result.is_none()
             && !self.lang_menu_open
@@ -1010,7 +1063,7 @@ impl UiState {
 /// motion uses ~60 fps; a lone busy spinner keeps its original 33 ms cadence.
     fn update_anim_timer(&mut self) {
         let now = Instant::now();
-        let busy = self.check.is_some() || self.fetch.is_some() || self.update_in_flight.is_some();
+        let busy = self.check.is_some() || self.fetch.is_some() || self.update_in_flight.is_some() || (self.tools_open && self.tools_busy());
         let local_motion = self.motion.has_active_tween(now) || self.toast_entrance_active(now);
         let needed = busy || local_motion;
         let interval = if local_motion { MOTION_TICK_MS } else { SPINNER_TICK_MS };
@@ -1042,17 +1095,23 @@ impl UiState {
     /// toast ticks only queue local damage, and never trigger a whole-window rebuild.
     fn on_anim_tick(&mut self) {
         let now = Instant::now();
-        let busy = self.check.is_some() || self.fetch.is_some() || self.update_in_flight.is_some();
+        let busy = self.check.is_some() || self.fetch.is_some() || self.update_in_flight.is_some() || (self.tools_open && self.tools_busy());
         if busy {
             self.spin_angle = (self.spin_angle + 21.0) % 360.0;
-            // An update check spins on the Settings dialog only. Reuse the dimmed page;
+            // An update/tool spinner lives on an overlay only. Reuse the dimmed page;
             // main-page/editor spinners can change arbitrary content, so rebuild those.
-            if self.settings_retained_active()
+            let overlay_only = (self.settings_retained_active()
                 && self.check.is_none()
                 && self.fetch.is_none()
                 && self.apply_in_flight.is_none()
-                && self.update_in_flight.is_some()
-            {
+                && self.update_in_flight.is_some())
+                || (self.tools_retained_active()
+                    && self.check.is_none()
+                    && self.fetch.is_none()
+                    && self.apply_in_flight.is_none()
+                    && self.update_in_flight.is_none()
+                    && self.tools_busy());
+            if overlay_only {
                 self.invalidate_overlay_only();
             } else {
                 self.invalidate();
@@ -1347,7 +1406,7 @@ impl UiState {
     }
 
     fn open_settings(&mut self) {
-        if self.page != PAGE_MAIN || self.modal.is_some() || self.applying() || self.ctx_menu.is_some() || self.test_result.is_some() {
+        if self.page != PAGE_MAIN || self.modal.is_some() || self.applying() || self.ctx_menu.is_some() || self.test_result.is_some() || self.tools_open {
             return;
         }
         self.settings_open = true;
@@ -1443,6 +1502,472 @@ impl UiState {
             self.update_result = Some(res);
             self.update_anim_timer();
             self.invalidate();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Tools 面板：Claude Code 检测 / 安装 / 默认通道更新提示
+    // -----------------------------------------------------------------------
+
+    fn tools_jobs_pending(&self) -> bool {
+        self.tools_scan.is_some() || self.tools_release.is_some() || self.tools_install.is_some()
+    }
+
+    fn tools_busy(&self) -> bool {
+        self.tools_install.is_some() || self.tools_scan.is_some() || self.tools_release.is_some()
+    }
+
+    fn tools_retained_active(&self) -> bool {
+        self.tools_open && self.page == PAGE_MAIN && self.modal.is_none() && self.test_result.is_none() && !self.settings_open
+    }
+
+    fn tools_pointer_local_ready(&self) -> bool {
+        self.tools_retained_active() && self.tools_retained && !self.repaint_full
+    }
+
+    fn tools_hover_damage(&self, hit: Option<Hit>) -> Option<Rect> {
+        match hit? {
+            Hit::ToolsClose | Hit::ToolsCopyPath | Hit::ToolsRefresh | Hit::ToolsPrimary | Hit::ToolsDone => {
+                let vm = self.make_tools_vm();
+                let g = tools_layout(self.client_w, self.client_h, &vm);
+                let r = match hit? {
+                    Hit::ToolsClose => g.close_enabled.then_some(g.close_btn),
+                    Hit::ToolsCopyPath => g.copy_btn,
+                    Hit::ToolsRefresh => g.refresh_enabled.then_some(g.refresh_btn).flatten(),
+                    Hit::ToolsPrimary => g.primary_btn,
+                    Hit::ToolsDone => g.done_btn.or(g.secondary_btn),
+                    _ => None,
+                }?;
+                Some(r.inset(-4.0, -4.0))
+            }
+            _ => None,
+        }
+    }
+
+    fn ensure_tools_timer(&mut self) {
+        if !self.hwnd.is_null() {
+            unsafe {
+                SetTimer(self.hwnd, TIMER_TOOLS_ID, 80, None);
+            }
+        }
+    }
+
+    fn stop_tools_timer_if_idle(&mut self) {
+        if !self.tools_jobs_pending() && !self.hwnd.is_null() {
+            unsafe {
+                KillTimer(self.hwnd, TIMER_TOOLS_ID);
+            }
+        }
+    }
+
+    fn start_tools_scan(&mut self) {
+        if self.tools_scan.is_some() {
+            return;
+        }
+        let slot: Arc<Mutex<Option<Result<claude_tools::ClaudeStatus, ()>>>> = Arc::new(Mutex::new(None));
+        let s2 = slot.clone();
+        let spawned = std::thread::Builder::new().name("claude-tool-scan".to_string()).spawn(move || {
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(claude_tools::inspect_claude)) {
+                Ok(status) => Ok(status),
+                Err(_) => Err(()),
+            };
+            if let Ok(mut g) = s2.lock() {
+                *g = Some(result);
+            }
+        });
+        match spawned {
+            Ok(handle) => {
+                self.tools_scan = Some(ToolsSlotJob { slot, join: Some(handle) });
+                self.ensure_tools_timer();
+                self.update_anim_timer();
+            }
+            Err(_) => {
+                self.tools_scan_failed = true;
+                self.invalidate();
+            }
+        }
+    }
+
+    fn start_tools_release(&mut self, version: String) {
+        if self.tools_release.is_some() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let slot: Arc<Mutex<Option<claude_tools::ReleaseCheckResult>>> = Arc::new(Mutex::new(None));
+        let c2 = cancel.clone();
+        let s2 = slot.clone();
+        let v2 = version.clone();
+        let spawned = std::thread::Builder::new().name("claude-tool-release-wait".to_string()).spawn(move || {
+            let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                claude_tools::check_latest_for(&v2, &c2, claude_tools::RELEASE_TIMEOUT)
+            })) {
+                Ok(r) => r,
+                Err(_) => claude_tools::ReleaseCheckResult {
+                    channel: claude_tools::CHANNEL,
+                    installed_version: v2.clone(),
+                    latest_version: None,
+                    state: claude_tools::ReleaseState::Unknown { reason: claude_tools::ReleaseFailure::InvalidResponse },
+                    http_status: None,
+                    elapsed_ms: 0,
+                },
+            };
+            if let Ok(mut g) = s2.lock() {
+                *g = Some(res);
+            }
+        });
+        match spawned {
+            Ok(handle) => {
+                self.tools_release = Some(ToolsReleaseJob { cancel, slot, join: Some(handle) });
+                self.ensure_tools_timer();
+                self.update_anim_timer();
+            }
+            Err(_) => {
+                self.tools_release_result = Some(claude_tools::ReleaseCheckResult {
+                    channel: claude_tools::CHANNEL,
+                    installed_version: version,
+                    latest_version: None,
+                    state: claude_tools::ReleaseState::Unknown { reason: claude_tools::ReleaseFailure::Network },
+                    http_status: None,
+                    elapsed_ms: 0,
+                });
+            }
+        }
+    }
+
+    fn open_tools(&mut self) {
+        if self.page != PAGE_MAIN
+            || self.tools_open
+            || self.settings_open
+            || self.modal.is_some()
+            || self.applying()
+            || self.check.is_some()
+            || self.ctx_menu.is_some()
+            || self.test_result.is_some()
+        {
+            return;
+        }
+        self.tools_open = true;
+        self.tools_status = None;
+        self.tools_scan_failed = false;
+        self.tools_release_result = None;
+        self.tools_install_error = None;
+        self.tools_just_installed = false;
+        self.tools_path_added = false;
+        self.tools_focus = 0;
+        self.tools_copied = false;
+        self.tools_retained = false;
+        self.hover = Some(Hit::Tools);
+        self.pressed = None;
+        self.settle_toast_entrance();
+        self.start_tools_scan();
+        self.update_anim_timer();
+        self.invalidate();
+    }
+
+    /// Close the Tools panel. Installation is a committed mutation and cannot be dismissed;
+    /// every other state can close. A non-install background probe is allowed to finish and
+    /// its late result is simply ignored.
+    fn close_tools(&mut self) {
+        if !self.tools_open || self.tools_install.is_some() {
+            return;
+        }
+        self.tools_open = false;
+        self.hover = None;
+        self.pressed = None;
+        self.tools_copied = false;
+        if let Some(job) = self.tools_release.take() {
+            job.cancel.store(true, Ordering::SeqCst);
+            if let Some(j) = job.join {
+                let _ = j.join();
+            }
+        }
+        self.tools_backdrop = None;
+        self.tools_baseline = None;
+        self.tools_retained = false;
+        self.page_backdrop_dirty = true;
+        self.stop_tools_timer_if_idle();
+        self.update_anim_timer();
+        self.invalidate();
+    }
+
+    fn on_tools_install_clicked(&mut self) {
+        if !self.tools_open || self.tools_install.is_some() {
+            return;
+        }
+        self.tools_install_error = None;
+        self.tools_just_installed = false;
+        self.tools_path_added = false;
+        self.tools_scan_failed = false;
+        self.tools_copied = false;
+        self.tools_focus = 0;
+        self.pressed = None;
+        let slot: Arc<Mutex<Option<Result<claude_tools::InstallOutcome, claude_tools::InstallError>>>> = Arc::new(Mutex::new(None));
+        let s2 = slot.clone();
+        let spawned = std::thread::Builder::new().name("claude-tool-install".to_string()).spawn(move || {
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(claude_tools::install_latest_claude)) {
+                Ok(r) => r,
+                Err(_) => Err(claude_tools::InstallError { kind: claude_tools::InstallErrorKind::LaunchFailed }),
+            };
+            if let Ok(mut g) = s2.lock() {
+                *g = Some(result);
+            }
+        });
+        match spawned {
+            Ok(handle) => {
+                self.tools_install = Some(ToolsSlotJob { slot, join: Some(handle) });
+                self.ensure_tools_timer();
+                self.update_anim_timer();
+                self.invalidate();
+            }
+            Err(_) => {
+                self.tools_install_error = Some(claude_tools::InstallError { kind: claude_tools::InstallErrorKind::LaunchFailed });
+                self.invalidate();
+            }
+        }
+    }
+
+    fn on_tools_refresh_clicked(&mut self) {
+        if !self.tools_open || self.tools_release.is_some() {
+            return;
+        }
+        let Some(version) = self.tools_status.as_ref().and_then(|s| s.current_version()).map(str::to_string) else {
+            return;
+        };
+        self.tools_release_result = None;
+        // Recheck disappears from the focus list while checking; land on Copy path rather than
+        // letting the old index silently turn Enter into Done/Close.
+        self.tools_focus = 0;
+        self.start_tools_release(version);
+        self.invalidate();
+    }
+
+    fn on_tools_copy_path_clicked(&mut self) {
+        if !self.tools_open || self.tools_install.is_some() {
+            return;
+        }
+        let Some(path) = self.tools_status.as_ref().and_then(|s| s.primary()).filter(|p| p.healthy()).map(|p| p.binary_path.to_string_lossy().into_owned()) else {
+            return;
+        };
+        if clipboard::copy_secret_text(self.hwnd, &path).is_ok() {
+            self.tools_copied = true;
+            unsafe {
+                SetTimer(self.hwnd, TIMER_COPY_ID, COPY_MS as u32, None);
+            }
+            self.invalidate();
+        }
+    }
+
+    fn poll_tools(&mut self) {
+        let mut changed = false;
+
+        // 1) Install result: only a fresh scan may turn this into the green installed state.
+        let install_done = self.tools_install.as_ref().and_then(|job| match job.slot.lock() {
+            Ok(mut g) => g.take(),
+            Err(e) => e.into_inner().take(),
+        });
+        if let Some(result) = install_done {
+            if let Some(job) = self.tools_install.take() {
+                if let Some(join) = job.join {
+                    let _ = join.join();
+                }
+            }
+            match result {
+                Ok(outcome) => {
+                    self.tools_install_error = None;
+                    self.tools_just_installed = !outcome.already_installed || outcome.path_added;
+                    self.tools_path_added = outcome.path_added;
+                    self.tools_status = None;
+                    self.tools_release_result = None;
+                    self.tools_scan_failed = false;
+                    self.tools_focus = 0;
+                    self.start_tools_scan();
+                }
+                Err(err) => {
+                    self.tools_install_error = Some(err);
+                    self.tools_just_installed = false;
+                    self.tools_path_added = false;
+                    self.tools_focus = 0;
+                }
+            }
+            changed = true;
+        }
+
+        // 2) Local detection.
+        let scan_done = self.tools_scan.as_ref().and_then(|job| match job.slot.lock() {
+            Ok(mut g) => g.take(),
+            Err(e) => e.into_inner().take(),
+        });
+        if let Some(result) = scan_done {
+            if let Some(job) = self.tools_scan.take() {
+                if let Some(join) = job.join {
+                    let _ = join.join();
+                }
+            }
+            match result {
+                Ok(status) => {
+                    let version = status.current_version().map(str::to_string);
+                    self.tools_status = Some(status);
+                    self.tools_scan_failed = false;
+                    self.tools_focus = 0;
+                    if self.tools_open && self.tools_install_error.is_none() && self.tools_release.is_none() {
+                        if let Some(version) = version {
+                            if self.tools_release_result.as_ref().is_none_or(|r| r.installed_version != version) {
+                                self.tools_release_result = None;
+                                self.start_tools_release(version);
+                            }
+                        }
+                    }
+                }
+                Err(()) => {
+                    self.tools_status = None;
+                    self.tools_scan_failed = true;
+                }
+            }
+            changed = true;
+        }
+
+        // 3) Default-channel release metadata (never changes the installation).
+        let release_done = self.tools_release.as_ref().and_then(|job| match job.slot.lock() {
+            Ok(mut g) => g.take(),
+            Err(e) => e.into_inner().take(),
+        });
+        if let Some(result) = release_done {
+            if let Some(job) = self.tools_release.take() {
+                if let Some(join) = job.join {
+                    let _ = join.join();
+                }
+            }
+            if self.tools_open {
+                self.tools_release_result = Some(result);
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.update_anim_timer();
+            self.invalidate();
+        }
+        self.stop_tools_timer_if_idle();
+    }
+
+    fn tools_update_unknown_detail(reason: claude_tools::ReleaseFailure) -> String {
+        use claude_tools::ReleaseFailure as R;
+        match reason {
+            R::Timeout => t("tools.update.reason.timeout").to_string(),
+            R::Network | R::Cancelled => t("tools.update.reason.network").to_string(),
+            R::Http(status) => tf("tools.update.reason.http", &[("status", &status.to_string())]),
+            R::InvalidResponse | R::TooLarge => t("tools.update.reason.invalid").to_string(),
+        }
+    }
+
+    fn tools_install_failure_vm(err: &claude_tools::InstallError) -> ToolsFailureVm {
+        use claude_tools::InstallErrorKind as K;
+        let message = match &err.kind {
+            K::UnsupportedPlatform => t("tools.unsupported.body").to_string(),
+            K::ExistingInstallUnusable => t("tools.error.existing_unusable").to_string(),
+            K::PowerShellMissing => t("tools.error.powershell_missing").to_string(),
+            K::LaunchFailed => t("tools.error.launch_failed").to_string(),
+            K::InstallerFailed(Some(code)) => tf("tools.error.installer_failed", &[("code", &code.to_string())]),
+            K::InstallerFailed(None) => t("tools.error.installer_failed_unknown").to_string(),
+            K::PathUpdateFailed => t("tools.error.path_update").to_string(),
+            K::VerificationFailed => t("tools.error.verify").to_string(),
+        };
+        ToolsFailureVm { message, binary_path: None, retryable: err.retryable() }
+    }
+
+    fn make_tools_vm(&self) -> ToolsVm {
+        let phase = if self.tools_install.is_some() {
+            ToolsPhase::Installing
+        } else if self.tools_status.is_none() {
+            if self.tools_scan_failed {
+                ToolsPhase::InstallFailed(ToolsFailureVm { message: t("tools.error.scan_failed").to_string(), binary_path: None, retryable: false })
+            } else {
+                ToolsPhase::Scanning
+            }
+        } else if let Some(err) = self.tools_install_error.as_ref() {
+            ToolsPhase::InstallFailed(Self::tools_install_failure_vm(err))
+        } else {
+            let status = self.tools_status.as_ref().expect("status is Some in this branch");
+            if !status.supported {
+                ToolsPhase::Unsupported
+            } else if let Some(primary) = status.primary() {
+                if primary.healthy() {
+                    let version = primary.version.clone().unwrap_or_default();
+                    let source_label = match primary.source {
+                        claude_tools::InstallSource::Native => t("tools.source.native"),
+                        claude_tools::InstallSource::Npm => t("tools.source.npm"),
+                        claude_tools::InstallSource::Other => t("tools.source.other"),
+                    }.to_string();
+                    let update = match self.tools_release_result.as_ref() {
+                        Some(r) if r.installed_version == version => match &r.state {
+                            claude_tools::ReleaseState::UpToDate => ToolsUpdateVm::UpToDate { latest: r.latest_version.clone().unwrap_or_default() },
+                            claude_tools::ReleaseState::UpdateAvailable { latest } => ToolsUpdateVm::Available { latest: latest.clone() },
+                            claude_tools::ReleaseState::Unknown { reason } => ToolsUpdateVm::Unknown { detail: Self::tools_update_unknown_detail(*reason) },
+                        },
+                        _ => ToolsUpdateVm::Checking,
+                    };
+                    let note = if !primary.on_path {
+                        Some((t("tools.note.path_missing").to_string(), Tone::Warning))
+                    } else if self.tools_just_installed {
+                        let msg = if self.tools_path_added { t("tools.note.install_complete_path") } else { t("tools.note.install_complete") };
+                        Some((msg.to_string(), Tone::Success))
+                    } else if status.installations.len() > 1 {
+                        Some((t("tools.note.multiple").to_string(), Tone::Info))
+                    } else {
+                        None
+                    };
+                    ToolsPhase::Installed(ToolsInstalledVm {
+                        version,
+                        binary_path: primary.binary_path.to_string_lossy().into_owned(),
+                        source_label,
+                        update,
+                        note,
+                        just_installed: self.tools_just_installed,
+                        path_repair: primary.source == claude_tools::InstallSource::Native && !primary.on_path,
+                    })
+                } else {
+                    let repairable = primary.source == claude_tools::InstallSource::Native;
+                    ToolsPhase::Broken(ToolsFailureVm {
+                        message: t(if repairable { "tools.error.broken_native" } else { "tools.error.broken" }).to_string(),
+                        binary_path: Some(primary.binary_path.to_string_lossy().into_owned()),
+                        // Only an incomplete official native install may be repaired by rerunning
+                        // its installer. Broken npm/other installs are reported and left alone.
+                        retryable: repairable,
+                    })
+                }
+            } else {
+                ToolsPhase::NotInstalled
+            }
+        };
+        ToolsVm {
+            phase,
+            hover: self.tools_open.then_some(self.hover).flatten(),
+            pressed: self.tools_open.then_some(self.pressed).flatten(),
+            focus: self.tools_open.then_some(self.tools_focus),
+            spin_angle: self.spin_angle,
+            copied: self.tools_copied,
+        }
+    }
+
+    fn clamp_tools_focus(&mut self) {
+        if !self.tools_open {
+            return;
+        }
+        let vm = self.make_tools_vm();
+        let g = tools_layout(self.client_w, self.client_h, &vm);
+        let n = g.focus_targets(&vm).len();
+        if n == 0 {
+            self.tools_focus = 0;
+        } else {
+            self.tools_focus = self.tools_focus.min(n - 1);
+        }
+    }
+
+    fn tools_activate_focus(&mut self) {
+        let vm = self.make_tools_vm();
+        let g = tools_layout(self.client_w, self.client_h, &vm);
+        if let Some(hit) = g.focused_hit(&vm) {
+            self.perform_click(hit);
         }
     }
 
@@ -1615,6 +2140,7 @@ impl UiState {
         let success = self.apply_success_until.is_some();
         let en = EnabledVm {
             settings: !applying,
+            tools: !applying && !checking,
             refresh: !applying,
             add: !checking && !applying,
             edit: has_provider && !checking && !applying,
@@ -1679,6 +2205,7 @@ impl UiState {
         let editing = self.editing_id.is_some();
         let en = EnabledVm {
             settings: false,
+            tools: false,
             refresh: true,
             add: false,
             edit: false,
@@ -2015,7 +2542,7 @@ impl UiState {
 
         // Context menu above page content, below modal surfaces and notifications.
         if let Some((ax, ay)) = self.ctx_menu {
-            if self.page == PAGE_MAIN && self.modal.is_none() && !self.settings_open && self.test_result.is_none() {
+            if self.page == PAGE_MAIN && self.modal.is_none() && !self.settings_open && !self.tools_open && self.test_result.is_none() {
                 let mvm = self.make_main_vm();
                 let cg = context_menu_layout(ax, ay, w, h, t("menu.test_model"));
                 view_settings::paint_context_menu(c, &cg, mvm.hover == Some(Hit::ContextTest), mvm.pressed == Some(Hit::ContextTest));
@@ -2040,6 +2567,13 @@ impl UiState {
             let vm = self.make_settings_vm();
             let g = settings_layout(w, h);
             view_settings::paint_settings(c, &vm, &g, w, h);
+        }
+
+        // Tools panel (Claude Code installer/status), mutually exclusive with Settings.
+        if self.tools_open {
+            let vm = self.make_tools_vm();
+            let g = tools_layout(w, h, &vm);
+            view_tools::paint_tools(c, &vm, &g, w, h);
         }
 
         // Connection-test result (raw upstream HTTP response). Topmost modal.
@@ -2245,6 +2779,11 @@ impl UiState {
         if self.test_result.is_some() {
             return self.test_result_button_at(x, y).then_some(Hit::TestResultButton);
         }
+        if self.tools_open {
+            let vm = self.make_tools_vm();
+            let g = tools_layout(self.client_w, self.client_h, &vm);
+            return g.hit(x, y, &vm);
+        }
         if self.settings_open {
             let g = settings_layout(self.client_w, self.client_h);
             return g.hit(x, y, self.update_in_flight.is_some());
@@ -2284,6 +2823,7 @@ impl UiState {
         if self.page != PAGE_EDIT
             || self.modal.is_some()
             || self.settings_open
+            || self.tools_open
             || self.test_result.is_some()
             || self.ctx_menu.is_some()
             || self.tpl_menu_open
@@ -2372,6 +2912,19 @@ impl UiState {
             if self.hover != next { self.hover = next; self.invalidate(); }
             return;
         }
+        if self.tools_open {
+            let vm = self.make_tools_vm();
+            let g = tools_layout(self.client_w, self.client_h, &vm);
+            let next = g.hit(x, y, &vm);
+            let old = self.hover;
+            let pointer_changed = old != next || self.toast_hover_close;
+            self.hover = next;
+            self.toast_hover_close = false;
+            if pointer_changed {
+                self.invalidate_hover_move(old);
+            }
+            return;
+        }
         if self.settings_open {
             let g = settings_layout(self.client_w, self.client_h);
             let next = g.hit(x, y, self.update_in_flight.is_some());
@@ -2418,7 +2971,7 @@ impl UiState {
     /// Right-clicking a model row selects it (single selection only) and anchors the one-action
     /// connection-test menu at the pointer. No multi-select mode exists.
     fn on_rbutton_up(&mut self, x: f32, y: f32) {
-        if self.page != PAGE_MAIN || self.modal.is_some() || self.settings_open || self.test_result.is_some() || self.tpl_menu_open || self.lang_menu_open {
+        if self.page != PAGE_MAIN || self.modal.is_some() || self.settings_open || self.tools_open || self.test_result.is_some() || self.tpl_menu_open || self.lang_menu_open {
             return;
         }
         if let Some((tr, _)) = self.current_toast_rects() { if tr.contains(x, y) { return; } }
@@ -2462,6 +3015,32 @@ impl UiState {
             self.hover = hit.then_some(Hit::TestResultButton);
             if hit { unsafe { SetCapture(self.hwnd); } }
             self.invalidate();
+            return;
+        }
+        if self.tools_open {
+            let vm = self.make_tools_vm();
+            let g = tools_layout(self.client_w, self.client_h, &vm);
+            let h = g.hit(x, y, &vm);
+            let old_hover = self.hover;
+            let old_pressed = self.pressed;
+            let local = self.tools_pointer_local_ready();
+            self.pressed = h;
+            self.hover = h;
+            if h.is_some() { unsafe { SetCapture(self.hwnd); } }
+            if local {
+                for hit in [old_pressed, old_hover, h] {
+                    if let Some(r) = self.tools_hover_damage(hit) {
+                        if !self.pending_damage.contains(&r) {
+                            self.pending_damage.push(r);
+                        }
+                    }
+                }
+                if !self.pending_damage.is_empty() {
+                    unsafe { InvalidateRect(self.hwnd, null(), 0); }
+                }
+            } else {
+                self.invalidate();
+            }
             return;
         }
         if self.settings_open {
@@ -2673,6 +3252,7 @@ impl UiState {
         }
         let pressed = self.pressed.take();
         let settings_local = self.settings_pointer_local_ready();
+        let tools_local = self.tools_pointer_local_ready();
         let old_hover = self.hover;
         let ours = unsafe { GetCapture() } == self.hwnd;
         if ours {
@@ -2700,11 +3280,24 @@ impl UiState {
             }
             return;
         }
+        if tools_local && self.tools_retained_active() && self.tools_retained && !self.repaint_full {
+            for hit in [pressed, old_hover, cur] {
+                if let Some(r) = self.tools_hover_damage(hit) {
+                    if !self.pending_damage.contains(&r) {
+                        self.pending_damage.push(r);
+                    }
+                }
+            }
+            if !self.pending_damage.is_empty() {
+                unsafe { InvalidateRect(self.hwnd, null(), 0); }
+            }
+            return;
+        }
         self.invalidate();
     }
 
     fn on_wheel(&mut self, x: f32, y: f32, delta: i16) {
-        if self.modal.is_some() || self.lang_menu_open || self.settings_open { return; }
+        if self.modal.is_some() || self.lang_menu_open || self.settings_open || self.tools_open { return; }
         let steps = delta as f32 / 120.0;
         if steps == 0.0 { return; }
         if self.ctx_menu.is_some() { self.ctx_menu = None; self.hover = None; self.invalidate(); return; }
@@ -2885,6 +3478,11 @@ impl UiState {
                 }
             }
             Hit::Settings => self.open_settings(),
+            Hit::Tools => self.open_tools(),
+            Hit::ToolsClose | Hit::ToolsDone => self.close_tools(),
+            Hit::ToolsPrimary => self.on_tools_install_clicked(),
+            Hit::ToolsRefresh => self.on_tools_refresh_clicked(),
+            Hit::ToolsCopyPath => self.on_tools_copy_path_clicked(),
             Hit::CopyBaseUrl => self.on_copy_hero_base(),
             Hit::CopyAuthKey => self.on_copy_hero_auth(),
             Hit::ContextTest => { self.ctx_menu = None; self.hover = None; self.pressed = None; self.on_test_clicked(); }
@@ -4341,6 +4939,12 @@ impl UiState {
             return true;
         }
         if self.settings_open { self.close_settings(); return true; }
+        if self.tools_open {
+            if self.tools_install.is_none() {
+                self.close_tools();
+            }
+            return true;
+        }
         if self.tpl_menu_open {
             self.close_template_menu();
             return true;
@@ -4384,6 +4988,9 @@ impl UiState {
         }
         if vm.enabled.settings {
             list.push(Focus::Settings);
+        }
+        if vm.enabled.tools {
+            list.push(Focus::Tools);
         }
         if vm.enabled.add {
             list.push(Focus::AddProvider);
@@ -4582,6 +5189,7 @@ impl UiState {
             Focus::Undo => self.on_undo_clicked(),
             Focus::Apply => self.on_apply_clicked(),
             Focus::Settings => self.open_settings(),
+            Focus::Tools => self.open_tools(),
             Focus::Test => {},
             Focus::CopyBaseUrl => self.on_copy_hero_base(),
             Focus::CopyAuthKey => self.on_copy_hero_auth(),
@@ -4668,6 +5276,44 @@ impl UiState {
                         if (next - self.test_raw_scroll).abs() > 0.01 { self.test_raw_scroll = next; self.invalidate(); }
                     }
                 }
+                _ => {}
+            }
+            return true;
+        }
+        if self.tools_open {
+            let vm = self.make_tools_vm();
+            let g = tools_layout(self.client_w, self.client_h, &vm);
+            let n = g.focus_targets(&vm).len();
+            match vk {
+                VK_ESCAPE => {
+                    if self.tools_install.is_none() {
+                        self.close_tools();
+                    }
+                }
+                VK_TAB if shift => {
+                    if n > 0 {
+                        self.tools_focus = (self.tools_focus.min(n - 1) + n - 1) % n;
+                        self.hover = None;
+                        self.invalidate();
+                    }
+                }
+                VK_TAB | VK_DOWN | VK_RIGHT => {
+                    if n > 0 {
+                        self.tools_focus = (self.tools_focus.min(n - 1) + 1) % n;
+                        self.hover = None;
+                        self.invalidate();
+                    }
+                }
+                VK_UP | VK_LEFT => {
+                    if n > 0 {
+                        self.tools_focus = (self.tools_focus.min(n - 1) + n - 1) % n;
+                        self.hover = None;
+                        self.invalidate();
+                    }
+                }
+                // Only live focus targets exist here: a disabled Recheck is never activated,
+                // while Copy path and Done/Close stay usable during a background update check.
+                VK_RETURN | VK_SPACE => self.tools_activate_focus(),
                 _ => {}
             }
             return true;
@@ -4802,12 +5448,14 @@ impl UiState {
             TIMER_CHECK_ID => self.poll_check(),
             TIMER_FETCH_ID => self.poll_fetch(),
             TIMER_UPDATE_ID => self.poll_update(),
+            TIMER_TOOLS_ID => self.poll_tools(),
             TIMER_COPY_ID => {
                 unsafe {
                     KillTimer(self.hwnd, TIMER_COPY_ID);
                 }
                 self.copied = false;
                 self.hero_copied = None;
+                self.tools_copied = false;
                 self.invalidate();
             }
             TIMER_TOAST_ID => {
@@ -4885,6 +5533,83 @@ impl UiState {
     fn paint_settings_retained(&mut self, hdc: HDC, cw: i32, ch: i32) {
         let now = Instant::now();
         self.paint_settings_retained_at(hdc, cw, ch, now);
+    }
+
+    /// Tools dialog above an already dimmed main page (no scrim/page).
+    fn paint_tools_overlay(&mut self, c: &mut Canvas) {
+        let (w, h) = c.logical_size();
+        let vm = self.make_tools_vm();
+        let g = tools_layout(w, h, &vm);
+        view_tools::paint_tools_surface(c, &vm, &g);
+    }
+
+    /// Retained compositor for the Tools panel: rebuild the dimmed page only when dirty,
+    /// keep a neutral pointer baseline, and repaint only old/new hover rectangles locally.
+    fn paint_tools_retained(&mut self, hdc: HDC, cw: i32, ch: i32) {
+        let scale = self.scale;
+        let mut frame = match self.frame_surface.take() {
+            Some(c) if Self::canvas_matches(&c, cw, ch, scale) => c,
+            _ => Canvas::new(cw, ch, scale),
+        };
+        if self.tools_backdrop.as_ref().is_some_and(|c| !Self::canvas_matches(c, cw, ch, scale)) {
+            self.tools_backdrop = None;
+            self.page_backdrop_dirty = true;
+        }
+        if self.tools_baseline.as_ref().is_some_and(|c| !Self::canvas_matches(c, cw, ch, scale)) {
+            self.tools_baseline = None;
+            self.tools_retained = false;
+        }
+        let rebuild = self.repaint_full || !self.tools_retained || self.tools_baseline.is_none();
+        if rebuild {
+            if self.page_backdrop_dirty || self.tools_backdrop.is_none() {
+                let mut backdrop = self.tools_backdrop.take().unwrap_or_else(|| Canvas::new(cw, ch, scale));
+                self.render_dimmed_page(&mut backdrop);
+                self.tools_backdrop = Some(backdrop);
+                self.page_backdrop_dirty = false;
+            }
+            if let Some(backdrop) = self.tools_backdrop.as_ref() {
+                frame.copy_all_from(backdrop);
+            }
+            let actual_hover = self.hover.take();
+            let actual_pressed = self.pressed.take();
+            self.paint_tools_overlay(&mut frame);
+            self.hover = actual_hover;
+            self.pressed = actual_pressed;
+            match self.tools_baseline.as_mut() {
+                Some(base) => base.copy_all_from(&frame),
+                None => {
+                    let mut base = Canvas::new(cw, ch, scale);
+                    base.copy_all_from(&frame);
+                    self.tools_baseline = Some(base);
+                }
+            }
+            self.tools_retained = true;
+            self.repaint_full = false;
+            self.pending_damage.clear();
+            for hit in [self.hover, self.pressed] {
+                if let Some(r) = self.tools_hover_damage(hit) {
+                    if !self.pending_damage.contains(&r) {
+                        self.pending_damage.push(r);
+                    }
+                }
+            }
+        }
+        if !self.pending_damage.is_empty() {
+            let damage = std::mem::take(&mut self.pending_damage);
+            if let Some(base) = self.tools_baseline.as_ref() {
+                for &r in &damage {
+                    frame.copy_rect_from(base, r);
+                }
+            }
+            for &r in &damage {
+                frame.push_clip(r);
+                self.paint_tools_overlay(&mut frame);
+                frame.pop_clip();
+            }
+        }
+        self.sync_children();
+        frame.present(hdc);
+        self.frame_surface = Some(frame);
     }
 
     /// Clock-injected form of the retained compositor, so tests can sample exact wall-clock
@@ -5049,6 +5774,10 @@ impl UiState {
             self.paint_settings_retained(hdc, cw, ch);
             return;
         }
+        if self.tools_retained_active() {
+            self.paint_tools_retained(hdc, cw, ch);
+            return;
+        }
         let mut c = match self.frame_surface.take() {
             Some(c) if Self::canvas_matches(&c, cw, ch, self.scale) => c,
             _ => Canvas::new(cw, ch, self.scale),
@@ -5062,6 +5791,11 @@ impl UiState {
         if !self.settings_open {
             self.settings_backdrop = None;
             self.settings_baseline = None;
+        }
+        self.tools_retained = false;
+        if !self.tools_open {
+            self.tools_backdrop = None;
+            self.tools_baseline = None;
         }
     }
 
@@ -5136,6 +5870,17 @@ impl Drop for UiState {
         if let Some(inf) = self.update_in_flight.take() {
             inf.cancel.store(true, Ordering::SeqCst);
             if let Some(j) = inf.join { let _ = j.join(); }
+        }
+        if let Some(job) = self.tools_release.take() {
+            job.cancel.store(true, Ordering::SeqCst);
+            if let Some(j) = job.join { let _ = j.join(); }
+        }
+        if let Some(job) = self.tools_scan.take() {
+            if let Some(j) = job.join { let _ = j.join(); }
+        }
+        // Installation is committed once spawned; wait for the official child and verification.
+        if let Some(job) = self.tools_install.take() {
+            if let Some(j) = job.join { let _ = j.join(); }
         }
         // 应用一旦开始就不可安全取消（可能正在原子写入配置）：退出时等后台线程完成，
         // 确保设置文件/写前日志的收尾结束再结束进程；已经 join 过的成功态这里为空操作。
@@ -5856,6 +6601,11 @@ unsafe extern "system" fn wnd_proc(
             EndPaint(hwnd, &ps);
             0
         }
+        WM_CLOSE if state.tools_install.is_some() => {
+            // Installation cannot be cancelled safely after the official installer is spawned.
+            // Keep the window alive; ignore user/system close requests until verification ends.
+            0
+        }
         WM_TIMER => {
             state.on_timer(wparam);
             0
@@ -5867,7 +6617,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_RBUTTONDOWN => {
             // Menu opens on button release; swallow the default non-client context beep.
-            if state.page == PAGE_MAIN && state.test_result.is_none() && !state.settings_open { state.ctx_menu = None; state.hover = None; state.invalidate(); }
+            if state.page == PAGE_MAIN && state.test_result.is_none() && !state.settings_open && !state.tools_open { state.ctx_menu = None; state.hover = None; state.invalidate(); }
             0
         }
         WM_RBUTTONUP => {
@@ -5991,6 +6741,7 @@ unsafe extern "system" fn wnd_proc(
                     TIMER_CHECK_ID,
                     TIMER_FETCH_ID,
                     TIMER_COPY_ID,
+                    TIMER_TOOLS_ID,
                     TIMER_TOAST_ID,
                     TIMER_ANIM_ID,
                     TIMER_APPLY_ID,
@@ -7274,6 +8025,8 @@ mod tests {
         st.focus = Some(Focus::Settings);
         st.mask_keys = false;
         st.settings_retained = false;
+        // Wall-clock travel is asserted explicitly here; do not depend on the host's animation preference.
+        st.motion.reduced = false;
         let t0 = Instant::now();
         // Start on the "on" pixel position even though the real target value is already off:
         // this is exactly the hand-off after flipping the persisted boolean.
@@ -7462,4 +8215,195 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn tools_test_installation(source: claude_tools::InstallSource, version: Option<&str>, binary: &str, on_path: bool, issue: Option<claude_tools::ProbeIssue>) -> claude_tools::ClaudeInstallation {
+        claude_tools::ClaudeInstallation {
+            source,
+            version: version.map(str::to_string),
+            binary_path: PathBuf::from(binary),
+            launcher_path: None,
+            on_path,
+            issue,
+        }
+    }
+
+    fn tools_test_status(installations: Vec<claude_tools::ClaudeInstallation>, active: Option<usize>) -> claude_tools::ClaudeStatus {
+        claude_tools::ClaudeStatus { supported: true, installations, active }
+    }
+
+    #[test]
+    fn tools_keyboard_cycles_live_targets_and_done_stays_usable_during_a_recheck() {
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        st.tools_open = true;
+        st.tools_status = Some(tools_test_status(vec![tools_test_installation(claude_tools::InstallSource::Native, Some("2.1.353"), r"C:\Users\alice\.local\bin\claude.exe", true, None)], Some(0)));
+        st.tools_release_result = Some(claude_tools::ReleaseCheckResult {
+            channel: claude_tools::CHANNEL,
+            installed_version: "2.1.353".into(),
+            latest_version: Some("2.1.353".into()),
+            state: claude_tools::ReleaseState::UpToDate,
+            http_status: Some(200),
+            elapsed_ms: 5,
+        });
+        assert_eq!(st.make_tools_vm().focus, Some(0));
+        assert!(st.handle_pre_key(VK_TAB, false));
+        assert_eq!(st.tools_focus, 1, "Tab -> Recheck");
+        assert!(st.handle_pre_key(VK_TAB, true));
+        assert_eq!(st.tools_focus, 0, "Shift+Tab reverses from Recheck to Copy path");
+        assert!(st.handle_pre_key(VK_LEFT, false));
+        assert_eq!(st.tools_focus, 2, "Left wraps to Done");
+        assert!(st.handle_pre_key(VK_DOWN, false));
+        assert_eq!(st.tools_focus, 0, "Down wraps to Copy path");
+        assert!(st.handle_pre_key(VK_RIGHT, false));
+        assert_eq!(st.tools_focus, 1);
+        assert!(st.handle_pre_key(VK_UP, false));
+        assert_eq!(st.tools_focus, 0);
+
+        // A background recheck removes Recheck from the live targets. With focus on Done, Enter
+        // must still close the panel; a blocked key handler used to strand keyboard users here.
+        st.tools_release_result = None;
+        st.tools_focus = 1;
+        st.tools_release = Some(ToolsReleaseJob { cancel: Arc::new(AtomicBool::new(false)), slot: Arc::new(Mutex::new(None)), join: None });
+        assert!(st.handle_pre_key(VK_RETURN, false));
+        assert!(!st.tools_open, "Done activates during update check");
+        assert!(st.tools_release.is_none(), "closing releases the in-flight check job");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tools_vm_distinguishes_absent_installed_path_repair_broken_and_install_failures() {
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        st.tools_open = true;
+        let native_bin = r"C:\Users\alice\.local\bin\claude.exe";
+        let good_native = tools_test_installation(claude_tools::InstallSource::Native, Some("2.1.353"), native_bin, true, None);
+
+        st.tools_status = Some(tools_test_status(vec![], None));
+        assert!(matches!(st.make_tools_vm().phase, ToolsPhase::NotInstalled));
+
+        st.tools_status = Some(tools_test_status(vec![good_native.clone()], Some(0)));
+        assert!(matches!(&st.make_tools_vm().phase, ToolsPhase::Installed(i) if matches!(i.update, ToolsUpdateVm::Checking) && !i.path_repair), "no update metadata yet means checking, not up to date");
+        let release = |installed: &str, state: claude_tools::ReleaseState, latest: Option<&str>| Some(claude_tools::ReleaseCheckResult {
+            channel: claude_tools::CHANNEL,
+            installed_version: installed.to_string(),
+            latest_version: latest.map(str::to_string),
+            state,
+            http_status: Some(200),
+            elapsed_ms: 12,
+        });
+        st.tools_release_result = release("2.1.353", claude_tools::ReleaseState::UpToDate, Some("2.1.353"));
+        assert!(matches!(&st.make_tools_vm().phase, ToolsPhase::Installed(i) if matches!(&i.update, ToolsUpdateVm::UpToDate { latest } if latest == "2.1.353")));
+        st.tools_release_result = release("2.1.353", claude_tools::ReleaseState::UpdateAvailable { latest: "2.2.0".into() }, Some("2.2.0"));
+        assert!(matches!(&st.make_tools_vm().phase, ToolsPhase::Installed(i) if matches!(&i.update, ToolsUpdateVm::Available { latest } if latest == "2.2.0")));
+        st.tools_release_result = release("2.1.353", claude_tools::ReleaseState::Unknown { reason: claude_tools::ReleaseFailure::Http(503) }, None);
+        assert!(matches!(&st.make_tools_vm().phase, ToolsPhase::Installed(i) if matches!(&i.update, ToolsUpdateVm::Unknown { detail } if detail == &tf("tools.update.reason.http", &[("status", "503")]))), "HTTP failures remain explicitly unknown");
+        st.tools_release_result = release("2.0.0", claude_tools::ReleaseState::UpdateAvailable { latest: "3.0.0".into() }, Some("3.0.0"));
+        assert!(matches!(&st.make_tools_vm().phase, ToolsPhase::Installed(i) if matches!(i.update, ToolsUpdateVm::Checking)), "metadata for a different installed version is never shown");
+        st.tools_release_result = None;
+
+        // Newly verified native install without a persistent PATH entry: warning plus explicit repair action.
+        let off_path = tools_test_status(vec![tools_test_installation(claude_tools::InstallSource::Native, Some("2.1.353"), native_bin, false, None)], None);
+        st.tools_status = Some(off_path);
+        assert!(matches!(&st.make_tools_vm().phase, ToolsPhase::Installed(i) if i.path_repair && i.note.as_ref().is_some_and(|(_, tone)| *tone == Tone::Warning)));
+        st.tools_just_installed = true;
+        st.tools_path_added = true;
+        st.tools_status = Some(tools_test_status(vec![good_native.clone()], Some(0)));
+        let vm = st.make_tools_vm();
+        assert!(matches!(&vm.phase, ToolsPhase::Installed(i) if i.just_installed && !i.path_repair && i.note.as_ref().is_some_and(|(_, tone)| *tone == Tone::Success)), "fresh install shows green success");
+        assert!(tools_layout(1252.0, 920.0, &vm).primary_btn.is_none() && tools_layout(1252.0, 920.0, &vm).done_btn.is_some());
+        st.tools_just_installed = false;
+        st.tools_path_added = false;
+
+        // Broken official native install can be explicitly repaired; npm/other installs are only reported.
+        st.tools_status = Some(tools_test_status(vec![tools_test_installation(claude_tools::InstallSource::Native, None, native_bin, true, Some(claude_tools::ProbeIssue::NotFound))], Some(0)));
+        let vm = st.make_tools_vm();
+        assert!(matches!(&vm.phase, ToolsPhase::Broken(f) if f.retryable && f.message == t("tools.error.broken_native") && f.binary_path.as_deref() == Some(native_bin)));
+        let g = tools_layout(1252.0, 920.0, &vm);
+        assert!(g.primary_btn.is_some() && g.secondary_btn.is_some() && g.done_btn.is_none());
+        st.tools_status = Some(tools_test_status(vec![tools_test_installation(claude_tools::InstallSource::Npm, None, r"C:\Users\alice\AppData\Roaming\npm\claude.cmd", true, Some(claude_tools::ProbeIssue::TimedOut))], Some(0)));
+        let vm = st.make_tools_vm();
+        assert!(matches!(&vm.phase, ToolsPhase::Broken(f) if !f.retryable && f.message == t("tools.error.broken")));
+        let g = tools_layout(1252.0, 920.0, &vm);
+        assert!(g.primary_btn.is_none() && g.secondary_btn.is_none() && g.done_btn.is_some());
+
+        // Installer errors stay classified/localized and never leak raw installer output.
+        st.tools_status = Some(tools_test_status(vec![], None));
+        st.tools_install_error = Some(claude_tools::InstallError { kind: claude_tools::InstallErrorKind::InstallerFailed(Some(23)) });
+        let vm = st.make_tools_vm();
+        assert!(matches!(&vm.phase, ToolsPhase::InstallFailed(f) if f.retryable && f.binary_path.is_none() && f.message.contains("23")));
+        let g = tools_layout(1252.0, 920.0, &vm);
+        assert!(g.primary_btn.is_some() && g.secondary_btn.is_some());
+        st.tools_install_error = Some(claude_tools::InstallError { kind: claude_tools::InstallErrorKind::ExistingInstallUnusable });
+        assert!(matches!(&st.make_tools_vm().phase, ToolsPhase::InstallFailed(f) if !f.retryable && f.binary_path.is_none()));
+        st.tools_install_error = None;
+
+        // Committed installation cannot be dismissed while the worker is running.
+        st.tools_install = Some(ToolsSlotJob { slot: Arc::new(Mutex::new(None)), join: None });
+        assert!(matches!(st.make_tools_vm().phase, ToolsPhase::Installing));
+        st.close_tools();
+        assert!(st.tools_open, "closing is refused while install is in flight");
+        st.tools_install = None;
+        st.close_tools();
+        assert!(!st.tools_open && st.tools_backdrop.is_none() && st.tools_baseline.is_none());
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retained_tools_compositing_matches_full_repaint_for_snapshot_and_local_pointer_states() {
+        let (mut st, dir) = settings_test_state(1.25);
+        let (cw, ch) = (1565, 1150);
+        st.settings_open = false;
+        st.tools_open = true;
+        st.tools_status = Some(tools_test_status(vec![tools_test_installation(claude_tools::InstallSource::Native, Some("2.1.353"), r"C:\Users\alice\.local\bin\claude.exe", true, None)], Some(0)));
+        st.tools_release_result = Some(claude_tools::ReleaseCheckResult {
+            channel: claude_tools::CHANNEL,
+            installed_version: "2.1.353".to_string(),
+            latest_version: Some("2.1.353".to_string()),
+            state: claude_tools::ReleaseState::UpToDate,
+            http_status: Some(200),
+            elapsed_ms: 12,
+        });
+        st.tools_retained = false;
+        st.invalidate();
+        let check = |st: &mut UiState, label: &str| {
+            let mut reference = Canvas::new(cw, ch, st.scale);
+            st.render_frame(&mut reference);
+            unsafe { windows_sys::Win32::Graphics::Gdi::GdiFlush(); }
+            let actual = st.frame_surface.as_ref().expect("retained tools frame").pixels();
+            let expected = reference.pixels();
+            let first = actual.iter().zip(expected).enumerate().find(|(_, (a, b))| a != b).map(|(i, _)| (i % cw as usize, i / cw as usize));
+            assert_eq!(first, None, "{label}: retained Tools pixels differ from full repaint");
+        };
+        st.paint_tools_retained(null_mut(), cw, ch);
+        assert!(st.tools_retained && !st.repaint_full && !st.page_backdrop_dirty);
+        check(&mut st, "installed neutral");
+        let backdrop_ptr = st.tools_backdrop.as_ref().unwrap().pixels().as_ptr() as usize;
+        let vm = st.make_tools_vm();
+        let g = tools_layout(1252.0, 920.0, &vm);
+        let copy = g.copy_btn.unwrap();
+        let refresh = g.refresh_btn.unwrap();
+        st.on_mouse_move(copy.cx(), copy.cy());
+        assert_eq!(st.hover, Some(Hit::ToolsCopyPath));
+        assert!(!st.repaint_full && st.pending_damage.iter().all(|r| r.w < 240.0 && r.h < 80.0));
+        st.paint_tools_retained(null_mut(), cw, ch);
+        check(&mut st, "copy hover");
+        st.on_mouse_move(refresh.cx(), refresh.cy());
+        assert_eq!(st.hover, Some(Hit::ToolsRefresh));
+        st.paint_tools_retained(null_mut(), cw, ch);
+        check(&mut st, "refresh hover");
+        st.on_lbutton_down(copy.cx(), copy.cy());
+        assert_eq!(st.pressed, Some(Hit::ToolsCopyPath));
+        st.paint_tools_retained(null_mut(), cw, ch);
+        check(&mut st, "copy pressed");
+        st.on_mouse_move(2.0, 2.0);
+        st.paint_tools_retained(null_mut(), cw, ch);
+        check(&mut st, "outside with pressed cleared or retained");
+        assert_eq!(st.tools_backdrop.as_ref().unwrap().pixels().as_ptr() as usize, backdrop_ptr, "local hover/press repaints reuse the dimmed page cache");
+        st.on_lbutton_up(2.0, 2.0);
+        st.close_tools();
+        assert!(st.tools_backdrop.is_none() && st.tools_baseline.is_none() && !st.tools_retained, "closing releases both extra full-frame surfaces");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

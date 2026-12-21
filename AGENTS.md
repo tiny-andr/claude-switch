@@ -104,6 +104,8 @@ Linux 只构建 CLI：`cargo build --release --locked --bin ClaudeSwitchCli`，�
 | `src/i18n.rs` | 界面文案表、语言选择、`prefs.json`（语言、`mask_keys` 默认 true、`autostart_default_applied` 一次性标记；不存实时自启状态）、按语言估算文本宽度与旧工具行菜单布局（工具行现仅历史/测试）。 |
 | `src/clipboard.rs` | 仅 Windows：用户显式点击 Hero 的 Base URL / Auth Key 复制或编辑页复制已保存 Key 时写剪贴板；复制源始终是完整原值，不受屏幕打码影响。 |
 | `src/templates.rs` | 内嵌的 Anthropic Messages 兼容供应商模板（编译期静态数据、运行时零网络）；含拉取过滤与推荐模型兜底清单。 |
+| `src/tools.rs` | GUI 与 CLI 共用的 Claude Code 工具后端：扫描真实 `claude.exe`（含 npm 外壳解析）、官方 `latest` 更新提示、受控的官方原生安装与当前用户 PATH 补登记。测试注入探测/路径闭包，只走回环 mock；真实安装仅限已授权的测试 VM。 |
+| `src/ui/view_tools.rs` | 「工具」面板纯绘制（扫描/未安装/安装中/已安装与更新提示/失败/修复）；几何与 VM 在 `view.rs`，状态与线程在 `ui.rs`。 |
 | `src/log.rs` | 脱敏业务日志，写入应用数据目录，超 1 MiB 轮转。 |
 | `src/ui.rs` | GUI 控制器：状态机、命中测试、交互、后台线程回收、消息循环；顶层为标准 `WS_OVERLAPPEDWINDOW`，标题栏/边框/阴影/圆角及跨屏 DPI 建议由 Windows/DWM 管理，客户区由应用自绘。文件很大，改动前先定位对应 `impl UiState` 方法。设置弹窗走保留式合成：`frame_surface`/`settings_backdrop`/`settings_baseline`；仅鼠标悬停变化用 `invalidate_hover_move` 恢复并裁剪重绘旧/新高亮矩形，状态变化才用 `invalidate()` 重建整帧；纯弹层动画可用 `invalidate_overlay_only()` 保留压暗页面缓存。 |
 | `src/ui/paint.rs`、`icons.rs`、`theme.rs` | 自绘引擎 `Canvas`（逻辑像素；GDI ClearType 文本、CPU 解析覆盖率光栅化几何/圆角裁剪、BitBlt 提交）、矢量图标、设计 token。圆角毛刺必须在光栅化层修，不要逐控件打补丁。`Canvas` 为持久帧复用提供同尺寸 `copy_all_from`/`copy_rect_from`（GDI flush 后原始像素拷贝），不得用于绕过裁剪/命中或另画一套控件。 |

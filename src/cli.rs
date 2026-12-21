@@ -85,6 +85,8 @@ enum Command {
     Undo { json: bool },
     Export { out: PathBuf, force: bool, json: bool },
     Import { input: PathBuf, json: bool },
+    ToolsStatus { json: bool },
+    ToolsInstall { json: bool },
 }
 
 impl Command {
@@ -101,6 +103,8 @@ impl Command {
                 | Self::Undo { json: true }
                 | Self::Export { json: true, .. }
                 | Self::Import { json: true, .. }
+                | Self::ToolsStatus { json: true }
+                | Self::ToolsInstall { json: true }
         )
     }
 
@@ -117,6 +121,8 @@ impl Command {
             Self::Undo { .. } => Some("undo"),
             Self::Export { .. } => Some("export"),
             Self::Import { .. } => Some("import"),
+            Self::ToolsStatus { .. } => Some("tools.status"),
+            Self::ToolsInstall { .. } => Some("tools.install"),
         }
     }
 }
@@ -345,6 +351,18 @@ trait Backend {
     fn vault_path(&mut self) -> Result<PathBuf, CliFailure>;
     fn apply(&mut self, service: &mut AppService, provider_id: u64, model: &str) -> Result<ApplyOutcome, ApplyError>;
     fn undo(&mut self, service: &mut AppService) -> Result<SwitchRecord, String>;
+
+    fn tool_status(&mut self) -> Result<crate::tools::ClaudeStatus, CliFailure> {
+        Err(CliFailure::state_error("Tool status is unavailable in this backend", "not implemented"))
+    }
+
+    fn tool_release(&mut self, current: &str) -> Result<crate::tools::ReleaseCheckResult, CliFailure> {
+        Ok(crate::tools::check_latest_for(current, &AtomicBool::new(false), crate::tools::RELEASE_TIMEOUT))
+    }
+
+    fn tool_install(&mut self) -> Result<crate::tools::InstallOutcome, CliFailure> {
+        Err(CliFailure::state_error("Tool installation is unavailable in this backend", "not implemented"))
+    }
 }
 
 struct RealBackend {
@@ -398,6 +416,31 @@ impl Backend for RealBackend {
     fn undo(&mut self, service: &mut AppService) -> Result<SwitchRecord, String> {
         service.undo_last()
     }
+
+    fn tool_status(&mut self) -> Result<crate::tools::ClaudeStatus, CliFailure> {
+        // Read-only: no vault, Claude config, or single-writer lock is opened.
+        Ok(crate::tools::inspect_claude())
+    }
+
+    fn tool_install(&mut self) -> Result<crate::tools::InstallOutcome, CliFailure> {
+        // Installation changes shared user state: serialize with GUI and other CLI writers.
+        self.ensure_guard()?;
+        crate::tools::install_latest_claude().map_err(tool_install_failure)
+    }
+}
+
+fn tool_install_failure(err: crate::tools::InstallError) -> CliFailure {
+    use crate::tools::InstallErrorKind as K;
+    let (exit, message, hint) = match err.kind {
+        K::UnsupportedPlatform => (EXIT_FAILURE, "Installing Claude Code is supported on Windows only.".to_string(), "Run this command on Windows 10 1809+ or Windows Server 2019+."),
+        K::ExistingInstallUnusable => (EXIT_BLOCKED, "A Claude Code installation was found but could not run; nothing was installed or changed.".to_string(), "Repair the existing installation first, then run tools status claude-code again."),
+        K::PowerShellMissing => (EXIT_FAILURE, "Windows PowerShell is required to run the official Claude Code installer.".to_string(), "Repair or enable Windows PowerShell 5.1, then retry."),
+        K::LaunchFailed => (EXIT_FAILURE, "Could not start the official Claude Code installer.".to_string(), "Check that Windows can start programs and that security software is not blocking PowerShell, then retry."),
+        K::InstallerFailed(code) => (EXIT_FAILURE, format!("The official Claude Code installer failed{}.", code.map_or(String::new(), |c| format!(" (exit code {c})"))), "Check the network or proxy, make sure downloads.claude.ai is reachable and no other installer is running, then retry."),
+        K::PathUpdateFailed => (EXIT_FAILURE, "Claude Code was installed, but its bin directory could not be added to the current user's PATH.".to_string(), "Check permissions on your user environment, then retry installation to finish PATH setup."),
+        K::VerificationFailed => (EXIT_FAILURE, "The installer finished, but a working Claude Code binary could not be verified.".to_string(), "Wait briefly for security software to finish scanning, then retry installation to repair it."),
+    };
+    CliFailure { exit, code: err.code(), message, hint, retryable: err.retryable() }
 }
 
 struct Rendered {
@@ -471,6 +514,7 @@ fn execute_args(args: &[OsString], backend: &mut dyn Backend) -> Rendered {
                 Some("undo") => Some("undo"),
                 Some("export") => Some("export"),
                 Some("import") => Some("import"),
+                Some("tools") => Some("tools"),
                 _ => None,
             });
             return Rendered::failure(name, &failure, json_hint);
@@ -490,6 +534,8 @@ fn execute_args(args: &[OsString], backend: &mut dyn Backend) -> Rendered {
         Command::Undo { .. } => command_undo(backend, json),
         Command::Export { out, force, .. } => command_export(backend, out, *force, json),
         Command::Import { input, .. } => command_import(backend, input, json),
+        Command::ToolsStatus { .. } => command_tools_status(backend, json),
+        Command::ToolsInstall { .. } => command_tools_install(backend, json),
     };
     match result {
         Ok(stdout) => Rendered::ok(stdout),
@@ -548,7 +594,18 @@ fn parse_args(args: &[OsString]) -> Result<Command, CliFailure> {
         "apply" => parse_apply(&rest[1..], json),
         "export" => parse_export(&rest[1..], json),
         "import" => parse_import(&rest[1..], json),
+        "tools" => parse_tools(&rest[1..], json),
         _ => Err(CliFailure::usage("Unknown command or option.")),
+    }
+}
+
+fn parse_tools(args: &[&str], json: bool) -> Result<Command, CliFailure> {
+    match args {
+        ["status", "claude-code"] => Ok(Command::ToolsStatus { json }),
+        ["install", "claude-code"] => Ok(Command::ToolsInstall { json }),
+        _ => Err(CliFailure::usage(
+            "tools supports: status claude-code [--json] | install claude-code [--json].",
+        )),
     }
 }
 
@@ -945,8 +1002,8 @@ USAGE\n\
   ClaudeSwitchCli undo [--json]\n\
   ClaudeSwitchCli export --out <FILE> [--force] [--json]\n\
   ClaudeSwitchCli import --in <FILE> [--json]\n\
+  ClaudeSwitchCli tools <status|install> claude-code [--json]\n\
   ClaudeSwitchCli --version | --help\n\
-\n\
 COMMANDS\n\
   providers  List saved providers/models; current=yes marks the on-disk config.\n\
   add/edit/remove  Manage saved providers under the single-writer lock; never touch Claude config.\n\
@@ -956,12 +1013,13 @@ COMMANDS\n\
   undo       Restore fields changed by the last successful apply.\n\
   export     Write visible providers to a plaintext JSON file (contains keys; 0600 on Unix).\n\
   import     Merge providers from an export file into the vault; never touches Claude config.\n\
+  tools status|install  Read Claude Code version/path/update hint, or install native latest (no-op if present).\n\
 \n\
 CONTRACT\n\
   Key flags for add/edit: --key-file <FILE> (or -), --key-stdin, or piped stdin; --key <KEY> exists but lands in history/ps.\n\
-  Close the GUI before running any command. apply/undo keep session guards; start a new session after applying.\n\
+  Close the GUI before commands that write state. apply/undo keep session guards; start a new session after applying.\n\
   --json prints one compact object on stdout, including errors. Keys are never printed.\n\
-  Exit: 0 ok (already active counts), 2 usage/not found/invalid input, 3 busy/retry, 4 blocked, 5 failure.\n",
+  Exit: 0 ok (already active/installed counts), 2 usage/not found/invalid input, 3 busy/retry, 4 blocked, 5 failure.\n",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -980,6 +1038,66 @@ struct FailDto<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     command: Option<&'a str>,
     error: ErrorDto<'a>,
+}
+
+#[derive(Serialize)]
+struct ToolInstallationDto {
+    source: &'static str,
+    version: Option<String>,
+    binary_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    launcher_path: Option<String>,
+    on_path: bool,
+    healthy: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issue: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct ToolUpdateDto {
+    channel: &'static str,
+    state: &'static str,
+    installed_version: Option<String>,
+    latest_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    http_status: Option<u16>,
+    elapsed_ms: u64,
+}
+
+#[derive(Serialize)]
+struct ToolsStatusDto {
+    ok: bool,
+    schema: u32,
+    command: &'static str,
+    tool: &'static str,
+    supported: bool,
+    installed: bool,
+    version: Option<String>,
+    binary_path: Option<String>,
+    source: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    launcher_path: Option<String>,
+    on_path: bool,
+    multiple: bool,
+    installations: Vec<ToolInstallationDto>,
+    update: ToolUpdateDto,
+}
+
+#[derive(Serialize)]
+struct ToolsInstallDto {
+    ok: bool,
+    schema: u32,
+    command: &'static str,
+    tool: &'static str,
+    channel: &'static str,
+    already_installed: bool,
+    version: String,
+    binary_path: String,
+    source: &'static str,
+    on_path: bool,
+    path_added: bool,
 }
 
 #[derive(Serialize)]
@@ -1498,6 +1616,159 @@ fn map_check_failure(result: &KeyCheckResult) -> CliFailure {
         KeyCheckStatus::ProtocolError => CliFailure::protocol_error(summary),
         KeyCheckStatus::InvalidInput => CliFailure::invalid_provider(summary),
         _ => CliFailure::http_error(summary, result.http_status),
+    }
+}
+
+fn lo_path(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+fn tool_update_dto(result: Option<crate::tools::ReleaseCheckResult>, current: Option<&str>) -> ToolUpdateDto {
+    use crate::tools::{ReleaseFailure, ReleaseState};
+    let Some(result) = result else {
+        return ToolUpdateDto {
+            channel: crate::tools::CHANNEL,
+            state: "not_applicable",
+            installed_version: current.map(str::to_string),
+            latest_version: None,
+            reason: None,
+            http_status: None,
+            elapsed_ms: 0,
+        };
+    };
+    let (state, reason) = match &result.state {
+        ReleaseState::UpToDate => ("up_to_date", None),
+        ReleaseState::UpdateAvailable { .. } => ("update_available", None),
+        ReleaseState::Unknown { reason } => ("unknown", Some(*reason)),
+    };
+    let reason = reason.map(|r: ReleaseFailure| r.code());
+    ToolUpdateDto {
+        channel: result.channel,
+        state,
+        installed_version: Some(result.installed_version),
+        latest_version: result.latest_version,
+        reason,
+        http_status: result.http_status,
+        elapsed_ms: result.elapsed_ms,
+    }
+}
+
+fn human_tool_status(status: &crate::tools::ClaudeStatus, update: &ToolUpdateDto) -> String {
+    let mut out = String::new();
+    if !status.supported {
+        out.push_str("Claude Code tooling: unsupported on this platform\n");
+        return out;
+    }
+    let Some(primary) = status.primary() else {
+        out.push_str("Claude Code: not installed\n");
+        out.push_str("Update: not checked\n");
+        return out;
+    };
+    if primary.healthy() {
+        out.push_str(&format!("Claude Code: installed ({})\n", primary.source.as_str()));
+        out.push_str(&format!("Version: {}\n", primary.version.as_deref().unwrap_or("unknown")));
+    } else {
+        out.push_str("Claude Code: installation found but not usable\n");
+        out.push_str(&format!("Issue: {}\n", primary.issue.map_or("unknown", |i| i.code())));
+    }
+    out.push_str(&format!("Binary: {}\n", lo_path(&primary.binary_path)));
+    if let Some(launcher) = &primary.launcher_path {
+        out.push_str(&format!("Launcher: {}\n", lo_path(launcher)));
+    }
+    out.push_str(&format!("PATH: {}\n", if primary.on_path { "available" } else { "not on PATH" }));
+    if update.state != "not_applicable" {
+        let line = match update.state {
+            "up_to_date" => format!("up to date (latest {})", update.latest_version.as_deref().unwrap_or("unknown")),
+            "update_available" => format!("update available: {} (installed {}, latest channel)", update.latest_version.as_deref().unwrap_or("unknown"), update.installed_version.as_deref().unwrap_or("unknown")),
+            "unknown" => format!("unable to check ({})", update.reason.unwrap_or("unknown")),
+            _ => "not checked".to_string(),
+        };
+        out.push_str(&format!("Update: {line}\n"));
+    }
+    if status.installations.len() > 1 {
+        out.push_str("Other installations:\n");
+        for (i, inst) in status.installations.iter().enumerate() {
+            if Some(i) == status.primary_index() { continue; }
+            out.push_str(&format!("  {} {} ({}){}\n", inst.source.as_str(), inst.version.as_deref().unwrap_or("unusable"), lo_path(&inst.binary_path), if inst.on_path { " [on PATH]" } else { "" }));
+        }
+    }
+    out
+}
+
+fn command_tools_status(backend: &mut dyn Backend, json: bool) -> Result<String, CliFailure> {
+    let status = backend.tool_status()?;
+    let current = status.current_version().map(str::to_string);
+    let release = match current.as_deref() {
+        Some(version) => Some(backend.tool_release(version)?),
+        None => None,
+    };
+    let update = tool_update_dto(release, current.as_deref());
+    if json {
+        let primary = status.primary();
+        let dto = ToolsStatusDto {
+            ok: true,
+            schema: SCHEMA,
+            command: "tools.status",
+            tool: "claude-code",
+            supported: status.supported,
+            installed: status.installed(),
+            version: primary.and_then(|p| p.version.clone()),
+            binary_path: primary.map(|p| lo_path(&p.binary_path)),
+            source: primary.map(|p| p.source.as_str()),
+            launcher_path: primary.and_then(|p| p.launcher_path.as_ref().map(|l| lo_path(l))),
+            on_path: primary.is_some_and(|p| p.on_path),
+            multiple: status.installations.len() > 1,
+            installations: status.installations.iter().map(|p| ToolInstallationDto {
+                source: p.source.as_str(),
+                version: p.version.clone(),
+                binary_path: lo_path(&p.binary_path),
+                launcher_path: p.launcher_path.as_ref().map(|l| lo_path(l)),
+                on_path: p.on_path,
+                healthy: p.healthy(),
+                issue: p.issue.map(|e| e.code()),
+            }).collect(),
+            update,
+        };
+        Ok(compact_json(&dto))
+    } else {
+        Ok(human_tool_status(&status, &update))
+    }
+}
+
+fn command_tools_install(backend: &mut dyn Backend, json: bool) -> Result<String, CliFailure> {
+    let outcome = backend.tool_install()?;
+    if json {
+        let dto = ToolsInstallDto {
+            ok: true,
+            schema: SCHEMA,
+            command: "tools.install",
+            tool: "claude-code",
+            channel: crate::tools::CHANNEL,
+            already_installed: outcome.already_installed,
+            version: outcome.version,
+            binary_path: lo_path(&outcome.binary_path),
+            source: outcome.source.as_str(),
+            on_path: outcome.on_path,
+            path_added: outcome.path_added,
+        };
+        Ok(compact_json(&dto))
+    } else if outcome.already_installed {
+        let change = if outcome.path_added { "added the native bin directory to current user PATH; open a new terminal to use claude" } else { "no changes were made" };
+        Ok(format!(
+            "Claude Code {} is already installed ({}) and left unchanged; {}.\nBinary: {}\nPATH: {}\n",
+            outcome.version,
+            outcome.source.as_str(),
+            change,
+            lo_path(&outcome.binary_path),
+            if outcome.on_path { "available" } else { "not on PATH" },
+        ))
+    } else {
+        Ok(format!(
+            "Installed Claude Code {} (native, latest channel).\nBinary: {}\nPATH: {}\n",
+            outcome.version,
+            lo_path(&outcome.binary_path),
+            if outcome.path_added { "added to current user PATH; open a new terminal to use claude" } else if outcome.on_path { "already available" } else { "not on PATH" },
+        ))
     }
 }
 
@@ -3771,5 +4042,201 @@ mod tests {
         assert_eq!(human_export.exit, 0);
         assert!(human_export.stdout.contains("Exported 1 provider(s)"));
         assert!(!human_export.stdout.contains(KEY));
+    }
+
+    struct ToolsBackend {
+        status: crate::tools::ClaudeStatus,
+        release: Option<crate::tools::ReleaseCheckResult>,
+        install: Result<crate::tools::InstallOutcome, crate::tools::InstallError>,
+        release_current: Option<String>,
+        install_calls: usize,
+    }
+
+    impl ToolsBackend {
+        fn new(status: crate::tools::ClaudeStatus) -> Self {
+            Self { status, release: None, install: Err(crate::tools::InstallError { kind: crate::tools::InstallErrorKind::LaunchFailed }), release_current: None, install_calls: 0 }
+        }
+    }
+
+    impl Backend for ToolsBackend {
+        fn open(&mut self) -> Result<AppService, CliFailure> { panic!("tools commands must not open the vault") }
+        fn vault_path(&mut self) -> Result<PathBuf, CliFailure> { panic!("tools commands must not open the vault") }
+        fn apply(&mut self, _: &mut AppService, _: u64, _: &str) -> Result<ApplyOutcome, ApplyError> { unreachable!() }
+        fn undo(&mut self, _: &mut AppService) -> Result<SwitchRecord, String> { unreachable!() }
+        fn tool_status(&mut self) -> Result<crate::tools::ClaudeStatus, CliFailure> { Ok(self.status.clone()) }
+        fn tool_release(&mut self, current: &str) -> Result<crate::tools::ReleaseCheckResult, CliFailure> {
+            self.release_current = Some(current.to_string());
+            Ok(self.release.clone().unwrap_or_else(|| crate::tools::check_latest_for_at("http://127.0.0.1:9/never", current, &AtomicBool::new(true), std::time::Duration::from_secs(1))))
+        }
+        fn tool_install(&mut self) -> Result<crate::tools::InstallOutcome, CliFailure> {
+            self.install_calls += 1;
+            self.install.clone().map_err(tool_install_failure)
+        }
+    }
+
+    fn sample_install() -> crate::tools::ClaudeInstallation {
+        crate::tools::ClaudeInstallation {
+            source: crate::tools::InstallSource::Npm,
+            version: Some("2.1.353".into()),
+            binary_path: PathBuf::from(r"C:\Users\demo\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe"),
+            launcher_path: Some(PathBuf::from(r"C:\Users\demo\AppData\Roaming\npm\claude.cmd")),
+            on_path: true,
+            issue: None,
+        }
+    }
+
+    #[test]
+    fn tools_status_not_installed_is_successful_json_without_update_request() {
+        let mut backend = ToolsBackend::new(crate::tools::ClaudeStatus { supported: true, installations: vec![], active: None });
+        let r = execute_args(&os_args(&["tools", "status", "claude-code", "--json"]), &mut backend);
+        assert_eq!(r.exit, 0, "stderr={}", r.stderr);
+        assert!(r.stderr.is_empty());
+        assert_eq!(r.stdout.lines().count(), 1);
+        let v = json(&r.stdout);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["command"], "tools.status");
+        assert_eq!(v["tool"], "claude-code");
+        assert_eq!(v["installed"], false);
+        assert!(v["version"].is_null());
+        assert!(v["binary_path"].is_null());
+        assert_eq!(v["installations"].as_array().unwrap().len(), 0);
+        assert_eq!(v["update"]["state"], "not_applicable");
+        assert!(backend.release_current.is_none(), "no installed version means no network check");
+        let h = execute_args(&os_args(&["tools", "status", "claude-code"]), &mut backend);
+        assert_eq!(h.exit, 0);
+        assert_eq!(h.stdout, "Claude Code: not installed\nUpdate: not checked\n");
+    }
+
+    #[test]
+    fn tools_status_reports_actual_binary_update_hint_and_offline_truthfully() {
+        let mut backend = ToolsBackend::new(crate::tools::ClaudeStatus { supported: true, installations: vec![sample_install()], active: Some(0) });
+        backend.release = Some(crate::tools::ReleaseCheckResult {
+            channel: "latest", installed_version: "2.1.353".into(), latest_version: Some("2.1.354".into()),
+            state: crate::tools::ReleaseState::UpdateAvailable { latest: "2.1.354".into() }, http_status: Some(200), elapsed_ms: 12,
+        });
+        let r = execute_args(&os_args(&["tools", "status", "claude-code", "--json"]), &mut backend);
+        assert_eq!(r.exit, 0);
+        let v = json(&r.stdout);
+        assert_eq!(v["installed"], true);
+        assert_eq!(v["source"], "npm");
+        assert_eq!(v["version"], "2.1.353");
+        assert!(v["binary_path"].as_str().unwrap().ends_with(r"claude-code\bin\claude.exe"));
+        assert!(v["launcher_path"].as_str().unwrap().ends_with(r"npm\claude.cmd"));
+        assert_eq!(v["on_path"], true);
+        assert_eq!(v["update"]["state"], "update_available");
+        assert_eq!(v["update"]["latest_version"], "2.1.354");
+        assert_eq!(backend.release_current.as_deref(), Some("2.1.353"));
+        let h = execute_args(&os_args(&["tools", "status", "claude-code"]), &mut backend);
+        assert_eq!(h.exit, 0);
+        assert!(h.stdout.contains("Version: 2.1.353"));
+        assert!(h.stdout.contains("update available: 2.1.354"));
+        assert!(h.stdout.contains(r"claude-code\bin\claude.exe"));
+
+        backend.release = Some(crate::tools::ReleaseCheckResult {
+            channel: "latest", installed_version: "2.1.353".into(), latest_version: None,
+            state: crate::tools::ReleaseState::Unknown { reason: crate::tools::ReleaseFailure::Http(403) }, http_status: Some(403), elapsed_ms: 20,
+        });
+        let offline = execute_args(&os_args(&["tools", "status", "claude-code", "--json"]), &mut backend);
+        assert_eq!(offline.exit, 0, "local status is still a successful read");
+        let v = json(&offline.stdout);
+        assert_eq!(v["installed"], true);
+        assert_eq!(v["update"]["state"], "unknown");
+        assert_eq!(v["update"]["reason"], "http_error");
+        assert_eq!(v["update"]["http_status"], 403);
+        assert!(v["update"]["latest_version"].is_null());
+        let human = execute_args(&os_args(&["tools", "status", "claude-code"]), &mut backend);
+        assert!(human.stdout.contains("unable to check (http_error)"));
+        assert!(!human.stdout.to_ascii_lowercase().contains("up to date"));
+    }
+
+    #[test]
+    fn tools_install_json_human_idempotency_and_failure_exit_codes() {
+        let mut backend = ToolsBackend::new(crate::tools::ClaudeStatus { supported: true, installations: vec![], active: None });
+        backend.install = Ok(crate::tools::InstallOutcome { already_installed: false, version: "2.1.353".into(), binary_path: PathBuf::from(r"C:\Users\demo\.local\bin\claude.exe"), source: crate::tools::InstallSource::Native, on_path: true, path_added: true });
+        let r = execute_args(&os_args(&["tools", "install", "claude-code", "--json"]), &mut backend);
+        assert_eq!(r.exit, 0, "stderr={}", r.stderr);
+        assert_eq!(r.stdout.lines().count(), 1);
+        let v = json(&r.stdout);
+        assert_eq!(v["command"], "tools.install");
+        assert_eq!(v["channel"], "latest");
+        assert_eq!(v["already_installed"], false);
+        assert_eq!(v["version"], "2.1.353");
+        assert_eq!(v["source"], "native");
+        assert_eq!(v["on_path"], true);
+        assert_eq!(v["path_added"], true);
+        let human = execute_args(&os_args(&["tools", "install", "claude-code"]), &mut backend);
+        assert_eq!(human.exit, 0);
+        assert!(human.stdout.contains("Installed Claude Code 2.1.353 (native, latest channel)."));
+        assert!(human.stdout.contains("open a new terminal"));
+        assert_eq!(backend.install_calls, 2);
+
+        backend.install = Ok(crate::tools::InstallOutcome { already_installed: true, version: "2.1.353".into(), binary_path: PathBuf::from(r"C:\npm\claude.exe"), source: crate::tools::InstallSource::Npm, on_path: true, path_added: false });
+        let noop = execute_args(&os_args(&["tools", "install", "claude-code", "--json"]), &mut backend);
+        assert_eq!(noop.exit, 0);
+        let v = json(&noop.stdout);
+        assert_eq!(v["already_installed"], true);
+        assert_eq!(v["source"], "npm");
+        assert_eq!(v["path_added"], false);
+        let human_noop = execute_args(&os_args(&["tools", "install", "claude-code"]), &mut backend);
+        assert_eq!(human_noop.exit, 0);
+        assert!(human_noop.stdout.contains("left unchanged; no changes were made."));
+
+        // Existing off-PATH native install: the installer is not rerun, only user PATH is repaired.
+        backend.install = Ok(crate::tools::InstallOutcome { already_installed: true, version: "2.1.353".into(), binary_path: PathBuf::from(r"C:\Users\demo\.local\bin\claude.exe"), source: crate::tools::InstallSource::Native, on_path: true, path_added: true });
+        let repaired = execute_args(&os_args(&["tools", "install", "claude-code", "--json"]), &mut backend);
+        assert_eq!(repaired.exit, 0);
+        let v = json(&repaired.stdout);
+        assert_eq!(v["already_installed"], true);
+        assert_eq!(v["source"], "native");
+        assert_eq!(v["path_added"], true);
+        let human_repaired = execute_args(&os_args(&["tools", "install", "claude-code"]), &mut backend);
+        assert!(human_repaired.stdout.contains("left unchanged; added the native bin directory to current user PATH; open a new terminal"));
+
+        backend.install = Err(crate::tools::InstallError { kind: crate::tools::InstallErrorKind::ExistingInstallUnusable });
+        let blocked = execute_args(&os_args(&["tools", "install", "claude-code", "--json"]), &mut backend);
+        assert_eq!(blocked.exit, EXIT_BLOCKED);
+        let v = json(&blocked.stdout);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["command"], "tools.install");
+        assert_eq!(v["error"]["code"], "INSTALL_UNUSABLE");
+        assert_eq!(v["error"]["retryable"], false);
+
+        backend.install = Err(crate::tools::InstallError { kind: crate::tools::InstallErrorKind::InstallerFailed(Some(1)) });
+        let failed = execute_args(&os_args(&["tools", "install", "claude-code", "--json"]), &mut backend);
+        assert_eq!(failed.exit, EXIT_FAILURE);
+        let v = json(&failed.stdout);
+        assert_eq!(v["error"]["code"], "INSTALL_FAILED");
+        assert!(v["error"]["message"].as_str().unwrap().contains("exit code 1"));
+        assert_eq!(v["error"]["retryable"], true);
+    }
+
+    #[test]
+    fn tools_parser_rejects_unknown_tool_extra_args_and_channel_flags() {
+        let mut backend = UnusedBackend;
+        for args in [
+            &["tools"][..],
+            &["tools", "status", "other-tool", "--json"],
+            &["tools", "install", "claude-code", "--channel", "stable", "--json"],
+            &["tools", "update", "claude-code", "--json"],
+        ] {
+            let r = execute_args(&os_args(args), &mut backend);
+            assert_eq!(r.exit, EXIT_USAGE, "args={args:?}");
+            if args.contains(&"--json") {
+                let v = json(&r.stdout);
+                assert_eq!(v["ok"], false, "args={args:?}");
+                assert_eq!(v["command"], "tools", "args={args:?}");
+                assert_eq!(v["error"]["code"], "USAGE", "args={args:?}");
+            } else {
+                assert!(r.stdout.is_empty(), "args={args:?}");
+                assert!(r.stderr.contains("error[USAGE]"), "args={args:?}");
+            }
+        }
+        let r = execute_args(&os_args(&["tools", "install", "claude-code", "--channel", "stable", "--json"]), &mut backend);
+        let v = json(&r.stdout);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["command"], "tools");
+        assert_eq!(v["error"]["code"], "USAGE");
+        assert_eq!(parse_args(&os_args(&["tools", "status", "claude-code", "--json"])).unwrap(), Command::ToolsStatus { json: true });
+        assert_eq!(parse_args(&os_args(&["tools", "install", "claude-code"])).unwrap(), Command::ToolsInstall { json: false });
     }
 }

@@ -51,11 +51,13 @@ pub enum Icon {
     Spinner,
     /// Settings gear (not part of the original design sprite).
     Settings,
+    /// Toolbox: install/maintenance tools entry (not part of the original design sprite).
+    Tools,
 }
 
 /// 文件内唯一的图标清单（sprite.txt 的 20 个 + Sliders 品牌标记 + Spinner）：`Icon` 的判别值即此处的下标
 /// （测试会核对顺序）。任务里说的“21 个图标”指 20 个 sprite 图标加品牌标记 Sliders；Spinner 是第 22 个变体。
-const ALL_ICONS: [Icon; 23] = [
+const ALL_ICONS: [Icon; 24] = [
     Icon::Refresh,
     Icon::Plus,
     Icon::Pencil,
@@ -79,8 +81,9 @@ const ALL_ICONS: [Icon; 23] = [
     Icon::Sliders,
     Icon::Spinner,
     Icon::Settings,
+    Icon::Tools,
 ];
-const _: () = assert!(ALL_ICONS.len() == 23);
+const _: () = assert!(ALL_ICONS.len() == 24);
 
 /// 设计稿 viewBox 边长。
 const VIEWBOX: f32 = 24.0;
@@ -340,7 +343,7 @@ fn push_corner_arc(pts: &mut Vec<(f32, f32)>, cx: f32, cy: f32, rx: f32, ry: f32
 
 /// 返回首次展平后的图标几何；`OnceLock` 保证线程安全且只解析一次。
 fn glyph(icon: Icon) -> &'static Glyph {
-    static GLYPHS: OnceLock<[Glyph; 23]> = OnceLock::new();
+    static GLYPHS: OnceLock<[Glyph; 24]> = OnceLock::new();
     let all = GLYPHS.get_or_init(|| std::array::from_fn(|i| build(ALL_ICONS[i])));
     match all.get(icon as usize) {
         Some(g) => g,
@@ -449,6 +452,12 @@ fn build(icon: Icon) -> Glyph {
             g.circle(12.0, 12.0, 6.4);
             g.circle(12.0, 12.0, 2.35);
             g.path("M12 2.6v3M12 18.4v3M2.6 12h3M18.4 12h3M5.35 5.35l2.12 2.12M16.53 16.53l2.12 2.12M18.65 5.35l-2.12 2.12M7.47 16.53l-2.12 2.12");
+        }
+        Icon::Tools => {
+            // Rounded toolbox with carrying handle and a small central latch.
+            g.round_rect(3.0, 8.0, 18.0, 12.0, 2.0, 2.0);
+            g.path("M8 8V6a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2");
+            g.path("M3 13h7v1.5h4V13h7");
         }
     }
     g
@@ -943,9 +952,10 @@ mod tests {
 
     #[test]
     fn icon_table_order_matches_discriminants_and_every_icon_has_geometry() {
-        assert_eq!(ALL_ICONS.len(), 23);
+        assert_eq!(ALL_ICONS.len(), 24);
         assert_eq!(Icon::Spinner as usize, 21);
         assert_eq!(Icon::Settings as usize, 22);
+        assert_eq!(Icon::Tools as usize, 23);
         for (i, icon) in ALL_ICONS.iter().enumerate() {
             assert_eq!(*icon as usize, i, "{icon:?} 的判别值与 ALL_ICONS 下标不一致");
             let g = glyph(*icon);
@@ -1204,7 +1214,7 @@ mod tests {
     #[test]
     fn expected_primitive_counts_per_icon() {
         // (开放/闭合折线子路径数, 描边圆数, 实心滑块数)
-        let expected: [(Icon, usize, usize, usize); 23] = [
+        let expected: [(Icon, usize, usize, usize); 24] = [
             (Icon::Refresh, 2, 0, 0),
             (Icon::Plus, 2, 0, 0),
             (Icon::Pencil, 2, 0, 0),
@@ -1228,6 +1238,7 @@ mod tests {
             (Icon::Sliders, 3, 0, 3),
             (Icon::Spinner, 1, 0, 0),
             (Icon::Settings, 8, 2, 0),
+            (Icon::Tools, 3, 0, 0),
         ];
         for (icon, strokes, circles, dots) in expected {
             let g = glyph(icon);
