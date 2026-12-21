@@ -1141,6 +1141,358 @@ pub fn plan_apply(path: &Path, target: &ApplyTarget) -> Result<WritePlan, String
 }
 
 // ---------------------------------------------------------------------------
+// Guarded settings injector: read-only inspection, closed-preset planning, recovery
+// ---------------------------------------------------------------------------
+
+/// Full raw settings text for the read-only viewer. No parsing, normalising, masking or
+/// logging: the viewer shows exactly what is on disk and Copy returns the same text.
+pub fn read_settings_text(path: &Path) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!("未找到 Claude 配置文件（{}）。请先启动 Claude Code 或创建 settings.json。", path.display())
+        } else {
+            format!("读取 Claude 配置文件失败：{}", err)
+        }
+    })?;
+    if bytes.len() > MAX_SETTINGS_BYTES {
+        return Err("配置文件超过 16 MiB，无法在查看窗口中完整呈现".to_string());
+    }
+    // A UTF-8 BOM is encoding metadata rather than visible JSON text; every other byte is
+    // preserved, including whitespace, line endings and secrets.
+    let body = bytes.strip_prefix(&BOM).unwrap_or(&bytes);
+    String::from_utf8(body.to_vec()).map_err(|_| "配置文件不是有效的 UTF-8 文本，无法完整呈现".to_string())
+}
+
+fn read_for_injector(path: &Path) -> Result<Vec<u8>, String> {
+    fs::read(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!("未找到 Claude 配置文件（{}），请先启动 Claude Code 或创建配置文件", path.display())
+        } else {
+            format!("读取 Claude 配置文件失败：{}", err)
+        }
+    })
+}
+
+fn injector_value_in_doc(doc: &ParsedDoc, field: crate::inject::InjectorField) -> crate::inject::InjectorValue {
+    use crate::inject::InjectorValue;
+    use crate::inject::InjectorField;
+    let Some(root) = doc.root.as_object() else { return InjectorValue::Unsupported };
+    if let Some(key) = field.env_key() {
+        return match find_member(root, "env") {
+            None => InjectorValue::Absent,
+            Some(env) => match env.value.as_object() {
+                None => InjectorValue::Unsupported,
+                Some(members) => match find_member(members, key) {
+                    None => InjectorValue::Absent,
+                    Some(m) => match m.value.as_str() {
+                        Some(v) => InjectorValue::Text(v.to_string()),
+                        None => InjectorValue::Unsupported,
+                    },
+                },
+            },
+        };
+    }
+    debug_assert_eq!(field, InjectorField::DefaultMode);
+    match find_member(root, "permissions") {
+        None => InjectorValue::Absent,
+        Some(permissions) => match permissions.value.as_object() {
+            None => InjectorValue::Unsupported,
+            Some(members) => match find_member(members, "defaultMode") {
+                None => InjectorValue::Absent,
+                Some(m) => match m.value.as_str() {
+                    Some(v) => InjectorValue::Text(v.to_string()),
+                    None => InjectorValue::Unsupported,
+                },
+            },
+        },
+    }
+}
+
+/// Fresh read of the four injectable settings. Callers combine this with vault ownership
+/// metadata; the live file is always authoritative for what is currently present.
+pub fn inspect_injector(path: &Path) -> Result<Vec<(crate::inject::InjectorField, crate::inject::InjectorValue)>, String> {
+    let bytes = read_for_injector(path)?;
+    let doc = parse_settings_document(&bytes)?;
+    validate_structure(&doc)?;
+    Ok(crate::inject::InjectorField::ALL
+        .into_iter()
+        .map(|field| (field, injector_value_in_doc(&doc, field)))
+        .collect())
+}
+
+/// A planned injector write. It carries the new encrypted-vault metadata snapshot so the
+/// pending write-ahead record can install exactly that snapshot after a confirmed write.
+pub struct InjectorWritePlan {
+    pub path: PathBuf,
+    pub original: Vec<u8>,
+    pub replacement: Vec<u8>,
+    pub changes: Vec<crate::inject::InjectorChange>,
+    pub next_meta: crate::inject::InjectorMeta,
+}
+
+fn injector_conflict(field: crate::inject::InjectorField) -> String {
+    let path = field.env_key().map(|k| format!("env.{k}")).unwrap_or_else(|| "permissions.defaultMode".to_string());
+    format!("{path} 已被其他程序修改或删除；为保护你的配置，本次没有写入任何字段。")
+}
+
+/// Plan an explicit injector update. `selections` is the complete desired staged state.
+/// Passing `None` never touches an unmanaged value: it only restores/removes fields this
+/// tool owns. Existing different values need `allow_takeover`; writing bypassPermissions
+/// needs `allow_bypass`. Both checks happen before any bytes or vault data are changed.
+pub fn plan_injector(
+    path: &Path,
+    current_meta: &crate::inject::InjectorMeta,
+    selections: &[(crate::inject::InjectorField, Option<String>)],
+    allow_takeover: bool,
+    allow_bypass: bool,
+) -> Result<InjectorWritePlan, String> {
+    use crate::inject::{InjectorChange, InjectorField, InjectorOwnership, InjectorValue};
+    crate::inject::validate_selections(selections)?;
+    current_meta.validate()?;
+    let original = read_for_injector(path)?;
+    let doc = parse_settings_document(&original)?;
+    validate_structure(&doc)?;
+    let root_initial = doc.root.as_object().ok_or_else(|| "配置文件结构错误：根节点必须是 JSON 对象".to_string())?;
+    let had_env_object = matches!(find_member(root_initial, "env"), Some(m) if m.value.as_object().is_some());
+    let had_permissions_object = matches!(find_member(root_initial, "permissions"), Some(m) if m.value.as_object().is_some());
+
+    #[derive(Debug)]
+    struct Action {
+        field: InjectorField,
+        before: Option<String>,
+        after: Option<String>,
+    }
+    let mut actions: Vec<Action> = Vec::new();
+    let mut next_meta = current_meta.clone();
+
+    for (field, desired) in selections {
+        let field = *field;
+        let now = injector_value_in_doc(&doc, field);
+        let owned = current_meta.owned(field).cloned();
+        match desired {
+            Some(target) => {
+                if let Some(entry) = owned.as_ref() {
+                    if now != InjectorValue::Text(entry.written.clone()) {
+                        return Err(injector_conflict(field));
+                    }
+                    if entry.written == *target {
+                        continue;
+                    }
+                    if field == InjectorField::DefaultMode && target == "bypassPermissions" && !allow_bypass {
+                        return Err("bypassPermissions 会跳过大部分权限确认和检查，需要明确确认后才能写入。".to_string());
+                    }
+                    actions.push(Action { field, before: Some(entry.written.clone()), after: Some(target.clone()) });
+                    if let Some(slot) = next_meta.owned_mut(field) {
+                        slot.written = target.clone();
+                    }
+                } else {
+                    match now {
+                        InjectorValue::Absent => {
+                            if field == InjectorField::DefaultMode && target == "bypassPermissions" && !allow_bypass {
+                                return Err("bypassPermissions 会跳过大部分权限确认和检查，需要明确确认后才能写入。".to_string());
+                            }
+                            if field.is_env() && !had_env_object {
+                                next_meta.created_env = true;
+                            }
+                            if field == InjectorField::DefaultMode && !had_permissions_object {
+                                next_meta.created_permissions = true;
+                            }
+                            actions.push(Action { field, before: None, after: Some(target.clone()) });
+                            next_meta.entries.push(InjectorOwnership {
+                                field,
+                                written: target.clone(),
+                                original: None,
+                            });
+                        }
+                        InjectorValue::Text(existing) => {
+                            let same = existing == *target;
+                            if !same && !allow_takeover {
+                                let name = field.env_key().map(|k| format!("env.{k}")).unwrap_or_else(|| "permissions.defaultMode".to_string());
+                                return Err(format!("{name} 已有其他值（{}）。接管并替换会先记住原值，但需要你明确确认。", json_quote(&existing)));
+                            }
+                            if field == InjectorField::DefaultMode && target == "bypassPermissions" && !allow_bypass {
+                                return Err("bypassPermissions 会跳过大部分权限确认和检查，需要明确确认后才能写入。".to_string());
+                            }
+                            if !same {
+                                actions.push(Action { field, before: Some(existing.clone()), after: Some(target.clone()) });
+                            }
+                            // Explicitly choosing an existing value takes ownership without rewriting
+                            // the file. This makes a one-field injection actionable even when the value
+                            // already matches, and remembers that exact pre-injection value for restore.
+                            next_meta.entries.push(InjectorOwnership {
+                                field,
+                                written: target.clone(),
+                                original: Some(existing),
+                            });
+                        }
+                        InjectorValue::Unsupported => {
+                            return Err(format!("{} 的现有值不是字符串，注入器不会改写它。", field.env_key().map(|k| format!("env.{k}")).unwrap_or_else(|| "permissions.defaultMode".to_string())));
+                        }
+                    }
+                }
+            }
+            None => {
+                let Some(entry) = owned else {
+                    // Unmanaged external values, including explicit defaults, stay exactly as they are.
+                    continue;
+                };
+                if now != InjectorValue::Text(entry.written.clone()) {
+                    return Err(injector_conflict(field));
+                }
+                if let Some(orig) = entry.original.clone() {
+                    if orig != entry.written {
+                        actions.push(Action { field, before: Some(entry.written.clone()), after: Some(orig) });
+                    }
+                } else {
+                    actions.push(Action { field, before: Some(entry.written.clone()), after: None });
+                }
+                next_meta.entries.retain(|e| e.field != field);
+            }
+        }
+    }
+
+    // A container is pruned/forgotten only when this tool created it and owns nothing inside it.
+    if !next_meta.entries.iter().any(|e| e.field.is_env()) {
+        next_meta.created_env = false;
+    }
+    if !next_meta.entries.iter().any(|e| e.field == InjectorField::DefaultMode) {
+        next_meta.created_permissions = false;
+    }
+    next_meta.validate()?;
+
+    let mut state = original.clone();
+    for action in &actions {
+        let cur = parse_settings_document(&state)?;
+        let root = cur.root.as_object().ok_or_else(|| "配置文件结构错误：根节点必须是 JSON 对象".to_string())?;
+        match action.after.as_deref() {
+            Some(value) => {
+                if let Some(key) = action.field.env_key() {
+                    match find_member(root, "env") {
+                        None => {
+                            let env_text = format!("{}:{{{}}}", json_quote("env"), member_pair(key, value));
+                            let edit = insert_members_edit(&cur.root, &[env_text])?;
+                            state = apply_edits(&state, vec![edit])?;
+                            next_meta.created_env = true;
+                        }
+                        Some(env) => {
+                            let members = env.value.as_object().ok_or_else(|| "配置文件结构错误：env 必须是 JSON 对象".to_string())?;
+                            if let Some(m) = find_member(members, key) {
+                                if m.value.as_str() != Some(value) {
+                                    state = apply_edits(&state, vec![Edit { start: m.value.start, end: m.value.end, bytes: json_quote(value).into_bytes() }])?;
+                                }
+                            } else {
+                                let edit = insert_members_edit(&env.value, &[member_pair(key, value)])?;
+                                state = apply_edits(&state, vec![edit])?;
+                            }
+                        }
+                    }
+                } else {
+                    match find_member(root, "permissions") {
+                        None => {
+                            let perms_text = format!("{}:{{{}}}", json_quote("permissions"), member_pair("defaultMode", value));
+                            let edit = insert_members_edit(&cur.root, &[perms_text])?;
+                            state = apply_edits(&state, vec![edit])?;
+                            next_meta.created_permissions = true;
+                        }
+                        Some(perms) => {
+                            let members = perms.value.as_object().ok_or_else(|| "配置文件结构错误：permissions 必须是 JSON 对象".to_string())?;
+                            if let Some(m) = find_member(members, "defaultMode") {
+                                if m.value.as_str() != Some(value) {
+                                    state = apply_edits(&state, vec![Edit { start: m.value.start, end: m.value.end, bytes: json_quote(value).into_bytes() }])?;
+                                }
+                            } else {
+                                let edit = insert_members_edit(&perms.value, &[member_pair("defaultMode", value)])?;
+                                state = apply_edits(&state, vec![edit])?;
+                            }
+                        }
+                    }
+                }
+            }
+            None => {
+                if let Some(key) = action.field.env_key() {
+                    let env = env_object_node(&cur).ok_or_else(|| injector_conflict(action.field))?;
+                    let members = env.as_object().ok_or_else(|| "配置文件结构错误：env 必须是 JSON 对象".to_string())?;
+                    let idx = members.iter().position(|m| m.key == key).ok_or_else(|| injector_conflict(action.field))?;
+                    let edit = if members.len() == 1 && current_meta.created_env && !next_meta.entries.iter().any(|e| e.field.is_env()) {
+                        let root_idx = root.iter().position(|m| m.key == "env").ok_or_else(|| injector_conflict(action.field))?;
+                        delete_member_edit(root, root_idx)?
+                    } else {
+                        delete_member_edit(members, idx)?
+                    };
+                    state = apply_edits(&state, vec![edit])?;
+                } else {
+                    let perms = find_member(root, "permissions").map(|m| &m.value).ok_or_else(|| injector_conflict(action.field))?;
+                    let members = perms.as_object().ok_or_else(|| "配置文件结构错误：permissions 必须是 JSON 对象".to_string())?;
+                    let idx = members.iter().position(|m| m.key == "defaultMode").ok_or_else(|| injector_conflict(action.field))?;
+                    let edit = if members.len() == 1 && current_meta.created_permissions && !next_meta.entries.iter().any(|e| e.field == InjectorField::DefaultMode) {
+                        let root_idx = root.iter().position(|m| m.key == "permissions").ok_or_else(|| injector_conflict(action.field))?;
+                        delete_member_edit(root, root_idx)?
+                    } else {
+                        delete_member_edit(members, idx)?
+                    };
+                    state = apply_edits(&state, vec![edit])?;
+                }
+            }
+        }
+    }
+
+    let check = parse_settings_document(&state).map_err(|e| format!("内部错误：注入后的配置无法解析（{e}）"))?;
+    validate_structure(&check)?;
+    // Confirm the planned result really contains every requested value and no stale managed field.
+    for (field, desired) in selections {
+        let expect = match desired {
+            Some(v) => InjectorValue::Text(v.clone()),
+            None => match next_meta.owned(*field) {
+                Some(e) => e.original.as_ref().map(|v| InjectorValue::Text(v.clone())).unwrap_or(InjectorValue::Absent),
+                None => injector_value_in_doc(&check, *field),
+            },
+        };
+        if injector_value_in_doc(&check, *field) != expect {
+            return Err("内部错误：注入结果与请求不一致，已取消写入".to_string());
+        }
+    }
+
+    let changes = actions.into_iter().filter_map(|a| {
+        if a.before == a.after { None } else { Some(InjectorChange { field: a.field, before: a.before, after: a.after }) }
+    }).collect();
+    Ok(InjectorWritePlan { path: path.to_path_buf(), original, replacement: state, changes, next_meta })
+}
+
+/// Apply an injector plan using the same byte recheck and atomic replacement as provider writes.
+pub fn apply_injector_plan(plan: &InjectorWritePlan) -> Result<(), String> {
+    apply_replacement(&plan.path, &plan.original, &plan.replacement)
+}
+
+/// Compare actual live values with a pending injector write's Before/After pairs. Any
+/// non-string or third value makes the operation Mixed, which keeps pending and blocks writes.
+pub fn locate_injector(path: &Path, changes: &[crate::inject::InjectorChange]) -> Result<ChangePosition, String> {
+    use crate::inject::InjectorValue;
+    if changes.is_empty() {
+        return Ok(ChangePosition::Mixed);
+    }
+    let bytes = read_for_injector(path)?;
+    let doc = parse_settings_document(&bytes)?;
+    let mut all_after = true;
+    let mut all_before = true;
+    for change in changes {
+        let now = injector_value_in_doc(&doc, change.field);
+        let matches = |expected: &Option<String>| match expected {
+            Some(v) => now == InjectorValue::Text(v.clone()),
+            None => now == InjectorValue::Absent,
+        };
+        if !matches(&change.after) { all_after = false; }
+        if !matches(&change.before) { all_before = false; }
+    }
+    if all_after {
+        Ok(ChangePosition::After)
+    } else if all_before {
+        Ok(ChangePosition::Before)
+    } else {
+        Ok(ChangePosition::Mixed)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // plan_rollback / locate_record
 // ---------------------------------------------------------------------------
 
@@ -1358,28 +1710,47 @@ fn reject_reparse_target(path: &Path) -> Result<(), String> {
 }
 
 pub fn apply_plan(plan: &WritePlan) -> Result<(), String> {
-    let current = fs::read(&plan.path).map_err(|err| {
+    if plan.is_noop() {
+        let current = fs::read(&plan.path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                format!("未找到 Claude 配置文件（{}），无法应用修改", plan.path.display())
+            } else {
+                format!("读取 Claude 配置文件失败：{}", err)
+            }
+        })?;
+        if current != plan.original {
+            return Err("配置文件在计划生成后发生变化，已取消写入".to_string());
+        }
+        return Ok(());
+    }
+    apply_replacement(&plan.path, &plan.original, &plan.replacement)
+}
+
+/// Atomically replace a settings file only if it still matches the bytes a plan was built
+/// from. Shared by provider switching and the guarded settings injector.
+fn apply_replacement(path: &Path, original: &[u8], replacement: &[u8]) -> Result<(), String> {
+    let current = fs::read(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
-            format!("未找到 Claude 配置文件（{}），无法应用修改", plan.path.display())
+            format!("未找到 Claude 配置文件（{}），无法应用修改", path.display())
         } else {
             format!("读取 Claude 配置文件失败：{}", err)
         }
     })?;
-    if current != plan.original {
+    if current != original {
         return Err("配置文件在计划生成后发生变化，已取消写入".to_string());
     }
-    if plan.is_noop() {
+    if original == replacement {
         return Ok(());
     }
-    reject_reparse_target(&plan.path)?;
+    reject_reparse_target(path)?;
 
     let mut temp: Option<PathBuf> = None;
     for _ in 0..8 {
-        let candidate = temp_candidate(&plan.path);
+        let candidate = temp_candidate(path);
         match OpenOptions::new().write(true).create_new(true).open(&candidate) {
             Ok(mut f) => {
                 let write_res = f
-                    .write_all(&plan.replacement)
+                    .write_all(replacement)
                     .and_then(|_| f.sync_all());
                 drop(f);
                 if let Err(err) = write_res {
@@ -1398,19 +1769,19 @@ pub fn apply_plan(plan: &WritePlan) -> Result<(), String> {
     };
 
     // 替换前再校验一次原始字节，避免计划生成后被其他程序改动。
-    let now = match fs::read(&plan.path) {
+    let now = match fs::read(path) {
         Ok(v) => v,
         Err(err) => {
             let _ = fs::remove_file(&tmp);
             return Err(format!("重新读取 Claude 配置文件失败：{}", err));
         }
     };
-    if now != plan.original {
+    if now != original {
         let _ = fs::remove_file(&tmp);
         return Err("配置文件在计划生成后发生变化，已取消写入".to_string());
     }
 
-    if let Err(err) = fs::rename(&tmp, &plan.path) {
+    if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("原子替换配置文件失败：{}", err));
     }

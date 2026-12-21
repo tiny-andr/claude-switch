@@ -40,6 +40,7 @@ use claude_switch::autostart;
 use claude_switch::i18n::{self, t, tf, tnf, Lang};
 use claude_switch::instance::MAIN_WINDOW_CLASS;
 use claude_switch::guard;
+use claude_switch::inject::{InjectorField, InjectorInspection, InjectorValue};
 use claude_switch::model::{
     mask_key, normalize_models_list_url, AuthMode, Provider, ProviderDraft,
 };
@@ -64,7 +65,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    EM_GETPASSWORDCHAR, EM_SETMARGINS, EM_SETPASSWORDCHAR, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
+    EM_EMPTYUNDOBUFFER, EM_GETPASSWORDCHAR, EM_LINESCROLL, EM_SCROLLCARET, EM_SETSEL, EM_SETLIMITTEXT,
+    EM_SETMARGINS, EM_SETPASSWORDCHAR, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
 };
 use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow,
@@ -72,7 +74,7 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetCapture, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture,
-    SetFocus, VK_DOWN, VK_END, VK_ESCAPE, VK_F10, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR,
+    SetFocus, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F10, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR,
     VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -81,7 +83,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, LoadImageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
     SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage,
     EC_LEFTMARGIN, EC_RIGHTMARGIN, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_LEFT,
-    ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
+    ES_MULTILINE, ES_NOHIDESEL, ES_PASSWORD, ES_READONLY, ES_WANTRETURN, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
     IDC_IBEAM, IMAGE_ICON, LR_DEFAULTCOLOR, MINMAXINFO, MSG, SC_KEYMENU, SM_CXICON, SM_CXSMICON,
     SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWDEFAULT, WM_CHAR,
@@ -90,7 +92,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONUP, WM_RBUTTONDOWN,
     WM_CLOSE, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETICON, WM_SETCURSOR, WM_SIZE,
     WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    WM_SETREDRAW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_VSCROLL,
 };
 
 use self::icons::Icon;
@@ -169,6 +171,8 @@ const ID_EDIT_URL: usize = 131;
 const ID_EDIT_KEY: usize = 133;
 const ID_EDIT_MODELS: usize = 134;
 const ID_EDIT_MODELS_URL: usize = 135;
+/// Read-only raw settings viewer text. Kept separate from the five editable form fields.
+const ID_READER_EDIT: usize = 136;
 
 const EN_SETFOCUS: u32 = 0x0100;
 const EN_KILLFOCUS: u32 = 0x0200;
@@ -359,6 +363,9 @@ enum ModalAction {
     DeleteProvider(u64),
     /// 表单已有内容时，确认用指定模板替换。下标对应 `templates::all()`。
     TemplateConfirm(usize),
+    /// Settings injector: user explicitly confirmed replacing existing values and/or writing
+    /// bypassPermissions. Flags are passed to the guarded backend transaction unchanged.
+    InjectorConfirm { allow_takeover: bool, allow_bypass: bool },
     Error,
 }
 
@@ -378,6 +385,11 @@ enum TabItem {
 
 const fn colorref(argb: u32) -> u32 {
     ((argb & 0xFF) << 16) | (argb & 0xFF00) | ((argb >> 16) & 0xFF)
+}
+
+/// Painted reader viewport background; the native read-only EDIT uses the identical brush.
+fn reader_view_bg() -> u32 {
+    mix(SURFACE_WARM, SURFACE, 58)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -449,6 +461,11 @@ struct UiState {
     hfont_edit: HFONT,
     hfont_mono_ph: HFONT,
     h_models_ph: HWND,
+    /// Native multiline read-only EDIT used only while the settings.json reader is open.
+    h_reader: HWND,
+    reader_brush: HBRUSH,
+    reader_shown: bool,
+    reader_rect: (i32, i32, i32, i32),
     ph_shown: [bool; 2],
     ph_rect: [(i32, i32, i32, i32); 2],
     ph_clipped: [bool; 2],
@@ -557,6 +574,15 @@ struct UiState {
     tools_backdrop: Option<Canvas>,
     tools_baseline: Option<Canvas>,
     tools_retained: bool,
+    /// Fresh live settings.json injector values + vault ownership metadata. Never logged.
+    tools_injector: Option<Result<InjectorInspection, String>>,
+    /// Per-field staged choices in `InjectorField::ALL` order; None = do not inject/restore.
+    tools_inject_staged: [Option<String>; 4],
+    tools_inject_open: Option<usize>,
+    tools_inject_error: Option<String>,
+    tools_inject_notice: Option<String>,
+    /// Raw read-only settings reader. Held only while its dedicated window is open.
+    tools_reader: Option<SettingsReaderVm>,
 
     // 原生 EDIT 上次落位缓存
     child_shown: [bool; 5],
@@ -677,6 +703,65 @@ fn edit_focus_for_command(id: usize) -> Option<Focus> {
     }
 }
 
+/// Convert raw settings text for the native multiline EDIT. Windows EDIT expects CRLF line
+/// ends; lone LF/CR are normalised for display only. A literal NUL would terminate Win32 text,
+/// so it is shown as the visible control picture ␀ instead of silently hiding the remainder.
+/// `Copy all` always copies the untouched original `Arc<String>`, not this display encoding.
+fn reader_display_utf16(raw: &str) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::with_capacity(raw.len() + 16);
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(b'\r' as u16);
+                out.push(b'\n' as u16);
+            }
+            '\n' => {
+                out.push(b'\r' as u16);
+                out.push(b'\n' as u16);
+            }
+            '\0' => out.push(0x2400),
+            _ => {
+                let mut units = [0u16; 2];
+                out.extend_from_slice(ch.encode_utf16(&mut units));
+            }
+        }
+    }
+    out
+}
+
+/// Device-pixel rectangle of the native raw-text editor inside the painted viewport.
+/// Eight logical pixels keep the rounded outer border/background painted by Canvas visible.
+fn reader_child_device_rect(g: &SettingsReaderGeometry, scale: f32) -> (i32, i32, i32, i32) {
+    let r = g.view.inset(8.0, 8.0);
+    let x = (r.x * scale).floor() as i32;
+    let y = (r.y * scale).floor() as i32;
+    let right = (r.right() * scale).ceil() as i32;
+    let bottom = (r.bottom() * scale).ceil() as i32;
+    (x, y, (right - x).max(1), (bottom - y).max(1))
+}
+
+/// Outcome message after a successful injector transaction. Only a real byte edit counts as
+/// an applied/restored change; adoption and release are metadata-only and say so explicitly.
+fn injector_success_notice(changed_count: usize, restoring_all: bool, had_owned: bool, adopting: bool) -> String {
+    if restoring_all && had_owned {
+        if changed_count == 0 {
+            t("inject.notice.released").to_string()
+        } else {
+            t("inject.notice.restored").to_string()
+        }
+    } else if changed_count > 0 {
+        tf("inject.notice.applied", &[("count", &changed_count.to_string())])
+    } else if adopting {
+        t("inject.notice.adopted").to_string()
+    } else {
+        t("inject.notice.recorded").to_string()
+    }
+}
+
 impl UiState {
     fn new(service: AppService, scale: f32) -> Self {
         let insp = service.inspect_claude();
@@ -718,6 +803,10 @@ impl UiState {
             hfont_edit: null_mut(),
             hfont_mono_ph: null_mut(),
             h_models_ph: null_mut(),
+            h_reader: null_mut(),
+            reader_brush: null_mut(),
+            reader_shown: false,
+            reader_rect: (0, 0, 0, 0),
             ph_shown: [false; 2],
             ph_rect: [(0, 0, 0, 0); 2],
             ph_clipped: [false; 2],
@@ -785,6 +874,12 @@ impl UiState {
             tools_backdrop: None,
             tools_baseline: None,
             tools_retained: false,
+            tools_injector: None,
+            tools_inject_staged: [None, None, None, None],
+            tools_inject_open: None,
+            tools_inject_error: None,
+            tools_inject_notice: None,
+            tools_reader: None,
             child_shown: [false; 5],
             child_rect: [(0, 0, 0, 0); 5],
             child_clipped: [false; 5],
@@ -1530,6 +1625,47 @@ impl UiState {
 
     fn tools_hover_damage(&self, hit: Option<Hit>) -> Option<Rect> {
         match hit? {
+            // The status tooltip and its drop shadow are ephemeral. Damage only their safe
+            // interior region (starting at the status lane down to the card's lower shadow
+            // edge). Never use the outer rectangular panel: clipped repaint of its rounded
+            // corners would blend against final pixels instead of the dimmed backdrop.
+            Hit::ToolsInjectInfo(i) => {
+                let vm = self.make_tools_vm();
+                let g = tools_layout(self.client_w, self.client_h, &vm);
+                let ig = g.injector.as_ref()?;
+                let status = ig.rows.get(i)?.status;
+                let cw = (g.card.w - 48.0).max(0.0);
+                let max_w = (cw - 16.0).max(120.0);
+                Some(Rect::new(status.x - 2.0, status.y, max_w + 4.0, (g.card.bottom() + 6.0 - status.y).max(0.0)))
+            }
+            Hit::ReaderCopyAll | Hit::ReaderClose => {
+                let reader = self.tools_reader.as_ref()?;
+                let rg = settings_reader_layout(self.client_w, self.client_h, reader);
+                let r = match hit? {
+                    Hit::ReaderCopyAll => rg.copy_enabled.then_some(rg.copy_btn),
+                    Hit::ReaderClose => Some(rg.close_btn),
+                    _ => None,
+                }?;
+                Some(r.inset(-4.0, -4.0))
+            }
+            Hit::ToolsInjectOpen(_) | Hit::ToolsInjectOption(_, _) | Hit::ToolsInjectApply
+            | Hit::ToolsInjectRestoreAll | Hit::ToolsInjectViewer => {
+                let vm = self.make_tools_vm();
+                let g = tools_layout(self.client_w, self.client_h, &vm);
+                let ig = g.injector.as_ref()?;
+                let r = match hit? {
+                    Hit::ToolsInjectOpen(i) => ig.rows.get(i).map(|r| r.select),
+                    Hit::ToolsInjectOption(row, idx) => {
+                        let k = ig.option_indices.iter().position(|v| *v == idx)?;
+                        (vm.injector.as_ref()?.open_row == Some(row)).then(|| ig.options.get(k).copied()).flatten()
+                    }
+                    Hit::ToolsInjectApply => ig.apply_btn,
+                    Hit::ToolsInjectRestoreAll => ig.restore_btn,
+                    Hit::ToolsInjectViewer => ig.viewer_btn,
+                    _ => None,
+                }?;
+                Some(r.inset(-4.0, -4.0))
+            }
             Hit::ToolsItem(_) | Hit::ToolsClose | Hit::ToolsCopyPath | Hit::ToolsRefresh | Hit::ToolsPrimary | Hit::ToolsDone => {
                 let vm = self.make_tools_vm();
                 let g = tools_layout(self.client_w, self.client_h, &vm);
@@ -1661,6 +1797,11 @@ impl UiState {
         self.tools_focus = 0;
         self.tools_copied = false;
         self.tools_retained = false;
+        self.tools_inject_open = None;
+        self.tools_inject_error = None;
+        self.tools_inject_notice = None;
+        self.release_reader_raw();
+        self.refresh_injector(true);
         self.hover = Some(Hit::Tools);
         self.pressed = None;
         self.settle_toast_entrance();
@@ -1686,6 +1827,11 @@ impl UiState {
                 let _ = j.join();
             }
         }
+        self.tools_inject_open = None;
+        self.tools_inject_error = None;
+        self.tools_inject_notice = None;
+        // Drop the raw settings copy as soon as its window closes; it is never persisted/logged.
+        self.release_reader_raw();
         self.tools_backdrop = None;
         self.tools_baseline = None;
         self.tools_retained = false;
@@ -1760,9 +1906,502 @@ impl UiState {
         self.tools_selected = index;
         self.tools_focus = 0;
         self.tools_copied = false;
+        self.tools_inject_open = None;
+        self.tools_inject_error = None;
+        self.tools_inject_notice = None;
+        self.release_reader_raw();
+        if index == 1 {
+            // Always inspect the live file when entering the injector; vault metadata alone is
+            // never treated as the current state of settings.json.
+            self.refresh_injector(true);
+        }
         self.hover = Some(Hit::ToolsItem(index));
         self.pressed = None;
         self.invalidate();
+    }
+
+    /// Reload live injector values. With `reset`, staged choices snap back to the real state:
+    /// owned fields show their last injected preset, every unowned field shows "do not inject".
+    fn refresh_injector(&mut self, reset: bool) {
+        let inspection = self.service.inspect_injector();
+        if reset {
+            let mut staged: [Option<String>; 4] = [None, None, None, None];
+            if let Ok(insp) = &inspection {
+                for (i, field) in InjectorField::ALL.into_iter().enumerate() {
+                    if let Some(entry) = insp.meta.owned(field) {
+                        staged[i] = Some(entry.written.clone());
+                    }
+                }
+            }
+            self.tools_inject_staged = staged;
+            self.tools_inject_open = None;
+        }
+        self.tools_injector = Some(inspection);
+    }
+
+    fn injector_field_index(field: InjectorField) -> usize {
+        InjectorField::ALL.iter().position(|f| *f == field).unwrap_or(0)
+    }
+
+    fn on_inject_open_clicked(&mut self, row: usize) {
+        if !self.tools_open || self.tools_install.is_some() || self.modal.is_some() || self.tools_reader.is_some() {
+            return;
+        }
+        let vm = self.make_tools_vm();
+        let Some(inj) = vm.injector.as_ref() else { return };
+        let Some(r) = inj.rows.get(row) else { return };
+        let option = match r.staged.as_deref() {
+            None => 0,
+            Some(v) => r.field.allowed().iter().position(|a| *a == v).map(|i| i + 1).unwrap_or(0),
+        };
+        self.tools_inject_open = Some(row);
+        // With the selector open, focus targets are exactly that row's options.
+        self.tools_focus = option;
+        self.hover = None;
+        self.pressed = None;
+        self.invalidate();
+    }
+
+    fn close_inject_dropdown(&mut self) {
+        if self.tools_inject_open.take().is_some() {
+            self.tools_focus = 0;
+            self.hover = None;
+            self.pressed = None;
+            self.invalidate();
+        }
+    }
+
+    fn on_inject_option_clicked(&mut self, row: usize, option: usize) {
+        if !self.tools_open || self.tools_selected != 1 || self.modal.is_some() {
+            return;
+        }
+        let Some(field) = InjectorField::ALL.get(row).copied() else { return };
+        let value = if option == 0 {
+            None
+        } else {
+            match field.allowed().get(option - 1) {
+                Some(raw) => Some((*raw).to_string()),
+                None => return,
+            }
+        };
+        self.tools_inject_staged[row] = value;
+        self.tools_inject_open = None;
+        self.tools_focus = 0;
+        self.tools_inject_error = None;
+        self.tools_inject_notice = None;
+        self.hover = None;
+        self.pressed = None;
+        self.invalidate();
+    }
+
+    fn on_inject_apply_clicked(&mut self) {
+        if !self.tools_open || self.tools_selected != 1 || self.tools_install.is_some() || self.modal.is_some() {
+            return;
+        }
+        let vm = self.make_tools_vm();
+        let Some(inj) = vm.injector.as_ref() else { return };
+        if !inj.can_apply || inj.open_row.is_some() {
+            return;
+        }
+        let mut allow_takeover = false;
+        let mut allow_bypass = false;
+        for row in &inj.rows {
+            let owned_written = row.owned.as_ref().map(|o| o.written.as_str());
+            match row.staged.as_deref() {
+                Some("bypassPermissions") => {
+                    // An unowned value, even if it already equals bypassPermissions, is only
+                    // being adopted now: still require the explicit high-risk confirmation.
+                    let already_managed_same = owned_written == Some("bypassPermissions");
+                    if !already_managed_same {
+                        allow_bypass = true;
+                    }
+                }
+                Some(target) => {
+                    if owned_written.is_none() {
+                        if let InjectorValue::Text(existing) = &row.observed {
+                            if existing != target {
+                                allow_takeover = true;
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        if allow_bypass || allow_takeover {
+            let mut parts: Vec<String> = Vec::new();
+            if allow_bypass {
+                parts.push(t("inject.warn.bypass").to_string());
+            }
+            if allow_takeover {
+                parts.push(t("inject.warn.takeover").to_string());
+            }
+            let vm_modal = ModalVm {
+                icon: Icon::Alert,
+                danger: true,
+                title: t("inject.confirm.title").to_string(),
+                message: parts.join("\n\n"),
+                buttons: vec![
+                    ModalButtonVm { label: t("btn.cancel").to_string(), icon: None, style: ButtonStyle::Ghost, focused: true },
+                    ModalButtonVm {
+                        label: t("inject.confirm.button").to_string(),
+                        icon: if allow_bypass { Some(Icon::Alert) } else { Some(Icon::Check) },
+                        style: if allow_bypass { ButtonStyle::Danger } else { ButtonStyle::Primary },
+                        focused: false,
+                    },
+                ],
+            };
+            self.modal = Some(ModalState {
+                vm: vm_modal,
+                action: ModalAction::InjectorConfirm { allow_takeover, allow_bypass },
+                focus: 0,
+                hover: None,
+                pressed: None,
+            });
+            self.tools_inject_open = None;
+            self.hover = None;
+            self.pressed = None;
+            self.invalidate();
+            return;
+        }
+        self.execute_injector_update(false, false);
+    }
+
+    fn on_inject_restore_all_clicked(&mut self) {
+        if !self.tools_open || self.tools_selected != 1 || self.tools_install.is_some() || self.modal.is_some() {
+            return;
+        }
+        let vm = self.make_tools_vm();
+        let Some(inj) = vm.injector.as_ref() else { return };
+        if !inj.can_restore_all {
+            return;
+        }
+        self.tools_inject_staged = [None, None, None, None];
+        self.tools_inject_open = None;
+        self.tools_inject_error = None;
+        self.tools_inject_notice = None;
+        self.execute_injector_update(false, false);
+    }
+
+    /// Perform the explicit guarded injector transaction, then re-read settings.json.
+    /// Both risk flags are always false here unless the confirmation modal was accepted.
+    fn execute_injector_update(&mut self, allow_takeover: bool, allow_bypass: bool) {
+        if !self.tools_open {
+            return;
+        }
+        let selections: Vec<(InjectorField, Option<String>)> = InjectorField::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(i, f)| (f, self.tools_inject_staged[i].clone()))
+            .collect();
+        let had_owned = self.service.injector_pending()
+            || self.tools_injector.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|i| !i.meta.entries.is_empty());
+        let restoring_all = selections.iter().all(|(_, v)| v.is_none());
+        // Explicitly choosing the value already on disk is a real user action: the backend
+        // records ownership without rewriting bytes. Remember that case for an honest notice.
+        let adopting = self.tools_injector.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|insp| {
+            selections.iter().any(|(field, value)| match value {
+                Some(target) => insp.meta.owned(*field).is_none() && *insp.value(*field) == InjectorValue::Text(target.clone()),
+                None => false,
+            })
+        });
+        match self.service.update_injector(&selections, allow_takeover, allow_bypass) {
+            Ok(changed) => {
+                self.tools_inject_error = None;
+                self.refresh_injector(true);
+                self.tools_inject_notice = Some(injector_success_notice(changed.len(), restoring_all, had_owned, adopting));
+            }
+            Err(err) => {
+                self.tools_inject_error = Some(err);
+                self.tools_inject_open = None;
+                // Live read may have changed if a concurrent edit caused the conflict; keep the
+                // staged choices so the user can review the error, but show fresh on-disk status.
+                self.refresh_injector(false);
+            }
+        }
+        self.hover = None;
+        self.pressed = None;
+        self.invalidate();
+    }
+
+    fn on_inject_viewer_clicked(&mut self) {
+        if !self.tools_open || self.modal.is_some() || self.tools_reader.is_some() {
+            return;
+        }
+        self.tools_inject_open = None;
+        let path = self.service.settings_path().to_path_buf();
+        let result = claude_switch::settings::read_settings_text(&path);
+        let (text, load_error) = match result {
+            Ok(text) => (text, None),
+            Err(err) => (String::new(), Some(err)),
+        };
+        // The production GUI always hosts raw text in the native read-only child; pure
+        // controller tests have no HWND and keep the Canvas fallback VM.
+        let native_text = !self.h_reader.is_null() && load_error.is_none() && !text.is_empty();
+        let line_count = text.lines().count();
+        self.tools_reader = Some(SettingsReaderVm {
+            path: path.display().to_string(),
+            text: Arc::new(text),
+            load_error,
+            copy_error: None,
+            native_text,
+            line_count,
+            scroll: 0.0,
+            copied: false,
+            hover: None,
+            pressed: None,
+        });
+        if native_text {
+            self.load_reader_native_text();
+        }
+        self.hover = None;
+        self.pressed = None;
+        self.sync_children();
+        if native_text && self.reader_shown {
+            // Keyboard focus goes straight to the text: arrows/PageUp/PageDown scroll natively,
+            // drag selects, Ctrl+A selects all and Ctrl+C copies that selection. The global
+            // pre-key handler still sees Esc and closes this overlay.
+            unsafe {
+                SetFocus(self.h_reader);
+            }
+        }
+        self.invalidate();
+    }
+
+    /// Push the raw text into the hidden/visible read-only EDIT as a separate UTF-16 display
+    /// buffer. It is zeroized after the control takes its own copy; the raw `Arc<String>` is
+    /// never altered or persisted. Limit 0 lifts the default 32K editor limit (reader caps 16MiB).
+    fn load_reader_native_text(&mut self) {
+        if self.h_reader.is_null() {
+            return;
+        }
+        let Some(raw) = self.tools_reader.as_ref().map(|r| Arc::clone(&r.text)) else { return };
+        let display = Zeroizing::new(reader_display_utf16(&raw));
+        let mut wide: Vec<u16> = Vec::with_capacity(display.len() + 1);
+        wide.extend_from_slice(&display);
+        wide.push(0);
+        let wide = Zeroizing::new(wide);
+        unsafe {
+            SendMessageW(self.h_reader, WM_SETREDRAW, 0, 0);
+            SendMessageW(self.h_reader, EM_SETLIMITTEXT, 0, 0);
+            SendMessageW(self.h_reader, 0x000C /* WM_SETTEXT */, 0, wide.as_ptr() as isize);
+            SendMessageW(self.h_reader, EM_EMPTYUNDOBUFFER, 0, 0);
+            SendMessageW(self.h_reader, EM_SETSEL, 0, 0);
+            SendMessageW(self.h_reader, EM_SCROLLCARET, 0, 0);
+            SendMessageW(self.h_reader, WM_SETREDRAW, 1, 0);
+            InvalidateRect(self.h_reader, null(), 1);
+        }
+    }
+
+    /// Remove sensitive text from the native EDIT before releasing the raw Arc and hiding it.
+    fn clear_reader_native_text(&mut self) {
+        if !self.h_reader.is_null() {
+            let empty = [0u16];
+            unsafe {
+                SetWindowTextW(self.h_reader, empty.as_ptr());
+                SendMessageW(self.h_reader, EM_EMPTYUNDOBUFFER, 0, 0);
+                SendMessageW(self.h_reader, EM_SETSEL, 0, 0);
+            }
+        }
+        if !self.h_reader.is_null() && self.reader_shown {
+            unsafe {
+                ShowWindow(self.h_reader, SW_HIDE);
+            }
+        }
+        self.reader_shown = false;
+        self.reader_rect = (0, 0, 0, 0);
+    }
+
+    /// Close the raw preview and drop every copy of its text from GUI-owned state.
+    fn release_reader_raw(&mut self) {
+        if self.tools_reader.is_some() || !self.h_reader.is_null() {
+            self.clear_reader_native_text();
+        }
+        self.tools_reader = None;
+    }
+
+    fn close_reader(&mut self) {
+        if self.tools_reader.is_some() {
+            let had_native_focus = !self.h_reader.is_null() && unsafe { GetFocus() } == self.h_reader;
+            self.release_reader_raw();
+            if had_native_focus {
+                unsafe {
+                    SetFocus(self.hwnd);
+                }
+            }
+            self.hover = None;
+            self.pressed = None;
+            self.invalidate();
+        }
+    }
+
+    fn reader_copy_all(&mut self) {
+        let Some(reader) = self.tools_reader.as_ref() else { return };
+        if reader.load_error.is_some() {
+            return;
+        }
+        let text = Arc::clone(&reader.text);
+        let copied = clipboard::copy_secret_text(self.hwnd, &text);
+        if let Some(reader) = self.tools_reader.as_mut() {
+            match copied {
+                Ok(()) => {
+                    reader.copied = true;
+                    reader.copy_error = None;
+                    unsafe {
+                        SetTimer(self.hwnd, TIMER_COPY_ID, COPY_MS as u32, None);
+                    }
+                }
+                Err(_err) => {
+                    reader.copied = false;
+                    reader.copy_error = Some(t("reader.copy_failed").to_string());
+                }
+            }
+        }
+        self.invalidate();
+    }
+
+    fn scroll_reader(&mut self, delta: f32) {
+        let Some(reader) = self.tools_reader.as_mut() else { return };
+        let g = settings_reader_layout(self.client_w, self.client_h, reader);
+        let next = (g.scroll + delta).clamp(0.0, g.max_scroll);
+        if (next - reader.scroll).abs() > 0.01 {
+            reader.scroll = next;
+            self.invalidate();
+        }
+    }
+
+    fn make_injector_vm(&self) -> InjectorVm {
+        let base_message = || t("inject.hint.scope").to_string();
+        let Some(result) = self.tools_injector.as_ref() else {
+            return InjectorVm {
+                summary: t("tools.inject.summary.error").to_string(),
+                summary_tone: Tone::Warning,
+                message: t("tools.error.scan_failed").to_string(),
+                message_tone: Tone::Error,
+                ..Default::default()
+            };
+        };
+        let insp = match result {
+            Ok(insp) => insp,
+            Err(err) => {
+                return InjectorVm {
+                    summary: t("tools.inject.summary.error").to_string(),
+                    summary_tone: Tone::Warning,
+                    message: err.clone(),
+                    message_tone: Tone::Warning,
+                    ..Default::default()
+                };
+            }
+        };
+        let mut rows: Vec<InjectorRowVm> = Vec::new();
+        let mut dirty = false;
+        let mut any_conflict = false;
+        let mut bypass_write = false;
+        let mut takeover = false;
+        for (i, field) in InjectorField::ALL.into_iter().enumerate() {
+            let observed = insp.value(field).clone();
+            let owned = insp.meta.owned(field).cloned();
+            let staged = self.tools_inject_staged[i].clone();
+            let title = match field {
+                InjectorField::AutoCompactWindow => t("inject.field.compact"),
+                InjectorField::DisableArtifact => t("inject.field.artifact"),
+                InjectorField::DefaultMode => t("inject.field.mode"),
+                InjectorField::DisableNonessentialTraffic => t("inject.field.traffic"),
+            }.to_string();
+            let raw_path = field.env_key().map(|k| format!("env.{k}")).unwrap_or_else(|| "permissions.defaultMode".to_string());
+            let quote = |v: &str| serde_json::to_string(v).unwrap_or_else(|_| "\"\"".to_string());
+            // Status lines use the same friendly-plus-raw labels as the controls whenever the
+            // value is a recognized preset (notably bypassPermissions → 全部权限（高风险）).
+            // Arbitrary external strings remain exact quoted JSON so nothing is misrepresented.
+            let display_value = |v: &str| {
+                let friendly = injector_value_label(field, v);
+                if friendly == v { quote(v) } else { friendly }
+            };
+            let (status, tone) = if let Some(entry) = owned.as_ref() {
+                if observed == InjectorValue::Text(entry.written.clone()) {
+                    let s = match entry.original.as_deref() {
+                        None => t("inject.status.injected_absent").to_string(),
+                        Some(orig) if orig == entry.written => tf("inject.status.adopted", &[("value", &display_value(orig))]),
+                        Some(orig) => tf("inject.status.injected_before", &[("value", &display_value(orig))]),
+                    };
+                    (s, Tone::Success)
+                } else {
+                    any_conflict = true;
+                    (tf("inject.status.conflict", &[("value", &display_value(&entry.written))]), Tone::Warning)
+                }
+            } else {
+                match &observed {
+                    InjectorValue::Absent => {
+                        let key = match field {
+                            InjectorField::AutoCompactWindow => "inject.status.absent.compact",
+                            InjectorField::DisableArtifact => "inject.status.absent.artifact",
+                            InjectorField::DefaultMode => "inject.status.absent.mode",
+                            InjectorField::DisableNonessentialTraffic => "inject.status.absent.traffic",
+                        };
+                        (t(key).to_string(), Tone::Neutral)
+                    }
+                    InjectorValue::Text(v) => (tf("inject.status.external", &[("value", &display_value(v))]), Tone::Info),
+                    InjectorValue::Unsupported => (t("inject.status.unsupported").to_string(), Tone::Warning),
+                }
+            };
+            // A staged preset is an explicit action. For an unowned field it is dirty even
+            // when the file already has the same value: Apply then adopts/manages it and
+            // remembers that current value, rather than silently doing nothing.
+            match (&owned, staged.as_deref()) {
+                (Some(entry), Some(target)) => {
+                    if entry.written != target {
+                        dirty = true;
+                        if target == "bypassPermissions" { bypass_write = true; }
+                        if !field.accepts(target) { /* unreachable through UI options */ }
+                    }
+                }
+                (Some(_), None) => dirty = true,
+                (None, Some(target)) => {
+                    dirty = true;
+                    if target == "bypassPermissions" { bypass_write = true; }
+                    if matches!(&observed, InjectorValue::Text(existing) if existing != target) {
+                        takeover = true;
+                    }
+                }
+                (None, None) => {}
+            }
+            rows.push(InjectorRowVm { field, title, raw_path, observed, owned, staged, status, tone });
+        }
+        let owned_count = insp.meta.entries.len();
+        let pending = self.service.pending();
+        let has_owned = owned_count > 0;
+        let (summary, summary_tone) = if owned_count > 0 {
+            (tf("tools.inject.summary.active", &[("count", &owned_count.to_string())]), if any_conflict { Tone::Warning } else { Tone::Success })
+        } else {
+            (t("tools.inject.summary.idle").to_string(), Tone::Neutral)
+        };
+        let (message, message_tone) = if let Some(err) = self.tools_inject_error.clone() {
+            (err, Tone::Error)
+        } else if any_conflict {
+            (t("inject.warn.conflict").to_string(), Tone::Warning)
+        } else if pending {
+            (t("inject.warn.pending").to_string(), Tone::Warning)
+        } else if bypass_write {
+            (t("inject.warn.bypass").to_string(), Tone::Error)
+        } else if takeover {
+            (t("inject.warn.takeover").to_string(), Tone::Warning)
+        } else if let Some(note) = self.tools_inject_notice.clone() {
+            (note, Tone::Success)
+        } else {
+            (base_message(), Tone::Neutral)
+        };
+        InjectorVm {
+            rows,
+            open_row: self.tools_inject_open,
+            summary,
+            summary_tone,
+            dirty,
+            can_apply: dirty && !pending,
+            has_owned,
+            can_restore_all: has_owned && !pending,
+            message,
+            message_tone,
+        }
     }
 
     fn on_tools_copy_path_clicked(&mut self) {
@@ -1965,17 +2604,34 @@ impl UiState {
         };
         // Registered tools, in rail order. Future tools append their localized card here and
         // supply their own detail state; the geometry reveals the rail once this has 2+ entries.
-        let catalog = vec![ToolCatalogItemVm {
-            name: t("tools.name").to_string(),
-            tagline: t("tools.tagline").to_string(),
-            summary: tools_summary_label(&phase),
-            tone: tools_phase_tone(&phase),
-        }];
+        let injector_vm = self.make_injector_vm();
+        let catalog = vec![
+            ToolCatalogItemVm {
+                name: t("tools.name").to_string(),
+                tagline: t("tools.tagline").to_string(),
+                summary: tools_summary_label(&phase),
+                tone: tools_phase_tone(&phase),
+            },
+            ToolCatalogItemVm {
+                name: t("tools.inject.name").to_string(),
+                tagline: t("tools.inject.tagline").to_string(),
+                summary: injector_vm.summary.clone(),
+                tone: injector_vm.summary_tone,
+            },
+        ];
         let selected = self.tools_selected.min(catalog.len().saturating_sub(1));
+        let reader = self.tools_reader.as_ref().map(|r| {
+            let mut copy = r.clone();
+            copy.hover = self.tools_open.then_some(self.hover).flatten();
+            copy.pressed = self.tools_open.then_some(self.pressed).flatten();
+            copy
+        });
         ToolsVm {
             catalog,
             selected,
             phase,
+            injector: Some(injector_vm),
+            reader,
             hover: self.tools_open.then_some(self.hover).flatten(),
             pressed: self.tools_open.then_some(self.pressed).flatten(),
             focus: self.tools_open.then_some(self.tools_focus),
@@ -2458,6 +3114,43 @@ impl UiState {
             }
         }
 
+        // Raw settings preview: a real read-only multiline EDIT overlays only the painted text
+        // viewport while the reader is open with non-empty, successfully read content. It is
+        // hidden for errors/empty files (Canvas draws those messages) and whenever Tools closes.
+        if !self.h_reader.is_null() {
+            let desired_reader = self.tools_reader.as_ref().and_then(|reader| {
+                (reader.native_text && reader.load_error.is_none() && !reader.text.is_empty())
+                    .then(|| reader_child_device_rect(&settings_reader_layout(self.client_w, self.client_h, reader), self.scale))
+            });
+            match desired_reader {
+                Some(rect) => {
+                    if !self.reader_shown || self.reader_rect != rect {
+                        unsafe {
+                            SetWindowPos(
+                                self.h_reader,
+                                null_mut(),
+                                rect.0,
+                                rect.1,
+                                rect.2,
+                                rect.3,
+                                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                            );
+                        }
+                        self.reader_shown = true;
+                        self.reader_rect = rect;
+                    }
+                }
+                None if self.reader_shown => {
+                    unsafe {
+                        ShowWindow(self.h_reader, SW_HIDE);
+                    }
+                    self.reader_shown = false;
+                    self.reader_rect = (0, 0, 0, 0);
+                }
+                None => {}
+            }
+        }
+
         // 占位符覆盖层仅剩多行模型文本域的示例（Key 的浮动占位已移除）。
         // 与对应 EDIT 同一像素矩形；仅当该 EDIT 文本为空时显示。
         let overlays = [(1usize, self.h_models_ph, self.h_models, 4usize)];
@@ -2609,6 +3302,10 @@ impl UiState {
             let vm = self.make_tools_vm();
             let g = tools_layout(w, h, &vm);
             view_tools::paint_tools(c, &vm, &g, w, h);
+            if let Some(reader) = vm.reader.as_ref() {
+                let rg = settings_reader_layout(w, h, reader);
+                view_tools::paint_reader(c, &vm, reader, &rg, w, h);
+            }
         }
 
         // Connection-test result (raw upstream HTTP response). Topmost modal.
@@ -2811,10 +3508,15 @@ impl UiState {
             if self.settings_open && settings_layout(self.client_w, self.client_h).language_select.contains(x, y) { return Some(Hit::SettingsLanguage); }
             return None;
         }
+        if self.modal.is_some() { return None; }
         if self.test_result.is_some() {
             return self.test_result_button_at(x, y).then_some(Hit::TestResultButton);
         }
         if self.tools_open {
+            if let Some(reader) = self.tools_reader.as_ref() {
+                let rg = settings_reader_layout(self.client_w, self.client_h, reader);
+                return rg.hit(x, y, reader);
+            }
             let vm = self.make_tools_vm();
             let g = tools_layout(self.client_w, self.client_h, &vm);
             return g.hit(x, y, &vm);
@@ -2823,7 +3525,6 @@ impl UiState {
             let g = settings_layout(self.client_w, self.client_h);
             return g.hit(x, y, self.update_in_flight.is_some());
         }
-        if self.modal.is_some() { return None; }
         if let Some((ax, ay)) = self.ctx_menu {
             let g = context_menu_layout(ax, ay, self.client_w, self.client_h, t("menu.test_model"));
             return g.item.contains(x, y).then_some(Hit::ContextTest);
@@ -2948,9 +3649,9 @@ impl UiState {
             return;
         }
         if self.tools_open {
-            let vm = self.make_tools_vm();
-            let g = tools_layout(self.client_w, self.client_h, &vm);
-            let next = g.hit(x, y, &vm);
+            // Route through hit_at: when the read-only reader is topmost it owns the hit map
+            // (its X and Copy all buttons), never the installer/injector underneath.
+            let next = self.hit_at(x, y);
             let old = self.hover;
             let pointer_changed = old != next || self.toast_hover_close;
             self.hover = next;
@@ -3053,9 +3754,9 @@ impl UiState {
             return;
         }
         if self.tools_open {
-            let vm = self.make_tools_vm();
-            let g = tools_layout(self.client_w, self.client_h, &vm);
-            let h = g.hit(x, y, &vm);
+            // Same topmost reader routing as movement/release; without this the reader X and
+            // Copy all never received pressed state and clicks fell through the overlay.
+            let h = self.hit_at(x, y);
             let old_hover = self.hover;
             let old_pressed = self.pressed;
             let local = self.tools_pointer_local_ready();
@@ -3332,7 +4033,37 @@ impl UiState {
     }
 
     fn on_wheel(&mut self, x: f32, y: f32, delta: i16) {
-        if self.modal.is_some() || self.lang_menu_open || self.settings_open || self.tools_open { return; }
+        if self.modal.is_some() || self.lang_menu_open || self.settings_open { return; }
+        if self.tools_open {
+            // Only the read-only settings viewer scrolls; the injector workspace itself is fixed.
+            let steps = delta as f32 / 120.0;
+            let Some(reader) = self.tools_reader.as_ref() else { return; };
+            let rg = settings_reader_layout(self.client_w, self.client_h, reader);
+            if reader.native_text {
+                // The EDIT receives wheel input directly over the text. If the pointer is over
+                // the surrounding painted panel, forward line scrolling; the parent Canvas is
+                // neither invalidated nor asked to re-wrap the file.
+                if rg.panel.contains(x, y) && steps != 0.0 && self.reader_shown && !self.h_reader.is_null() {
+                    let lines = -(steps * 3.0).round() as isize;
+                    if lines != 0 {
+                        unsafe {
+                            SendMessageW(self.h_reader, EM_LINESCROLL, 0, lines);
+                        }
+                    }
+                }
+                return;
+            }
+            if rg.panel.contains(x, y) && steps != 0.0 && rg.max_scroll > 0.0 {
+                let next = (rg.scroll - steps * rg.line_h * 3.0).clamp(0.0, rg.max_scroll);
+                if (next - rg.scroll).abs() > 0.01 {
+                    if let Some(reader) = self.tools_reader.as_mut() {
+                        reader.scroll = next;
+                    }
+                    self.invalidate();
+                }
+            }
+            return;
+        }
         let steps = delta as f32 / 120.0;
         if steps == 0.0 { return; }
         if self.ctx_menu.is_some() { self.ctx_menu = None; self.hover = None; self.invalidate(); return; }
@@ -3519,6 +4250,15 @@ impl UiState {
             Hit::ToolsPrimary => self.on_tools_install_clicked(),
             Hit::ToolsRefresh => self.on_tools_refresh_clicked(),
             Hit::ToolsCopyPath => self.on_tools_copy_path_clicked(),
+            Hit::ToolsInjectOpen(i) => self.on_inject_open_clicked(i),
+            Hit::ToolsInjectOption(row, option) => self.on_inject_option_clicked(row, option),
+            Hit::ToolsInjectDismiss => self.close_inject_dropdown(),
+            Hit::ToolsInjectApply => self.on_inject_apply_clicked(),
+            Hit::ToolsInjectRestoreAll => self.on_inject_restore_all_clicked(),
+            Hit::ToolsInjectViewer => self.on_inject_viewer_clicked(),
+            Hit::ToolsInjectInfo(_) => {}
+            Hit::ReaderCopyAll => self.reader_copy_all(),
+            Hit::ReaderClose => self.close_reader(),
             Hit::CopyBaseUrl => self.on_copy_hero_base(),
             Hit::CopyAuthKey => self.on_copy_hero_auth(),
             Hit::ContextTest => { self.ctx_menu = None; self.hover = None; self.pressed = None; self.on_test_clicked(); }
@@ -4887,6 +5627,12 @@ impl UiState {
                     self.apply_template(idx);
                 }
             }
+            ModalAction::InjectorConfirm { allow_takeover, allow_bypass } => {
+                // 0 = cancel. Only an explicit confirmation arms the risk flags.
+                if index == 1 {
+                    self.execute_injector_update(allow_takeover, allow_bypass);
+                }
+            }
             ModalAction::Error => {}
         }
         self.sync_children();
@@ -5300,6 +6046,57 @@ impl UiState {
             }
             return true;
         }
+        // The read-only reader is topmost. When its native EDIT has focus, let the EDIT handle
+        // arrows, Home/End/PgUp/PgDn, Ctrl+A and Ctrl+C (selection copy); intercept only Esc.
+        if self.tools_reader.is_some() {
+            let native_focused = self.tools_reader.as_ref().is_some_and(|r| r.native_text)
+                && !self.h_reader.is_null()
+                && unsafe { GetFocus() } == self.h_reader;
+            if native_focused {
+                if vk == VK_ESCAPE {
+                    self.close_reader();
+                    return true;
+                }
+                return false;
+            }
+            let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+            match vk {
+                VK_ESCAPE => self.close_reader(),
+                VK_RETURN | VK_SPACE => self.reader_copy_all(),
+                0x43 if ctrl => self.reader_copy_all(), // Canvas/fallback focus: Copy all (native EDIT handles selection copy itself)
+                VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_HOME | VK_END => {
+                    let delta = self.tools_reader.as_ref().map(|reader| {
+                        let g = settings_reader_layout(self.client_w, self.client_h, reader);
+                        match vk {
+                            VK_UP => -g.line_h,
+                            VK_DOWN => g.line_h,
+                            VK_PRIOR => -g.view.h,
+                            VK_NEXT => g.view.h,
+                            VK_HOME => -g.max_scroll,
+                            _ => g.max_scroll,
+                        }
+                    }).unwrap_or(0.0);
+                    self.scroll_reader(delta);
+                }
+                _ => {}
+            }
+            return true;
+        }
+        // Confirmation dialogs can sit above the Tools overlay; they own keys until dismissed.
+        if self.modal.is_some() {
+            match vk {
+                VK_ESCAPE => self.close_modal(),
+                VK_TAB => self.cycle_modal_focus(if shift { -1 } else { 1 }),
+                VK_LEFT | VK_UP => self.cycle_modal_focus(-1),
+                VK_RIGHT | VK_DOWN => self.cycle_modal_focus(1),
+                VK_RETURN | VK_SPACE => {
+                    let i = self.modal.as_ref().map(|m| m.focus).unwrap_or(0);
+                    self.activate_modal(i);
+                }
+                _ => {}
+            }
+            return true;
+        }
         if self.test_result.is_some() {
             match vk {
                 VK_ESCAPE => { if self.check.is_some() { self.on_cancel_check_clicked(); } else { self.close_test_result(); } }
@@ -5320,7 +6117,9 @@ impl UiState {
             let vm = self.make_tools_vm();
             let g = tools_layout(self.client_w, self.client_h, &vm);
             let n = g.focus_targets(&vm).len();
+            let dropdown_open = vm.injector.as_ref().is_some_and(|i| i.open_row.is_some()) && g.injector.is_some();
             match vk {
+                VK_ESCAPE if dropdown_open => self.close_inject_dropdown(),
                 VK_ESCAPE => {
                     if self.tools_install.is_none() {
                         self.close_tools();
@@ -5366,22 +6165,6 @@ impl UiState {
         }
         if self.tpl_menu_open {
             return self.handle_template_menu_key(vk);
-        }
-        if self.modal.is_some() {
-            match vk {
-                VK_ESCAPE => {
-                    self.close_modal();
-                }
-                VK_TAB => self.cycle_modal_focus(if shift { -1 } else { 1 }),
-                VK_LEFT | VK_UP => self.cycle_modal_focus(-1),
-                VK_RIGHT | VK_DOWN => self.cycle_modal_focus(1),
-                VK_RETURN | VK_SPACE => {
-                    let i = self.modal.as_ref().map(|m| m.focus).unwrap_or(0);
-                    self.activate_modal(i);
-                }
-                _ => {}
-            }
-            return true;
         }
         if vk == VK_ESCAPE {
             if self.page == PAGE_EDIT && self.focus == Some(Focus::CatalogSearch) {
@@ -5492,6 +6275,9 @@ impl UiState {
                 self.copied = false;
                 self.hero_copied = None;
                 self.tools_copied = false;
+                if let Some(reader) = self.tools_reader.as_mut() {
+                    reader.copied = false;
+                }
                 self.invalidate();
             }
             TIMER_TOAST_ID => {
@@ -5577,6 +6363,10 @@ impl UiState {
         let vm = self.make_tools_vm();
         let g = tools_layout(w, h, &vm);
         view_tools::paint_tools_surface(c, &vm, &g);
+        if let Some(reader) = vm.reader.as_ref() {
+            let rg = settings_reader_layout(w, h, reader);
+            view_tools::paint_reader(c, &vm, reader, &rg, w, h);
+        }
     }
 
     /// Retained compositor for the Tools panel: rebuild the dimmed page only when dirty,
@@ -5931,6 +6721,9 @@ impl Drop for UiState {
             }
             if !self.input_brush.is_null() {
                 DeleteObject(self.input_brush as HGDIOBJ);
+            }
+            if !self.reader_brush.is_null() {
+                DeleteObject(self.reader_brush as HGDIOBJ);
             }
         }
     }
@@ -6388,6 +7181,7 @@ impl UiState {
                 (self.h_key, new_edit),
                 (self.h_models, new_mono),
                 (self.h_models_ph, new_mono),
+                (self.h_reader, new_mono),
             ] {
                 if !h.is_null() {
                     SendMessageW(h, 0x0030 /* WM_SETFONT */, f as usize, 1);
@@ -6434,6 +7228,7 @@ impl UiState {
             // YaHei 14px / Consolas 13px 的原生 EDIT 字体按当前有效缩放创建。
             self.apply_ui_fonts();
             self.input_brush = CreateSolidBrush(colorref(view_editor::INPUT_BG));
+            self.reader_brush = CreateSolidBrush(colorref(reader_view_bg()));
             let make = |hinst: HINSTANCE,
                             parent: HWND,
                             style: u32,
@@ -6523,6 +7318,22 @@ impl UiState {
                 h
             };
             self.h_models_ph = mk_static(t("ph.models"), self.hfont_mono_ph, 0);
+
+            // ---- Raw settings read-only viewer (overlay, initially hidden) -----------------
+            // A genuine read-only multiline EDIT supplies native drag selection, Ctrl+C,
+            // keyboard navigation and an efficient scrollbar. It only overlays the painted
+            // viewport while open; its text is cleared on close and never logged or saved.
+            let reader_style = WS_CHILD
+                | WS_VSCROLL
+                | (ES_LEFT | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL | ES_WANTRETURN) as u32;
+            self.h_reader = make(hinst, self.hwnd, reader_style, ID_READER_EDIT, self.hfont_mono_ph);
+            if !self.h_reader.is_null() {
+                SendMessageW(self.h_reader, EM_SETLIMITTEXT, 0, 0);
+                let m = (12.0 * self.scale).round() as usize;
+                let margins = (m & 0xFFFF) | ((m & 0xFFFF) << 16);
+                SendMessageW(self.h_reader, EM_SETMARGINS, (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize, margins as isize);
+                ShowWindow(self.h_reader, SW_HIDE);
+            }
             self.apply_ui_texts();
         }
     }
@@ -6750,6 +7561,11 @@ unsafe extern "system" fn wnd_proc(
         WM_CTLCOLOREDIT => {
             let hdc = wparam as HDC;
             let target = lparam as HWND;
+            if target == state.h_reader {
+                SetBkColor(hdc, colorref(reader_view_bg()));
+                SetTextColor(hdc, colorref(FG));
+                return state.reader_brush as LRESULT;
+            }
             let enabled = IsWindowEnabled(target) != 0;
             let (fg, bg) = if enabled {
                 (FG, view_editor::INPUT_BG)
@@ -6763,7 +7579,12 @@ unsafe extern "system" fn wnd_proc(
         WM_CTLCOLORSTATIC => {
             let hdc = wparam as HDC;
             let target = lparam as HWND;
-            if target == state.h_models_ph {
+            if target == state.h_reader {
+                // Read-only EDIT controls request WM_CTLCOLORSTATIC, not WM_CTLCOLOREDIT.
+                SetBkColor(hdc, colorref(reader_view_bg()));
+                SetTextColor(hdc, colorref(FG));
+                state.reader_brush as LRESULT
+            } else if target == state.h_models_ph {
                 SetBkMode(hdc, 1 /* TRANSPARENT */);
                 SetTextColor(hdc, colorref(MUTED));
                 state.input_brush as LRESULT
@@ -8282,13 +9103,13 @@ mod tests {
         });
         assert_eq!(st.make_tools_vm().focus, Some(0));
         assert!(st.handle_pre_key(VK_TAB, false));
-        assert_eq!(st.tools_focus, 1, "Tab -> Recheck");
+        assert_eq!(st.tools_focus, 1, "Tab -> second rail card (injector)");
         assert!(st.handle_pre_key(VK_TAB, true));
-        assert_eq!(st.tools_focus, 0, "Shift+Tab reverses from Recheck to Copy path");
+        assert_eq!(st.tools_focus, 0, "Shift+Tab reverses to the installer card");
         assert!(st.handle_pre_key(VK_LEFT, false));
-        assert_eq!(st.tools_focus, 2, "Left wraps to Done");
+        assert_eq!(st.tools_focus, 4, "Left wraps to Done past rail, Copy path and Recheck");
         assert!(st.handle_pre_key(VK_DOWN, false));
-        assert_eq!(st.tools_focus, 0, "Down wraps to Copy path");
+        assert_eq!(st.tools_focus, 0, "Down wraps to the first rail card");
         assert!(st.handle_pre_key(VK_RIGHT, false));
         assert_eq!(st.tools_focus, 1);
         assert!(st.handle_pre_key(VK_UP, false));
@@ -8297,7 +9118,7 @@ mod tests {
         // A background recheck removes Recheck from the live targets. With focus on Done, Enter
         // must still close the panel; a blocked key handler used to strand keyboard users here.
         st.tools_release_result = None;
-        st.tools_focus = 1;
+        st.tools_focus = 3;
         st.tools_release = Some(ToolsReleaseJob { cancel: Arc::new(AtomicBool::new(false)), slot: Arc::new(Mutex::new(None)), join: None });
         assert!(st.handle_pre_key(VK_RETURN, false));
         assert!(!st.tools_open, "Done activates during update check");
@@ -8317,15 +9138,18 @@ mod tests {
         st.tools_status = Some(tools_test_status(vec![], None));
         assert!(matches!(st.make_tools_vm().phase, ToolsPhase::NotInstalled));
         let vm = st.make_tools_vm();
-        assert_eq!(vm.catalog.len(), 1, "Claude Code is the first registered tool");
+        assert_eq!(vm.catalog.len(), 2, "installer and settings injector are registered");
+        assert_eq!(vm.catalog[1].name, t("tools.inject.name"));
+        assert_eq!(vm.catalog[1].summary, t("tools.inject.summary.error"), "missing sandbox settings is reported honestly");
         let card = vm.active_tool().expect("the registry exposes the active card");
         assert_eq!(card.name, t("tools.name"));
         assert_eq!(card.tagline, t("tools.tagline"));
         assert_eq!(card.summary, t("tools.status.not_installed"));
         assert_eq!(card.tone, Tone::Neutral);
-        assert!(tools_layout(1252.0, 920.0, &vm).rail_items.is_empty(), "a single registered tool hides the rail");
+        assert_eq!(tools_layout(1252.0, 920.0, &vm).rail_items.len(), 2, "two registered tools reveal the rail");
         st.tools_selected = 7;
-        assert_eq!(st.make_tools_vm().active_index(), 0, "a stale selection still lands on the only tool");
+        assert_eq!(st.make_tools_vm().active_index(), 1, "a stale selection clamps to the last registered tool");
+        st.tools_selected = 0;
 
         st.tools_status = Some(tools_test_status(vec![good_native.clone()], Some(0)));
         let vm = st.make_tools_vm();
@@ -8453,6 +9277,378 @@ mod tests {
         st.on_lbutton_up(2.0, 2.0);
         st.close_tools();
         assert!(st.tools_backdrop.is_none() && st.tools_baseline.is_none() && !st.tools_retained, "closing releases both extra full-frame surfaces");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retained_injector_tooltip_matches_full_repaint_and_vanishes_on_leave() {
+        use claude_switch::inject::{InjectorField as F, InjectorInspection, InjectorMeta, InjectorValue};
+        let (mut st, dir) = settings_test_state(1.25);
+        let (cw, ch) = (1565, 1150);
+        st.settings_open = false;
+        st.tools_open = true;
+        st.tools_selected = 1;
+        st.tools_status = Some(tools_test_status(vec![], None));
+        st.tools_injector = Some(Ok(InjectorInspection {
+            values: vec![
+                (F::AutoCompactWindow, InjectorValue::Text("400000".into())),
+                (F::DisableArtifact, InjectorValue::Text("1".into())),
+                (F::DefaultMode, InjectorValue::Text("bypassPermissions".into())),
+                (F::DisableNonessentialTraffic, InjectorValue::Absent),
+            ],
+            meta: InjectorMeta::default(),
+        }));
+        st.tools_retained = false;
+        st.invalidate();
+        let check = |st: &mut UiState, label: &str| {
+            let mut reference = Canvas::new(cw, ch, st.scale);
+            st.render_frame(&mut reference);
+            unsafe { windows_sys::Win32::Graphics::Gdi::GdiFlush(); }
+            let actual = st.frame_surface.as_ref().expect("retained tools frame").pixels();
+            let expected = reference.pixels();
+            let first = actual.iter().zip(expected).enumerate().find(|(_, (a, b))| a != b).map(|(i, _)| (i % cw as usize, i / cw as usize));
+            assert_eq!(first, None, "{label}: retained pixels differ from full repaint");
+        };
+        st.paint_tools_retained(null_mut(), cw, ch);
+        assert!(st.tools_retained && !st.repaint_full);
+        check(&mut st, "injector neutral");
+        let neutral = st.frame_surface.as_ref().unwrap().pixels().to_vec();
+        let backdrop_ptr = st.tools_backdrop.as_ref().unwrap().pixels().as_ptr() as usize;
+
+        let vm = st.make_tools_vm();
+        let g = tools_layout(1252.0, 920.0, &vm);
+        let status = g.injector.as_ref().unwrap().rows[2].status;
+        st.on_mouse_move(status.cx(), status.cy());
+        assert_eq!(st.hover, Some(Hit::ToolsInjectInfo(2)));
+        assert!(!st.repaint_full, "showing a status tooltip stays on the local overlay path");
+        assert!(!st.pending_damage.is_empty());
+        assert_eq!(st.tools_backdrop.as_ref().unwrap().pixels().as_ptr() as usize, backdrop_ptr, "the dimmed page cache is reused");
+        st.paint_tools_retained(null_mut(), cw, ch);
+        check(&mut st, "injector status tooltip hover");
+        let hovered = st.frame_surface.as_ref().unwrap().pixels();
+        let changed = hovered.iter().zip(&neutral).filter(|(a, b)| a != b).count();
+        assert!(changed > 500, "the full explanation is visibly painted over the neutral baseline");
+
+        // Pressing the informative text is inert; the bubble remains and matches a full paint.
+        st.on_lbutton_down(status.cx(), status.cy());
+        st.paint_tools_retained(null_mut(), cw, ch);
+        check(&mut st, "status pressed without action");
+        st.on_lbutton_up(status.cx(), status.cy());
+        assert!(st.tools_open && st.tools_reader.is_none() && st.modal.is_none());
+        assert_eq!(st.tools_inject_staged, [None, None, None, None]);
+
+        // Leaving restores every pixel from the retained neutral baseline (no ghost bubble).
+        st.on_mouse_move(2.0, 2.0);
+        assert_eq!(st.hover, None);
+        assert!(!st.repaint_full);
+        st.paint_tools_retained(null_mut(), cw, ch);
+        check(&mut st, "injector tooltip dismissed");
+        assert_eq!(st.frame_surface.as_ref().unwrap().pixels(), neutral.as_slice());
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn injector_controller_stages_only_closed_presets_and_never_writes_without_confirmation() {
+        use claude_switch::inject::InjectorField as F;
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        st.tools_open = true;
+        st.tools_status = Some(tools_test_status(vec![], None));
+        st.refresh_injector(true);
+        let vm = st.make_tools_vm();
+        assert_eq!(vm.catalog.len(), 2);
+        assert_eq!(vm.catalog[1].name, t("tools.inject.name"));
+        assert_eq!(vm.catalog[1].summary, t("tools.inject.summary.idle"));
+        assert_eq!(vm.catalog[1].tone, Tone::Neutral);
+        assert_eq!(vm.active_index(), 0);
+        let g = tools_layout(1252.0, 920.0, &vm);
+        assert_eq!(g.rail_items.len(), 2, "second real tool reveals the rail");
+
+        // Switch to the injector through its rail card. Fresh state is all "do not inject".
+        st.perform_click(Hit::ToolsItem(1));
+        assert_eq!(st.tools_selected, 1);
+        let vm = st.make_tools_vm();
+        let inj = vm.injector.as_ref().unwrap();
+        assert_eq!(st.tools_inject_staged, [None, None, None, None]);
+        assert_eq!(inj.rows.len(), 4);
+        assert!(inj.rows.iter().all(|r| r.staged.is_none() && r.owned.is_none() && r.observed.is_absent()));
+        assert!(!inj.dirty && !inj.can_apply && !inj.can_restore_all && inj.summary_tone == Tone::Neutral);
+        assert_eq!(inj.message, t("inject.hint.scope"));
+        for (i, key) in ["inject.field.compact", "inject.field.artifact", "inject.field.mode", "inject.field.traffic"].iter().enumerate() {
+            assert_eq!(inj.rows[i].title, t(key));
+        }
+        assert_eq!(inj.rows[0].raw_path, "env.CLAUDE_CODE_AUTO_COMPACT_WINDOW");
+        assert_eq!(inj.rows[1].raw_path, "env.CLAUDE_CODE_DISABLE_ARTIFACT");
+        assert_eq!(inj.rows[2].raw_path, "permissions.defaultMode");
+        assert_eq!(inj.rows[3].raw_path, "env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
+
+        // Open defaultMode: seven options, focus starts on "do not inject", bypass is opt-in.
+        st.perform_click(Hit::ToolsInjectOpen(2));
+        assert_eq!(st.tools_inject_open, Some(2));
+        assert_eq!(st.tools_focus, 0);
+        let vm = st.make_tools_vm();
+        let g = tools_layout(1252.0, 920.0, &vm);
+        assert_eq!(g.focus_targets(&vm).len(), 7);
+        let bypass_option = 1 + F::DefaultMode.allowed().iter().position(|v| *v == "bypassPermissions").unwrap();
+        st.perform_click(Hit::ToolsInjectOption(2, bypass_option));
+        assert_eq!(st.tools_inject_staged[2].as_deref(), Some("bypassPermissions"));
+        assert!(st.tools_inject_open.is_none());
+        let vm = st.make_tools_vm();
+        let inj = vm.injector.as_ref().unwrap();
+        assert!(inj.dirty && inj.can_apply && !inj.can_restore_all);
+        assert_eq!(inj.message, t("inject.warn.bypass"));
+        assert_eq!(inj.message_tone, Tone::Error);
+        // Nothing has touched settings.json yet.
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), r#"{"env":{}}"#);
+
+        // Apply with bypass staged opens a high-risk confirmation, defaulting focus to Cancel.
+        st.perform_click(Hit::ToolsInjectApply);
+        let m = st.modal.as_ref().expect("bypass confirmation");
+        assert_eq!(m.action, ModalAction::InjectorConfirm { allow_takeover: false, allow_bypass: true });
+        assert_eq!(m.focus, 0);
+        assert!(m.vm.danger && m.vm.title == t("inject.confirm.title"));
+        st.activate_modal(0);
+        assert!(st.modal.is_none());
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), r#"{"env":{}}"#, "cancel never writes");
+        assert_eq!(st.tools_inject_staged[2].as_deref(), Some("bypassPermissions"), "cancel keeps the staged choice for review");
+
+        // Choosing safe canonical "default" removes the bypass warning; it is still opt-in.
+        st.perform_click(Hit::ToolsInjectOpen(2));
+        st.perform_click(Hit::ToolsInjectOption(2, 1));
+        assert_eq!(st.tools_inject_staged[2].as_deref(), Some("default"));
+        let vm = st.make_tools_vm();
+        assert_eq!(vm.injector.as_ref().unwrap().message, t("inject.hint.scope"));
+        assert!(vm.injector.as_ref().unwrap().can_apply);
+
+        // A stage that would overwrite an existing external value also needs confirmation.
+        st.perform_click(Hit::ToolsInjectOpen(3));
+        st.perform_click(Hit::ToolsInjectOption(3, 1));
+        // Test-only: pretend the live value is external "0" to verify the takeover gate.
+        let mut synthetic = st.service.inspect_injector().unwrap();
+        for (field, value) in synthetic.values.iter_mut() {
+            if *field == F::DisableNonessentialTraffic { *value = InjectorValue::Text("0".into()); }
+        }
+        st.tools_injector = Some(Ok(synthetic));
+        let vm = st.make_tools_vm();
+        assert_eq!(vm.injector.as_ref().unwrap().message, t("inject.warn.takeover"));
+        st.perform_click(Hit::ToolsInjectApply);
+        assert_eq!(st.modal.as_ref().unwrap().action, ModalAction::InjectorConfirm { allow_takeover: true, allow_bypass: false });
+        st.activate_modal(0);
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), r#"{"env":{}}"#);
+
+        // Dropdown dismissal/Escape never changes or applies a staged value.
+        st.perform_click(Hit::ToolsInjectOpen(0));
+        assert!(st.handle_pre_key(VK_ESCAPE, false));
+        assert!(st.tools_open && st.tools_inject_open.is_none(), "Esc closes only the selector first");
+        assert_eq!(st.tools_inject_staged[0], None);
+        // Switching away clears transient selector/error/notice state; inspection stays available for the rail.
+        st.perform_click(Hit::ToolsItem(0));
+        assert_eq!(st.tools_selected, 0);
+        assert!(st.tools_inject_open.is_none() && st.tools_inject_error.is_none() && st.tools_inject_notice.is_none());
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn injector_success_notices_distinguish_file_edits_from_ownership_only_changes() {
+        i18n::with_lang(Lang::ZhCn, || {
+            // Explicit same-value adoption: managed, but no file byte changed.
+            assert_eq!(injector_success_notice(0, false, false, true), t("inject.notice.adopted"));
+            // Restoring only adopted/equal records releases ownership; do not claim a restore write.
+            assert_eq!(injector_success_notice(0, true, true, false), t("inject.notice.released"));
+            // A real restore still uses the restored wording and new-session hint.
+            assert_eq!(injector_success_notice(1, true, true, false), t("inject.notice.restored"));
+            // One modified field plus one adopted equal field reports exactly the one real edit.
+            assert_eq!(injector_success_notice(1, false, false, true), tf("inject.notice.applied", &[("count", "1")]));
+            // Defensive metadata-only fallback for non-adoption record changes.
+            assert_eq!(injector_success_notice(0, false, false, false), t("inject.notice.recorded"));
+            assert!(t("inject.notice.released").contains("无需改写"));
+        });
+    }
+
+    #[test]
+    fn injector_controller_enables_apply_for_one_existing_value_and_keeps_bypass_guarded() {
+        use claude_switch::inject::InjectorField as F;
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        st.tools_open = true;
+        st.tools_status = Some(tools_test_status(vec![], None));
+        // The real-world shape from the feedback: several fields already exist on disk, but
+        // none belongs to the injector yet. Compact is deliberately present and not selected.
+        let original = "{\n  \"env\": {\n    \"CLAUDE_CODE_AUTO_COMPACT_WINDOW\": \"400000\",\n    \"CLAUDE_CODE_DISABLE_ARTIFACT\": \"1\"\n  },\n  \"permissions\": {\"defaultMode\": \"bypassPermissions\"}\n}\n";
+        std::fs::write(dir.join("settings.json"), original).unwrap();
+        st.refresh_injector(true);
+        st.perform_click(Hit::ToolsItem(1));
+        assert_eq!(st.tools_selected, 1);
+        let vm = st.make_tools_vm();
+        let inj = vm.injector.as_ref().unwrap();
+        assert_eq!(inj.rows[0].observed, InjectorValue::Text("400000".into()));
+        assert_eq!(inj.rows[1].observed, InjectorValue::Text("1".into()));
+        assert_eq!(inj.rows[2].observed, InjectorValue::Text("bypassPermissions".into()));
+        assert!(inj.rows.iter().all(|r| r.owned.is_none() && r.staged.is_none()));
+        assert!(!inj.dirty && !inj.can_apply && !inj.has_owned && !inj.can_restore_all);
+        // The raw value still appears, now next to its plain-language risk label.
+        assert!(inj.rows[2].status.contains("\"bypassPermissions\""));
+        assert!(inj.rows[2].status.contains(&injector_value_label(F::DefaultMode, "bypassPermissions")));
+
+        // Select ONLY Disable Artifacts, whose existing value is already "1". This is an
+        // explicit adoption: Apply lights up although no file byte will need to change.
+        let artifact = 1 + F::DisableArtifact.allowed().iter().position(|v| *v == "1").unwrap();
+        st.perform_click(Hit::ToolsInjectOpen(1));
+        st.perform_click(Hit::ToolsInjectOption(1, artifact));
+        assert_eq!(st.tools_inject_staged, [None, Some("1".into()), None, None]);
+        let vm = st.make_tools_vm();
+        let inj = vm.injector.as_ref().unwrap();
+        assert!(inj.dirty && inj.can_apply && !inj.has_owned && !inj.can_restore_all);
+        assert_eq!(inj.message, t("inject.hint.scope"), "adopting with the idle guard is not a destructive takeover warning");
+        assert_eq!(inj.message_tone, Tone::Neutral);
+        let g = tools_layout(1252.0, 920.0, &vm);
+        let ig = g.injector.as_ref().unwrap();
+        let apply = ig.apply_btn.unwrap();
+        assert!(apply.y > ig.hint.unwrap().bottom() && apply.bottom() <= g.card.bottom(), "the enabled Apply is clearly inside the injector card");
+        assert_eq!(g.hit(apply.cx(), apply.cy(), &vm), Some(Hit::ToolsInjectApply));
+        assert_eq!(g.hit(ig.rows[2].status.cx(), ig.rows[2].status.cy(), &vm), Some(Hit::ToolsInjectInfo(2)));
+        assert!(ig.restore_btn.is_none(), "nothing is managed yet, so no restore action is offered");
+        // No application happened merely by staging or through the controller test.
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), original);
+        assert!(st.service.inspect_injector().unwrap().meta.entries.is_empty());
+
+        // Explicitly choosing the already-present bypassPermissions is also a valid single
+        // selection, but adopting it still opens the separate high-risk confirmation.
+        let bypass = 1 + F::DefaultMode.allowed().iter().position(|v| *v == "bypassPermissions").unwrap();
+        st.perform_click(Hit::ToolsInjectOpen(2));
+        st.perform_click(Hit::ToolsInjectOption(2, bypass));
+        let vm = st.make_tools_vm();
+        let inj = vm.injector.as_ref().unwrap();
+        assert!(inj.dirty && inj.can_apply);
+        assert_eq!(inj.message, t("inject.warn.bypass"));
+        assert_eq!(inj.message_tone, Tone::Error);
+        st.perform_click(Hit::ToolsInjectApply);
+        let m = st.modal.as_ref().expect("existing bypassPermissions still needs explicit confirmation");
+        assert_eq!(m.action, ModalAction::InjectorConfirm { allow_takeover: false, allow_bypass: true });
+        st.activate_modal(0);
+        assert!(st.modal.is_none());
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), original);
+        assert!(st.service.inspect_injector().unwrap().meta.entries.is_empty(), "cancel records no ownership");
+
+        // Removing bypass from the staged set leaves only the one safe adoption staged; its
+        // Apply stays enabled and requires no confirmation modal.
+        st.perform_click(Hit::ToolsInjectOpen(2));
+        st.perform_click(Hit::ToolsInjectOption(2, 0));
+        assert_eq!(st.tools_inject_staged, [None, Some("1".into()), None, None]);
+        let vm = st.make_tools_vm();
+        let inj = vm.injector.as_ref().unwrap();
+        assert!(inj.dirty && inj.can_apply && inj.message_tone == Tone::Neutral);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_reader_encoding_geometry_and_native_fast_path_are_bounded() {
+        // Windows EDIT expects CRLF; lone CR/LF are normalised only for display, and a NUL
+        // cannot terminate the native string early. Raw Arc text remains byte-exact.
+        let encoded = reader_display_utf16("A\n中\r\n😀\r\0Z");
+        assert_eq!(String::from_utf16(&encoded).unwrap(), "A\r\n中\r\n😀\r\n␀Z");
+
+        // Native layout must be O(1): no Canvas wrapping/line count over a large raw body.
+        let huge = "{\"x\":\"".to_string() + &"abcdefghij".repeat(500_000) + "\"}";
+        assert!(huge.len() > 5_000_000);
+        let native_vm = SettingsReaderVm {
+            path: r"C:\sandbox\settings.json".into(),
+            text: Arc::new(huge),
+            line_count: 1,
+            native_text: true,
+            ..Default::default()
+        };
+        for (w, h, scale) in [(1000.0f32, 720.0f32, 1.0f32), (1252.0, 920.0, 1.25), (1600.0, 1000.0, 2.0)] {
+            let rg = settings_reader_layout(w, h, &native_vm);
+            assert_eq!((rg.content_h, rg.max_scroll), (0.0, 0.0), "native EDIT owns layout; parent never wraps {w}x{h}");
+            let (x, y, cw, ch) = reader_child_device_rect(&rg, scale);
+            let left = rg.view.x * scale;
+            let top = rg.view.y * scale;
+            let right = rg.view.right() * scale;
+            let bottom = rg.view.bottom() * scale;
+            assert!(x as f32 > left && y as f32 > top && (x + cw) as f32 <= right && (y + ch) as f32 <= bottom, "child stays inside rounded painted viewport at {scale}x");
+            assert!(cw >= 400 && ch >= 200);
+            assert!(rg.close_btn.contains(rg.close_btn.cx(), rg.close_btn.cy()));
+            assert!(rg.copy_btn.bottom() > rg.view.bottom(), "Copy all stays on the parent, outside native text hit area");
+        }
+        // Fallback still computes scrollable Canvas geometry when no native child exists.
+        let fallback = SettingsReaderVm {
+            text: Arc::new("line\n".repeat(200)),
+            native_text: false,
+            ..Default::default()
+        };
+        let fg = settings_reader_layout(1252.0, 920.0, &fallback);
+        assert!(fg.max_scroll > 0.0 && fg.content_h > fg.view.h);
+    }
+
+    #[test]
+    fn reader_controller_opens_exact_raw_text_read_only_and_releases_it_on_close() {
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        st.tools_open = true;
+        st.tools_status = Some(tools_test_status(vec![], None));
+        st.tools_selected = 1;
+        st.refresh_injector(true);
+        let raw = format!("{{\r\n  \"env\": {{ \"ANTHROPIC_AUTH_TOKEN\": \"test-not-real-0123456789\" }},\r\n  \"padding\": \"{}\"\r\n}}\r\n", "x".repeat(9000));
+        std::fs::write(dir.join("settings.json"), &raw).unwrap();
+        st.perform_click(Hit::ToolsInjectViewer);
+        let vm = st.make_tools_vm();
+        let reader = vm.reader.as_ref().expect("reader open above tools");
+        assert_eq!(reader.text.as_str(), raw.as_str(), "exact raw text, no masking or reserialisation");
+        assert!(reader.load_error.is_none() && !reader.copied);
+        let rg = settings_reader_layout(st.client_w, st.client_h, reader);
+        assert!(rg.max_scroll > 0.0);
+        assert_eq!(rg.focus_targets(reader), vec![Hit::ReaderCopyAll, Hit::ReaderClose]);
+        assert_eq!(st.hit_at(rg.copy_btn.cx(), rg.copy_btn.cy()), Some(Hit::ReaderCopyAll));
+        assert_eq!(st.hit_at(rg.close_btn.cx(), rg.close_btn.cy()), Some(Hit::ReaderClose));
+        assert_eq!(st.hit_at(rg.view.cx(), rg.view.cy()), None, "text cannot be edited/activated");
+        // Underlying Tools controls are unreachable while the reader is topmost.
+        let tg = tools_layout(st.client_w, st.client_h, &vm);
+        assert_eq!(st.hit_at(tg.close_btn.cx(), tg.close_btn.cy()), None);
+
+        // Wheel and keyboard scroll only; no file mutation.
+        let before = std::fs::read(dir.join("settings.json")).unwrap();
+        st.on_wheel(rg.view.cx(), rg.view.cy(), -120);
+        let after_wheel = st.tools_reader.as_ref().unwrap().scroll;
+        assert!(after_wheel > 0.0);
+        assert!(st.handle_pre_key(VK_HOME, false));
+        assert_eq!(st.tools_reader.as_ref().unwrap().scroll, 0.0);
+        assert!(st.handle_pre_key(VK_NEXT, false));
+        assert!(st.tools_reader.as_ref().unwrap().scroll > 0.0);
+        assert_eq!(std::fs::read(dir.join("settings.json")).unwrap(), before);
+
+        // Real parent pointer events must address the topmost reader, not the Tools geometry
+        // underneath. Hover/press Copy all without releasing outside; nothing is written yet.
+        st.on_mouse_move(rg.copy_btn.cx(), rg.copy_btn.cy());
+        assert_eq!(st.hover, Some(Hit::ReaderCopyAll));
+        st.on_lbutton_down(rg.copy_btn.cx(), rg.copy_btn.cy());
+        assert_eq!(st.pressed, Some(Hit::ReaderCopyAll));
+        st.on_lbutton_up(2.0, 2.0);
+        assert!(st.tools_reader.is_some() && st.hover.is_none(), "releasing outside cancels a button without closing or copying");
+        assert!(!st.tools_reader.as_ref().unwrap().copied);
+        // X receives hover and pressed states and closes on release; this is the exact path
+        // that previously queried tools_layout and therefore never saw ReaderClose.
+        st.on_mouse_move(rg.close_btn.cx(), rg.close_btn.cy());
+        assert_eq!(st.hover, Some(Hit::ReaderClose));
+        st.on_lbutton_down(rg.close_btn.cx(), rg.close_btn.cy());
+        assert_eq!(st.pressed, Some(Hit::ReaderClose));
+        st.on_lbutton_up(rg.close_btn.cx(), rg.close_btn.cy());
+        assert!(st.tools_reader.is_none() && st.tools_open && st.tools_selected == 1);
+        assert!(st.make_tools_vm().reader.is_none());
+        // Missing file still opens a factual reader error state; Copy is disabled and closed via Esc.
+        std::fs::remove_file(dir.join("settings.json")).unwrap();
+        st.perform_click(Hit::ToolsInjectViewer);
+        let vm = st.make_tools_vm();
+        let reader = vm.reader.as_ref().unwrap();
+        assert!(reader.text.is_empty() && reader.load_error.as_deref().is_some_and(|e| e.contains("未找到 Claude 配置文件")));
+        let rg = settings_reader_layout(st.client_w, st.client_h, reader);
+        assert!(!rg.copy_enabled && rg.focus_targets(reader) == vec![Hit::ReaderClose]);
+        assert!(st.handle_pre_key(VK_ESCAPE, false));
+        assert!(st.tools_reader.is_none() && st.tools_open, "Esc closes reader, not Tools");
         drop(st);
         let _ = std::fs::remove_dir_all(&dir);
     }

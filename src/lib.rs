@@ -3,6 +3,7 @@ pub mod autostart;
 pub mod cli;
 pub mod guard;
 pub mod i18n;
+pub mod inject;
 pub mod instance;
 pub mod log;
 pub mod model;

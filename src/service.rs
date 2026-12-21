@@ -702,6 +702,114 @@ impl AppService {
         Ok(record)
     }
 
+    /// Fresh live values of the four injectable settings plus this vault's ownership
+    /// metadata. Never writes and never logs the file contents.
+    pub fn inspect_injector(&self) -> Result<crate::inject::InjectorInspection, String> {
+        let values = settings::inspect_injector(&self.settings_path)?;
+        Ok(crate::inject::InjectorInspection { values, meta: self.data.injector.clone() })
+    }
+
+    pub fn injector_pending(&self) -> bool {
+        matches!(
+            self.data.pending,
+            Some(PendingOperation::InjectorApply { .. }) | Some(PendingOperation::InjectorRestore { .. })
+        )
+    }
+
+    /// Explicit, reversible injection of the closed preset set. The same session guard,
+    /// encrypted write-ahead log, atomic replacement and recovery rules as provider writes
+    /// apply. Provider history and all unrelated settings bytes are left untouched.
+    ///
+    /// Production entry points call the real session guard twice. Tests use the injected
+    /// guard variant below with temporary files only.
+    pub fn update_injector(
+        &mut self,
+        selections: &[(crate::inject::InjectorField, Option<String>)],
+        allow_takeover: bool,
+        allow_bypass: bool,
+    ) -> Result<Vec<crate::inject::InjectorField>, String> {
+        let mut guard_check = real_guard_check;
+        self.update_injector_with_guard(selections, allow_takeover, allow_bypass, &mut guard_check)
+    }
+
+    pub(crate) fn update_injector_with_guard<F>(
+        &mut self,
+        selections: &[(crate::inject::InjectorField, Option<String>)],
+        allow_takeover: bool,
+        allow_bypass: bool,
+        guard_check: &mut F,
+    ) -> Result<Vec<crate::inject::InjectorField>, String>
+    where
+        F: FnMut() -> Result<(), String>,
+    {
+        if self.data.pending.is_some() {
+            return Err(PENDING_BLOCKED_MESSAGE.to_string());
+        }
+        guard_check()?;
+        let plan = settings::plan_injector(
+            &self.settings_path,
+            &self.data.injector,
+            selections,
+            allow_takeover,
+            allow_bypass,
+        )?;
+        let changed: Vec<_> = plan.changes.iter().map(|c| c.field).collect();
+        if plan.original == plan.replacement {
+            // Metadata-only transition (for example restoring a field whose captured original
+            // already equals the live value). No Claude settings byte is written.
+            if plan.next_meta != self.data.injector {
+                let mut next = self.data.clone();
+                next.injector = plan.next_meta.clone();
+                self.vault.save(&next).map_err(|err| format!("保存注入记录失败：{err}"))?;
+                self.data = next;
+            }
+            return Ok(changed);
+        }
+
+        let restore_only = selections.iter().all(|(_, value)| value.is_none());
+        let record = crate::inject::InjectorRecord {
+            created_at: crate::log::local_timestamp(),
+            changes: plan.changes.clone(),
+        };
+        let pending_op = if restore_only {
+            PendingOperation::InjectorRestore { record: record.clone(), next_meta: plan.next_meta.clone() }
+        } else {
+            PendingOperation::InjectorApply { record: record.clone(), next_meta: plan.next_meta.clone() }
+        };
+        let mut pending_data = self.data.clone();
+        pending_data.pending = Some(pending_op);
+        if let Err(err) = self.vault.save(&pending_data) {
+            self.log_line("ERROR", "配置注入写前日志保存失败，已取消");
+            return Err(format!("无法保存配置注入写前日志，已取消：{err}"));
+        }
+        self.data = pending_data;
+
+        if let Err(err) = guard_check() {
+            let cleanup = self.clear_pending_and_save();
+            self.log_line("WARN", "配置注入第二次会话检查未通过，已取消");
+            return Err(join_cleanup_error(err, cleanup));
+        }
+        if let Err(err) = settings::apply_injector_plan(&plan) {
+            let cleanup = self.clear_pending_and_save();
+            self.log_line("ERROR", "配置注入写入 Claude 配置失败");
+            return Err(join_cleanup_error(format!("写入 Claude 配置失败：{err}"), cleanup));
+        }
+
+        let mut finalized = self.data.clone();
+        finalized.injector = plan.next_meta.clone();
+        finalized.pending = None;
+        if let Err(err) = self.vault.save(&finalized) {
+            self.log_line("ERROR", "配置注入已写 Claude，但本地记录保存失败");
+            return Err(format!(
+                "Claude 配置已更新，但本地注入记录保存失败，请重启应用核对状态：{err}"
+            ));
+        }
+        self.data = finalized;
+        let fields: Vec<&str> = changed.iter().map(|f| f.id()).collect();
+        self.log_line("INFO", &format!("配置注入完成：fields=[{}]", fields.join(",")));
+        Ok(changed)
+    }
+
     /// 清 pending 并保存；成功才替换内存。失败时内存仍保持 pending，阻止继续写入。
     fn clear_pending_and_save(&mut self) -> Result<(), String> {
         let mut cleared = self.data.clone();
@@ -820,14 +928,44 @@ fn recover_pending(
     let Some(pending) = data.pending.clone() else {
         return Ok(());
     };
-    let record = pending.record().clone();
-    let located = settings::locate_record(settings_path, &record.changes);
-
     let save_after_recovery = |data: &AppData| -> Result<(), String> {
         vault
             .save(data)
             .map_err(|err| format!("保存本地数据失败：{err}"))
     };
+
+    // Injector writes carry their own recovery metadata and never alter provider history.
+    if let PendingOperation::InjectorApply { record, next_meta }
+    | PendingOperation::InjectorRestore { record, next_meta } = &pending
+    {
+        match settings::locate_injector(settings_path, &record.changes) {
+            Ok(ChangePosition::After) => {
+                data.injector = next_meta.clone();
+                data.pending = None;
+                notices.push("已核对并恢复上次完成的配置注入记录".to_string());
+                save_after_recovery(data)?;
+                log("INFO", "启动恢复：已核对并恢复上次完成的配置注入记录");
+            }
+            Ok(ChangePosition::Before) => {
+                data.pending = None;
+                notices.push("上次配置注入/恢复未写入 Claude 配置，已清理未完成记录".to_string());
+                save_after_recovery(data)?;
+                log("INFO", "启动恢复：上次配置注入未写入 Claude 配置，已清理未完成记录");
+            }
+            Ok(ChangePosition::Mixed) | Err(_) => {
+                notices.push(format!(
+                    "警告：上次配置注入/恢复状态无法确认，{PENDING_BLOCKED_MESSAGE}"
+                ));
+                log("WARN", "启动恢复：配置注入状态为 Mixed 或无法读取，保留 pending");
+            }
+        }
+        return Ok(());
+    }
+
+    let Some(record) = pending.record().cloned() else {
+        return Ok(());
+    };
+    let located = settings::locate_record(settings_path, &record.changes);
 
     match pending {
         PendingOperation::Apply { .. } => match located {
@@ -883,6 +1021,8 @@ fn recover_pending(
                 log("WARN", "启动恢复：上次撤销状态为 Mixed 或无法读取，保留 pending");
             }
         },
+        // Handled above and returned before provider history recovery.
+        PendingOperation::InjectorApply { .. } | PendingOperation::InjectorRestore { .. } => {}
     }
     Ok(())
 }
@@ -2290,4 +2430,305 @@ mod tests {
         assert!(!trust.exists());
     }
 
+    // ---- Settings injector: real temp files, injected guard only ----
+
+    fn inject_choices(pairs: &[(crate::inject::InjectorField, Option<&str>)]) -> Vec<(crate::inject::InjectorField, Option<String>)> {
+        use crate::inject::InjectorField;
+        InjectorField::ALL.into_iter().map(|field| {
+            let value = pairs.iter().find(|(f, _)| *f == field).and_then(|(_, v)| v.map(str::to_string));
+            (field, value)
+        }).collect()
+    }
+
+    fn json_value(path: &Path) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn injector_injects_exact_raw_values_updates_keeps_original_and_restores_bytes() {
+        use crate::inject::InjectorField as F;
+        let env = TempEnv::new("inject-roundtrip");
+        let original = b"{\n  \"theme\": \"dark\",\n  \"env\": {\n    \"KEEP_ME\": \"exact\"\n  },\n  \"permissions\": {\"allow\": [\"Read\"]}\n}\n";
+        fs::write(&env.settings, original).unwrap();
+        let mut svc = env.service();
+        let calls = Cell::new(0u32);
+        let mut guard = || -> Result<(), String> { calls.set(calls.get() + 1); Ok(()) };
+        let changed = svc.update_injector_with_guard(&inject_choices(&[
+            (F::AutoCompactWindow, Some("400000")),
+            (F::DisableArtifact, Some("1")),
+            (F::DefaultMode, Some("default")),
+            (F::DisableNonessentialTraffic, Some("1")),
+        ]), false, false, &mut guard).unwrap();
+        assert_eq!(changed.len(), 4);
+        assert_eq!(calls.get(), 2, "guard runs before planning and again before writing");
+        let v = json_value(&env.settings);
+        assert_eq!(v["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "400000");
+        assert_eq!(v["env"]["CLAUDE_CODE_DISABLE_ARTIFACT"], "1");
+        assert_eq!(v["permissions"]["defaultMode"], "default");
+        assert_eq!(v["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1");
+        assert_eq!(v["env"]["KEEP_ME"], "exact");
+        assert_eq!(v["permissions"]["allow"][0], "Read");
+        assert!(svc.inspect_injector().unwrap().meta.entries.iter().all(|e| e.original.is_none()));
+        assert_eq!(vault::Vault::new(env.vault.clone()).load().unwrap().injector.entries.len(), 4);
+        // Raw vault bytes are DPAPI ciphertext, never plaintext settings.
+        let vault_bytes = fs::read(&env.vault).unwrap();
+        assert!(!vault_bytes.windows(20).any(|w| w == b"CLAUDE_CODE_DISABLE_" || w == b"bypassPermissions"));
+
+        // Change two presets; the first captured originals stay untouched.
+        let mut guard = || -> Result<(), String> { calls.set(calls.get() + 1); Ok(()) };
+        let changed = svc.update_injector_with_guard(&inject_choices(&[
+            (F::AutoCompactWindow, Some("1000000")),
+            (F::DisableArtifact, Some("1")),
+            (F::DefaultMode, Some("plan")),
+            (F::DisableNonessentialTraffic, Some("1")),
+        ]), false, false, &mut guard).unwrap();
+        assert_eq!(changed.len(), 2);
+        let meta = svc.inspect_injector().unwrap().meta;
+        assert_eq!(meta.owned(F::AutoCompactWindow).unwrap().written, "1000000");
+        assert!(meta.owned(F::AutoCompactWindow).unwrap().original.is_none());
+        assert_eq!(meta.owned(F::DefaultMode).unwrap().written, "plan");
+        assert_eq!(json_value(&env.settings)["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "1000000");
+
+        // Restore all: original values were absent, so members are removed and the original
+        // formatting/bytes of the pre-existing env and permissions objects return exactly.
+        let mut guard = || -> Result<(), String> { calls.set(calls.get() + 1); Ok(()) };
+        let restored = svc.update_injector_with_guard(&inject_choices(&[]), false, false, &mut guard).unwrap();
+        assert_eq!(restored.len(), 4);
+        assert_eq!(fs::read(&env.settings).unwrap(), original);
+        let insp = svc.inspect_injector().unwrap();
+        assert!(insp.meta.entries.is_empty());
+        assert!(!insp.meta.created_env && !insp.meta.created_permissions);
+        assert_eq!(calls.get(), 6);
+    }
+
+    #[test]
+    fn injector_takes_over_existing_values_only_when_confirmed_and_prunes_only_owned_containers() {
+        use crate::inject::InjectorField as F;
+        let env = TempEnv::new("inject-takeover");
+        let original = br#"{"theme":"dark","env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"800000"}}"#;
+        fs::write(&env.settings, original).unwrap();
+        let mut svc = env.service();
+        let mut ok = || -> Result<(), String> { Ok(()) };
+
+        // Different existing value: invisible overwrite is forbidden.
+        let err = svc.update_injector_with_guard(&inject_choices(&[(F::AutoCompactWindow, Some("400000"))]), false, false, &mut ok).unwrap_err();
+        assert!(err.contains("接管") && err.contains("CLAUDE_CODE_AUTO_COMPACT_WINDOW"), "err={err}");
+        assert_eq!(fs::read(&env.settings).unwrap(), original);
+        assert!(svc.inspect_injector().unwrap().meta.entries.is_empty());
+
+        // bypassPermissions requires its own explicit confirmation even when takeover is allowed.
+        let err = svc.update_injector_with_guard(&inject_choices(&[(F::DefaultMode, Some("bypassPermissions"))]), true, false, &mut ok).unwrap_err();
+        assert!(err.contains("bypassPermissions"), "err={err}");
+        assert_eq!(fs::read(&env.settings).unwrap(), original);
+
+        // Missing env is not created for fields left at "do not inject"; existing external
+        // auto-compact value is preserved. Missing permissions is created for defaultMode.
+        let changed = svc.update_injector_with_guard(&inject_choices(&[
+            (F::AutoCompactWindow, None),
+            (F::DisableArtifact, Some("1")),
+            (F::DefaultMode, Some("bypassPermissions")),
+        ]), true, true, &mut ok).unwrap();
+        assert_eq!(changed.len(), 2);
+        let v = json_value(&env.settings);
+        assert_eq!(v["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "800000");
+        assert_eq!(v["env"]["CLAUDE_CODE_DISABLE_ARTIFACT"], "1");
+        assert_eq!(v["permissions"]["defaultMode"], "bypassPermissions");
+        let meta = svc.inspect_injector().unwrap().meta;
+        assert!(!meta.created_env, "env already existed and stays");
+        assert!(meta.created_permissions);
+        assert!(meta.owned(F::AutoCompactWindow).is_none(), "external value was never taken over");
+        assert_eq!(meta.owned(F::DefaultMode).unwrap().original, None);
+        assert!(!svc.pending());
+
+        // Restoring removes only what we added; the external auto value stays untouched.
+        svc.update_injector_with_guard(&inject_choices(&[]), false, false, &mut ok).unwrap();
+        let expected: serde_json::Value = serde_json::from_slice(original).unwrap();
+        assert_eq!(json_value(&env.settings), expected);
+        assert!(svc.inspect_injector().unwrap().meta.entries.is_empty());
+    }
+
+    #[test]
+    fn injector_takeover_restores_the_remembered_original_string() {
+        use crate::inject::InjectorField as F;
+        let env = TempEnv::new("inject-takeover-restore");
+        let original = br#"{"env":{},"permissions":{"defaultMode":"manual","allow":["Read"]}}"#;
+        fs::write(&env.settings, original).unwrap();
+        let mut svc = env.service();
+        let mut ok = || -> Result<(), String> { Ok(()) };
+        // Fresh UI sends None for every unowned field: an existing explicit defaultMode is
+        // not silently adopted, removed, or reported as ours.
+        svc.update_injector_with_guard(&inject_choices(&[(F::DefaultMode, Some("dontAsk"))]), true, false, &mut ok).unwrap();
+        let v = json_value(&env.settings);
+        assert_eq!(v["permissions"]["defaultMode"], "dontAsk");
+        assert_eq!(v["permissions"]["allow"][0], "Read");
+        let meta = svc.inspect_injector().unwrap().meta;
+        assert_eq!(meta.owned(F::DefaultMode).unwrap().original.as_deref(), Some("manual"));
+        assert!(meta.entries.iter().all(|e| e.field == F::DefaultMode));
+        // A metadata-only restore path still works.
+        svc.update_injector_with_guard(&inject_choices(&[]), false, false, &mut ok).unwrap();
+        assert_eq!(json_value(&env.settings)["permissions"]["defaultMode"], "manual");
+        assert!(svc.inspect_injector().unwrap().meta.entries.is_empty());
+    }
+
+    #[test]
+    fn injector_explicit_existing_values_are_adopted_without_rewriting_and_restore_relinquishes() {
+        use crate::inject::InjectorField as F;
+        use crate::inject::InjectorValue;
+        let env = TempEnv::new("inject-adopt-existing");
+        let original = br#"{
+  "theme": "dark",
+  "env": {
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "400000",
+    "CLAUDE_CODE_DISABLE_ARTIFACT": "1",
+    "KEEP_ME": "untouched"
+  },
+  "permissions": {"defaultMode": "bypassPermissions", "allow": ["Read"]}
+}
+"#;
+        fs::write(&env.settings, original).unwrap();
+        let mut svc = env.service();
+        let calls = Cell::new(0u32);
+        let mut guard = || -> Result<(), String> { calls.set(calls.get() + 1); Ok(()) };
+
+        // Choosing exactly one field whose current on-disk value already equals the preset
+        // is an explicit adoption, not a no-op: it is recorded as managed and Apply is real.
+        let adopted = svc.update_injector_with_guard(&inject_choices(&[(F::DisableArtifact, Some("1"))]), false, false, &mut guard).unwrap();
+        assert!(adopted.is_empty(), "no byte change is needed for an equal value");
+        assert_eq!(calls.get(), 1, "the idle-session guard still gates recording ownership");
+        assert_eq!(fs::read(&env.settings).unwrap(), original, "settings.json bytes are not rewritten");
+        assert!(!svc.pending());
+        let inspected = svc.inspect_injector().unwrap();
+        assert_eq!(inspected.meta.entries.len(), 1, "only the explicitly selected field is taken over");
+        let entry = inspected.meta.owned(F::DisableArtifact).unwrap();
+        assert_eq!((entry.written.as_str(), entry.original.as_deref()), ("1", Some("1")));
+        assert!(inspected.meta.owned(F::AutoCompactWindow).is_none());
+        assert_eq!(inspected.value(F::AutoCompactWindow), &InjectorValue::Text("400000".into()));
+        assert_eq!(inspected.value(F::DefaultMode), &InjectorValue::Text("bypassPermissions".into()));
+        assert_eq!(inspected.value(F::DisableNonessentialTraffic), &InjectorValue::Absent);
+
+        // Restoring an adopted value has nothing to rewrite either. Ownership is released,
+        // while every pre-existing value stays exactly where it was.
+        let restored = svc.update_injector_with_guard(&inject_choices(&[]), false, false, &mut guard).unwrap();
+        assert!(restored.is_empty());
+        assert_eq!(fs::read(&env.settings).unwrap(), original);
+        assert!(!svc.pending());
+        assert!(svc.inspect_injector().unwrap().meta.entries.is_empty());
+
+        // Taking over an already-present bypassPermissions still needs its explicit danger
+        // confirmation. A refused attempt leaves both the file and ownership metadata alone.
+        let refused = svc.update_injector_with_guard(&inject_choices(&[(F::DefaultMode, Some("bypassPermissions"))]), false, false, &mut guard);
+        assert!(refused.is_err());
+        assert_eq!(fs::read(&env.settings).unwrap(), original);
+        assert!(svc.inspect_injector().unwrap().meta.entries.is_empty());
+        let bypass = svc.update_injector_with_guard(&inject_choices(&[(F::DefaultMode, Some("bypassPermissions"))]), false, true, &mut guard).unwrap();
+        assert!(bypass.is_empty());
+        assert_eq!(fs::read(&env.settings).unwrap(), original);
+        let inspected = svc.inspect_injector().unwrap();
+        assert_eq!(inspected.meta.entries.len(), 1);
+        let entry = inspected.meta.owned(F::DefaultMode).unwrap();
+        assert_eq!((entry.written.as_str(), entry.original.as_deref()), ("bypassPermissions", Some("bypassPermissions")));
+        svc.update_injector_with_guard(&inject_choices(&[]), false, false, &mut guard).unwrap();
+        assert_eq!(fs::read(&env.settings).unwrap(), original);
+        assert!(svc.inspect_injector().unwrap().meta.entries.is_empty());
+    }
+
+    #[test]
+    fn injector_external_conflict_blocks_all_writes_and_is_never_clobbered() {
+        use crate::inject::InjectorField as F;
+        let env = TempEnv::new("inject-conflict");
+        env.write_settings(r#"{"theme":"dark"}"#);
+        let mut svc = env.service();
+        let mut ok = || -> Result<(), String> { Ok(()) };
+        svc.update_injector_with_guard(&inject_choices(&[
+            (F::DisableArtifact, Some("1")),
+            (F::DisableNonessentialTraffic, Some("1")),
+        ]), false, false, &mut ok).unwrap();
+        let after_inject = fs::read(&env.settings).unwrap();
+        let external = String::from_utf8(after_inject.clone()).unwrap().replace(
+            "\"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\":\"1\"",
+            "\"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\":\"0\"",
+        );
+        assert_ne!(external.as_bytes(), after_inject.as_slice());
+        fs::write(&env.settings, &external).unwrap();
+        let err = svc.update_injector_with_guard(&inject_choices(&[]), false, false, &mut ok).unwrap_err();
+        assert!(err.contains("已被其他程序修改"), "err={err}");
+        assert_eq!(fs::read(&env.settings).unwrap(), external.as_bytes(), "not even the still-matching sibling is restored partially");
+        assert_eq!(svc.inspect_injector().unwrap().meta.entries.len(), 2);
+        // Updating the conflicting field is likewise blocked unless the user reconciles it.
+        let err = svc.update_injector_with_guard(&inject_choices(&[(F::DisableNonessentialTraffic, Some("1"))]), false, false, &mut ok).unwrap_err();
+        assert!(err.contains("已被其他程序修改"), "err={err}");
+        assert_eq!(fs::read(&env.settings).unwrap(), external.as_bytes());
+        // A pending provider transaction also blocks the injector before any plan is made.
+        let mut blocked = env.service();
+        let before = fs::read(&blocked.settings_path()).unwrap();
+        blocked.data.pending = Some(crate::model::PendingOperation::Apply { record: SwitchRecord {
+            created_at: crate::log::local_timestamp(), provider_id: 1, provider_name: "x".into(), model: "m".into(),
+            changes: vec![FieldChange { env_key: BASE_URL_KEY.into(), before: None, after: Some("https://x.example".into()) }],
+        }});
+        let err = blocked.update_injector_with_guard(&inject_choices(&[(F::DisableArtifact, Some("1"))]), false, false, &mut ok).unwrap_err();
+        assert!(err.contains("pending") || err.contains("未完成"), "err={err}");
+        assert_eq!(fs::read(&blocked.settings_path()).unwrap(), before);
+    }
+
+    #[test]
+    fn injector_pending_recovery_installs_metadata_only_after_verified_after_state() {
+        use crate::inject::{InjectorMeta, InjectorRecord, InjectorField as F};
+        let env = TempEnv::new("inject-recovery");
+        let original = br#"{"theme":"dark"}"#;
+        fs::write(&env.settings, original).unwrap();
+        let initial = env.service();
+        let selections = inject_choices(&[(F::DisableArtifact, Some("1")), (F::DefaultMode, Some("default"))]);
+        let plan = settings::plan_injector(&env.settings, &InjectorMeta::default(), &selections, false, false).unwrap();
+        let record = InjectorRecord { created_at: crate::log::local_timestamp(), changes: plan.changes.clone() };
+
+        // Before: write-ahead saved, file never replaced. Reload clears pending and keeps no ownership.
+        let mut before_data = vault::Vault::new(env.vault.clone()).load().unwrap();
+        before_data.pending = Some(PendingOperation::InjectorApply { record: record.clone(), next_meta: plan.next_meta.clone() });
+        vault::Vault::new(env.vault.clone()).save(&before_data).unwrap();
+        let recovered = AppService::with_paths(env.settings.clone(), env.vault.clone()).unwrap();
+        assert!(!recovered.pending());
+        assert!(recovered.inspect_injector().unwrap().meta.entries.is_empty());
+        assert_eq!(fs::read(&env.settings).unwrap(), original);
+
+        // After: the file has every planned value. Reload installs next_meta without touching history.
+        let mut after_data = vault::Vault::new(env.vault.clone()).load().unwrap();
+        after_data.pending = Some(PendingOperation::InjectorApply { record: record.clone(), next_meta: plan.next_meta.clone() });
+        vault::Vault::new(env.vault.clone()).save(&after_data).unwrap();
+        settings::apply_injector_plan(&plan).unwrap();
+        let recovered = AppService::with_paths(env.settings.clone(), env.vault.clone()).unwrap();
+        assert!(!recovered.pending());
+        assert_eq!(recovered.inspect_injector().unwrap().meta.entries.len(), 2);
+        assert!(recovered.last_record().is_none());
+        assert!(recovered.startup_notices().iter().any(|n| n.contains("恢复")));
+        let value = json_value(&env.settings);
+        assert_eq!(value["env"]["CLAUDE_CODE_DISABLE_ARTIFACT"], "1");
+        assert_eq!(value["permissions"]["defaultMode"], "default");
+        drop(initial);
+    }
+
+    #[test]
+    fn injector_mixed_pending_keeps_guard_closed_and_never_guesses_metadata() {
+        use crate::inject::{InjectorMeta, InjectorRecord, InjectorField as F};
+        let env = TempEnv::new("inject-recovery-mixed");
+        fs::write(&env.settings, br#"{"theme":"dark"}"#).unwrap();
+        let selections = inject_choices(&[(F::DisableArtifact, Some("1")), (F::DisableNonessentialTraffic, Some("1"))]);
+        let plan = settings::plan_injector(&env.settings, &InjectorMeta::default(), &selections, false, false).unwrap();
+        // Simulate only the env field landing, then a crash: actual values match neither all
+        // Before nor all After. Mixed must stay pending and block every later write.
+        fs::write(&env.settings, br#"{"theme":"dark","env":{"CLAUDE_CODE_DISABLE_ARTIFACT":"1"}}"#).unwrap();
+        let mut data = vault::Vault::new(env.vault.clone()).load().unwrap();
+        data.pending = Some(PendingOperation::InjectorRestore {
+            record: InjectorRecord { created_at: crate::log::local_timestamp(), changes: plan.changes.clone() },
+            next_meta: plan.next_meta.clone(),
+        });
+        vault::Vault::new(env.vault.clone()).save(&data).unwrap();
+        let mut recovered = AppService::with_paths(env.settings.clone(), env.vault.clone()).unwrap();
+        assert!(recovered.pending() && recovered.injector_pending());
+        assert!(recovered.inspect_injector().unwrap().meta.entries.is_empty(), "metadata never advanced");
+        assert!(recovered.startup_notices().iter().any(|n| n.contains("无法确认")));
+        let before = fs::read(&env.settings).unwrap();
+        let mut ok = || -> Result<(), String> { Ok(()) };
+        assert!(recovered.update_injector_with_guard(&inject_choices(&[]), false, false, &mut ok).is_err());
+        assert_eq!(fs::read(&env.settings).unwrap(), before);
+    }
 }

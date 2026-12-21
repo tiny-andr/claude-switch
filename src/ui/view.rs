@@ -130,6 +130,20 @@ pub enum Hit {
     ToolsRefresh,
     ToolsPrimary,
     ToolsDone,
+    /// Injector: open/close the closed-preset selector of a field row.
+    ToolsInjectOpen(usize),
+    /// Injector: choose an option (row, option index where 0 = do not inject/restore).
+    ToolsInjectOption(usize, usize),
+    /// Injector: dismiss an open selector by clicking elsewhere.
+    ToolsInjectDismiss,
+    ToolsInjectApply,
+    ToolsInjectRestoreAll,
+    ToolsInjectViewer,
+    /// Injector: hover-only target over a row's status text for its full explanation.
+    ToolsInjectInfo(usize),
+    /// Read-only settings.json reader: its only two controls.
+    ReaderCopyAll,
+    ReaderClose,
     /// Primary action of the connection-test dialog (cancel while running, close when done).
     TestResultButton,
     CatalogSearch,
@@ -2109,14 +2123,112 @@ pub struct ToolCatalogItemVm {
     pub tone: Tone,
 }
 
+#[derive(Clone, Debug)]
+pub struct InjectorRowVm {
+    pub field: claude_switch::inject::InjectorField,
+    pub title: String,
+    /// Exact JSON location, e.g. `env.CLAUDE_CODE_DISABLE_ARTIFACT` or `permissions.defaultMode`.
+    pub raw_path: String,
+    pub observed: claude_switch::inject::InjectorValue,
+    pub owned: Option<claude_switch::inject::InjectorOwnership>,
+    /// Staged selection: `None` means do not inject / restore the captured original.
+    pub staged: Option<String>,
+    pub status: String,
+    pub tone: Tone,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct InjectorVm {
+    pub rows: Vec<InjectorRowVm>,
+    pub open_row: Option<usize>,
+    pub summary: String,
+    pub summary_tone: Tone,
+    pub dirty: bool,
+    pub can_apply: bool,
+    pub has_owned: bool,
+    pub can_restore_all: bool,
+    /// Contextual scope hint, warning, error or success notice under the rows.
+    pub message: String,
+    pub message_tone: Tone,
+}
+
+#[derive(Clone, Debug)]
+pub struct InjectorRowGeometry {
+    pub row: Rect,
+    pub title: Rect,
+    pub raw_path: Rect,
+    pub select: Rect,
+    pub status: Rect,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct InjectorGeometry {
+    pub rows: Vec<InjectorRowGeometry>,
+    pub options_panel: Option<Rect>,
+    pub options: Vec<Rect>,
+    /// Option indices shown in `options` (parallel); used for labels and focus.
+    pub option_indices: Vec<usize>,
+    pub hint: Option<Rect>,
+    pub hint_lines: usize,
+    pub viewer_btn: Option<Rect>,
+    pub restore_btn: Option<Rect>,
+    pub apply_btn: Option<Rect>,
+}
+
+/// Raw settings reader. `text` is an Arc so repainting does not duplicate a possibly large
+/// sensitive file; the controller drops it as soon as the window closes.
+#[derive(Clone, Debug, Default)]
+pub struct SettingsReaderVm {
+    pub path: String,
+    pub text: std::sync::Arc<String>,
+    pub load_error: Option<String>,
+    /// Copy feedback failure for this open reader only; never contains file contents.
+    pub copy_error: Option<String>,
+    /// Native read-only multiline EDIT is showing this text in the running GUI. The Canvas
+    /// then leaves the text body blank and skips wrapping/line layout entirely; the native
+    /// control owns selection, Ctrl+C, the caret and scrolling. False in pure view tests and
+    /// as a fallback when no child window can be created.
+    pub native_text: bool,
+    /// Raw line count cached when opened, so repainting copy feedback never rescans a large file.
+    pub line_count: usize,
+    pub scroll: f32,
+    pub copied: bool,
+    pub hover: Option<Hit>,
+    pub pressed: Option<Hit>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SettingsReaderGeometry {
+    pub panel: Rect,
+    pub tile: Rect,
+    pub title_y: f32,
+    pub path_y: f32,
+    pub warning_box: Rect,
+    pub warning_y: f32,
+    pub view: Rect,
+    pub line_h: f32,
+    pub content_h: f32,
+    pub max_scroll: f32,
+    pub scroll: f32,
+    pub copy_btn: Rect,
+    pub copy_enabled: bool,
+    pub close_btn: Rect,
+    pub meta_y: f32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ToolsVm {
     /// Registered tools. A single entry hides the rail and lets the detail use the whole surface.
     pub catalog: Vec<ToolCatalogItemVm>,
     /// Selected catalog index, clamped when a partially built VM carries a stale index.
     pub selected: usize,
-    /// Detail state of the selected tool. Today the catalog contains only the Claude Code installer.
+    /// Detail state of the Claude Code installer.
     pub phase: ToolsPhase,
+    /// Present in the production VM as the second registered tool. Old synthetic fixtures
+    /// that only exercise the installer leave this `None` and keep the full-width surface.
+    pub injector: Option<InjectorVm>,
+    /// Topmost read-only raw settings window, if open.
+    pub reader: Option<SettingsReaderVm>,
     pub hover: Option<Hit>,
     pub pressed: Option<Hit>,
     /// Index into `ToolsGeometry::focus_targets`.
@@ -2247,10 +2359,10 @@ pub fn tools_path_lines(path: &str, width: f32) -> usize {
 /// Single-tool surface: wide enough to give the workspace room while leaving clear margins
 /// at the smallest supported window. The catalog rail only appears from the second tool on.
 pub const TOOLS_W: f32 = 800.0;
-pub const TOOLS_CATALOG_W: f32 = 920.0;
+pub const TOOLS_CATALOG_W: f32 = 968.0;
 /// Stable outer height; content settles inside the fixed workspace instead of resizing the
 /// dialog when the installer moves between scanning, installing and installed.
-pub const TOOLS_H: f32 = 540.0;
+pub const TOOLS_H: f32 = 680.0;
 /// Wide enough for the full English "Claude Code Installer" name at rail weight/size.
 pub const TOOLS_RAIL_W: f32 = 240.0;
 pub const TOOLS_RAIL_GAP: f32 = 20.0;
@@ -2304,6 +2416,43 @@ pub struct ToolsGeometry {
     pub primary_btn: Option<Rect>,
     pub secondary_btn: Option<Rect>,
     pub done_btn: Option<Rect>,
+    /// Present when the second tool (settings injector) is the active workspace.
+    pub injector: Option<InjectorGeometry>,
+}
+
+/// Closed, localized label for one preset value. The raw JSON string is always shown next
+/// to the friendly name so the user can verify exactly what will be written.
+pub fn injector_value_label(field: claude_switch::inject::InjectorField, value: &str) -> String {
+    use claude_switch::inject::InjectorField as F;
+    let key = match (field, value) {
+        (F::AutoCompactWindow, "200000") => "inject.value.200000",
+        (F::AutoCompactWindow, "400000") => "inject.value.400000",
+        (F::AutoCompactWindow, "600000") => "inject.value.600000",
+        (F::AutoCompactWindow, "800000") => "inject.value.800000",
+        (F::AutoCompactWindow, "1000000") => "inject.value.1000000",
+        (F::DisableArtifact, "1") => "inject.value.artifact1",
+        (F::DisableNonessentialTraffic, "1") => "inject.value.traffic1",
+        (F::DefaultMode, "default") => "inject.value.default",
+        (F::DefaultMode, "acceptEdits") => "inject.value.acceptedits",
+        (F::DefaultMode, "plan") => "inject.value.plan",
+        (F::DefaultMode, "auto") => "inject.value.auto",
+        (F::DefaultMode, "dontAsk") => "inject.value.dontask",
+        (F::DefaultMode, "bypassPermissions") => "inject.value.bypasspermissions",
+        _ => return value.to_string(),
+    };
+    t(key).to_string()
+}
+
+/// Label for the staged/current choice. Option 0 is always None: for an unowned field it
+/// means leave the file untouched; for an owned field it stages restoration of the saved
+/// original (which may itself be absence).
+pub fn injector_option_label(field: claude_switch::inject::InjectorField, option: Option<&str>, owned: bool) -> String {
+    match option {
+        Some(value) => injector_value_label(field, value),
+        None if owned => t("inject.option.restore").to_string(),
+        None if field == claude_switch::inject::InjectorField::DefaultMode => t("inject.option.none_mode").to_string(),
+        None => t("inject.option.none").to_string(),
+    }
 }
 
 fn tools_button_width(label: &str, icon: Option<f32>, pad: f32, font: f32, gap: f32, min: f32) -> f32 {
@@ -2315,8 +2464,42 @@ impl ToolsGeometry {
     pub fn focus_targets(&self, vm: &ToolsVm) -> Vec<(Hit, Rect)> {
         let mut out = Vec::new();
         // Rail cards lead the focus order so keyboard users can switch tools before acting.
+        if let Some(inj) = &self.injector {
+            // An open selector traps keyboard focus inside its option list.
+            if let (Some(row), Some(_panel)) = (vm.injector.as_ref().and_then(|i| i.open_row), inj.options_panel) {
+                if row < inj.rows.len() && !vm.reader.is_some() {
+                    for (k, option_index) in inj.option_indices.iter().enumerate() {
+                        if let Some(r) = inj.options.get(k) {
+                            out.push((Hit::ToolsInjectOption(row, *option_index), *r));
+                        }
+                    }
+                    return out;
+                }
+            }
+        }
         for (i, r) in self.rail_items.iter().enumerate() {
             out.push((Hit::ToolsItem(i), *r));
+        }
+        if let Some(inj) = &self.injector {
+            if vm.reader.is_none() {
+                for (i, r) in inj.rows.iter().enumerate() {
+                    out.push((Hit::ToolsInjectOpen(i), r.select));
+                }
+                if let Some(r) = inj.apply_btn {
+                    if vm.injector.as_ref().is_some_and(|v| v.can_apply) {
+                        out.push((Hit::ToolsInjectApply, r));
+                    }
+                }
+                if let Some(r) = inj.restore_btn {
+                    if vm.injector.as_ref().is_some_and(|v| v.can_restore_all) {
+                        out.push((Hit::ToolsInjectRestoreAll, r));
+                    }
+                }
+                if let Some(r) = inj.viewer_btn {
+                    out.push((Hit::ToolsInjectViewer, r));
+                }
+            }
+            return out;
         }
         if matches!(vm.phase, ToolsPhase::Installed(_)) {
             if let Some(r) = self.copy_btn { out.push((Hit::ToolsCopyPath, r)); }
@@ -2337,6 +2520,42 @@ impl ToolsGeometry {
     }
 
     pub fn hit(&self, x: f32, y: f32, vm: &ToolsVm) -> Option<Hit> {
+        if let Some(inj) = &self.injector {
+            if vm.reader.is_some() {
+                return None;
+            }
+            if vm.injector.as_ref().and_then(|i| i.open_row).is_some() {
+                if let Some((hit, _)) = self.focus_targets(vm).into_iter().find(|(_, r)| r.contains(x, y)) {
+                    return Some(hit);
+                }
+                return self.panel.contains(x, y).then_some(Hit::ToolsInjectDismiss);
+            }
+            if let Some((hit, _)) = self.focus_targets(vm).into_iter().find(|(_, r)| r.contains(x, y)) {
+                return Some(hit);
+            }
+            // The full status explanation is available on hover; it is not an action or a
+            // keyboard focus stop. Only the visible rows of this active injector qualify.
+            if self.panel.contains(x, y) {
+                if let Some(i) = inj.rows.iter().position(|r| r.status.contains(x, y)) {
+                    if i < vm.injector.as_ref().map_or(0, |v| v.rows.len()) {
+                        return Some(Hit::ToolsInjectInfo(i));
+                    }
+                }
+            }
+            // Disabled Apply/Restore still belong to the dialog visually but are inert.
+            if inj.apply_btn.is_some_and(|r| r.contains(x, y))
+                || inj.restore_btn.is_some_and(|r| r.contains(x, y))
+            {
+                return None;
+            }
+            if !self.panel.contains(x, y) {
+                return None;
+            }
+            if self.close_enabled && self.close_btn.contains(x, y) {
+                return Some(Hit::ToolsClose);
+            }
+            return None;
+        }
         if !self.panel.contains(x, y) {
             return None;
         }
@@ -2404,6 +2623,98 @@ pub fn tools_layout(width: f32, height: f32, vm: &ToolsVm) -> ToolsGeometry {
 
     let cx = card_x + 24.0;
     let cw = card_w - 48.0;
+    if let Some(inj) = vm.injector.as_ref().filter(|_| vm.injector.is_some() && vm.selected == 1) {
+        g.close_enabled = true;
+        g.tile = Rect::new(cx, card_y + 24.0, 48.0, 48.0);
+        g.name_y = card_y + 22.0;
+        g.tagline_y = card_y + 48.0;
+        let pill_label = &inj.summary;
+        let pill_w = tools_button_width(pill_label, None, 12.0, 12.5, 0.0, 66.0);
+        // Measure with the actual translator width estimate (Chinese summary is wider).
+        let pill_w = pill_w.max(est_width(pill_label, 12.5).ceil() + 26.0);
+        g.status_pill = Rect::new(card_x + card_w - 24.0 - pill_w, g.tile.cy() - 12.0, pill_w, 24.0);
+        g.divider_y = card_y + 96.0;
+        // The injector owns the whole workspace card, including its actions. Its card runs to
+        // the bottom of the dialog; no installer-style global footer is rendered for it.
+        g.card.h = (y + h - 20.0 - g.card.y).max(120.0);
+
+        let mut ig = InjectorGeometry::default();
+        let row_h = 72.0f32;
+        let gap = 6.0f32;
+        // Wide enough for the longest closed label in English and Chinese (including the raw
+        // bypassPermissions mapping and its high-risk wording).
+        let control_w = 300.0f32;
+        let mut top = g.divider_y + 14.0;
+        for (i, row) in inj.rows.iter().enumerate() {
+            let r = Rect::new(cx, top, cw, row_h);
+            let select = Rect::new(r.right() - 10.0 - control_w, r.y + 6.0, control_w, 32.0);
+            let left_x = r.x + 12.0;
+            let left_w = (select.x - 10.0 - left_x).max(80.0);
+            ig.rows.push(InjectorRowGeometry {
+                row: r,
+                title: Rect::new(left_x, r.y + 5.0, left_w, 21.0),
+                raw_path: Rect::new(left_x, r.y + 31.0, left_w, 17.0),
+                select,
+                // The ownership / conflict line has its own full-width lane beneath both
+                // columns, so even verbose translations are rarely shortened.
+                status: Rect::new(r.x + 12.0, r.y + 50.0, cw - 24.0, 18.0),
+            });
+            // The open selector belongs to one row only.
+            if inj.open_row == Some(i) {
+                let count = 1 + row.field.allowed().len();
+                // Compact 25 px rows keep even the seven-value permission menu inside the
+                // workspace card below its control, clear of both header and footer actions.
+                let option_h = 25.0;
+                let list_pad = 3.0;
+                let list_h = count as f32 * option_h + list_pad * 2.0;
+                // Prefer opening below, but never sprawl across the action footer: flip above the
+                // control when the list would leave the workspace card. The popup is free to
+                // overlay neighbouring rows (standard dropdown behaviour), not chrome actions.
+                let below = select.bottom() + 4.0;
+                let oy = if below + list_h <= g.card.bottom() - 8.0 {
+                    below
+                } else {
+                    (select.y - 4.0 - list_h).max(g.card.y + 8.0)
+                };
+                let panel = Rect::new(select.x, oy, select.w, list_h);
+                ig.options_panel = Some(panel);
+                for k in 0..count {
+                    ig.option_indices.push(k);
+                    ig.options.push(Rect::new(panel.x + 4.0, panel.y + list_pad + k as f32 * option_h, panel.w - 8.0, option_h));
+                }
+            }
+            top += row_h + gap;
+        }
+        let rows_bottom = ig.rows.last().map(|r| r.row.bottom()).unwrap_or(g.divider_y + 14.0);
+        let hint_top = rows_bottom + 12.0;
+        let hint_w = cw - 4.0;
+        let hint_lines = est_lines(&inj.message, hint_w, 12.0).clamp(1, 3);
+        let hint_h = hint_lines as f32 * 18.0;
+        let available = (g.card.bottom() - 8.0 - hint_top).max(hint_h);
+        ig.hint = Some(Rect::new(cx + 2.0, hint_top, hint_w, hint_h.min(available)));
+        ig.hint_lines = hint_lines;
+
+        // Actions sit inside the injector workspace on their own bottom-aligned bar: the
+        // read-only viewer stays left, while restore/apply refer only to injector records.
+        // The installer branch below keeps its own separate footer.
+        let action_y = g.card.bottom() - 16.0 - footer_h;
+        let mut right = g.card.right() - 24.0;
+        let apply_w = tools_button_width(t("inject.action.apply"), None, 18.0, 14.0, 8.0, 118.0);
+        ig.apply_btn = Some(Rect::new(right - apply_w, action_y, apply_w, footer_h));
+        right -= apply_w + 8.0;
+        if inj.has_owned {
+            let restore_w = tools_button_width(t("inject.action.restore"), None, 16.0, 14.0, 8.0, 104.0);
+            ig.restore_btn = Some(Rect::new(right - restore_w, action_y, restore_w, footer_h));
+        }
+        // The viewer label carries a 16 px lock at a 7 px gap, exactly as drawn below. Account
+        // for both in the hit rectangle/width: the Chinese label plus icon is wider than the
+        // English estimate would suggest at 125% DPI.
+        let viewer_w = tools_button_width(t("inject.action.viewer"), Some(16.0), 14.0, 13.5, 7.0, 132.0);
+        ig.viewer_btn = Some(Rect::new(cx, action_y, viewer_w, footer_h));
+        g.injector = Some(ig);
+        return g;
+    }
+
     g.tile = Rect::new(cx, card_y + 24.0, 48.0, 48.0);
     g.name_y = card_y + 22.0;
     g.tagline_y = card_y + 48.0;
@@ -2583,6 +2894,93 @@ pub fn tools_layout(width: f32, height: f32, vm: &ToolsVm) -> ToolsGeometry {
         g.done_btn = Some(Rect::new(right - dw, footer_y, dw, footer_h));
     }
     g
+}
+
+pub const READER_W: f32 = 840.0;
+pub const READER_H: f32 = 640.0;
+pub const READER_LINE_H: f32 = 20.0;
+
+/// Dedicated read-only raw settings window geometry. Copy all and X are the only painted
+/// buttons. In the running GUI the text viewport hosts a native read-only EDIT (selection,
+/// Ctrl+C and scrolling are its built-ins); the Canvas fallback and pure geometry tests use
+/// the scroll fields below.
+pub fn settings_reader_layout(width: f32, height: f32, vm: &SettingsReaderVm) -> SettingsReaderGeometry {
+    let w = READER_W.min((width - 48.0).max(320.0));
+    let h = READER_H.min((height - 40.0).max(280.0));
+    let x = ((width - w) / 2.0).round();
+    let y = ((height - h) / 2.0).round().max(8.0);
+    let pad = space::S24;
+    let inner_x = x + pad;
+    let inner_w = w - pad * 2.0;
+    let tile = Rect::new(inner_x, y + 24.0, 44.0, 44.0);
+    let title_y = y + 20.0;
+    let path_y = y + 48.0;
+    let warning_box = Rect::new(inner_x, y + 78.0, inner_w, 32.0);
+    let footer_y = y + h - 16.0 - control::BUTTON_PRIMARY;
+    let view = Rect::new(inner_x, warning_box.bottom() + 14.0, inner_w, (footer_y - 14.0 - (warning_box.bottom() + 14.0)).max(48.0));
+    let content_h = if vm.native_text {
+        // Native EDIT owns the visible line layout and scrollbar. Never wrap or measure the
+        // raw body on the UI thread for layout once it is displayed by that control.
+        0.0
+    } else if vm.load_error.is_some() {
+        0.0
+    } else if vm.text.is_empty() {
+        READER_LINE_H + 24.0
+    } else {
+        raw_visual_lines(&vm.text, (view.w - 32.0).max(40.0)) as f32 * READER_LINE_H + 24.0
+    };
+    let max_scroll = (content_h - view.h).max(0.0);
+    let copy_label = if vm.copied { t("reader.copied") } else { t("reader.copy") };
+    let copy_w = tools_button_width(copy_label, Some(16.0), 16.0, 14.0, 7.0, 112.0)
+        .max(tools_button_width(t("reader.copy"), Some(16.0), 16.0, 14.0, 7.0, 112.0));
+    let copy_btn = Rect::new(inner_x + inner_w - copy_w, footer_y, copy_w, control::BUTTON_PRIMARY);
+    let close_btn = Rect::new(x + w - pad - 10.0 - 32.0, y + 20.0, 32.0, 32.0);
+    SettingsReaderGeometry {
+        panel: Rect::new(x, y, w, h),
+        tile,
+        title_y,
+        path_y,
+        warning_box,
+        warning_y: warning_box.cy() - 9.0,
+        view,
+        line_h: READER_LINE_H,
+        content_h,
+        max_scroll,
+        scroll: vm.scroll.clamp(0.0, max_scroll),
+        copy_btn,
+        copy_enabled: vm.load_error.is_none() && !vm.text.is_empty(),
+        close_btn,
+        meta_y: footer_y + control::BUTTON_PRIMARY / 2.0 - 9.0,
+    }
+}
+
+impl SettingsReaderGeometry {
+    pub fn hit(&self, x: f32, y: f32, _vm: &SettingsReaderVm) -> Option<Hit> {
+        if !self.panel.contains(x, y) {
+            return None;
+        }
+        if self.close_btn.contains(x, y) {
+            return Some(Hit::ReaderClose);
+        }
+        if self.copy_enabled && self.copy_btn.contains(x, y) {
+            return Some(Hit::ReaderCopyAll);
+        }
+        None
+    }
+
+    pub fn focused_hit(&self, vm: &SettingsReaderVm, focus: usize) -> Hit {
+        let targets = self.focus_targets(vm);
+        targets.get(focus % targets.len().max(1)).copied().unwrap_or(Hit::ReaderClose)
+    }
+
+    pub fn focus_targets(&self, _vm: &SettingsReaderVm) -> Vec<Hit> {
+        let mut out = Vec::new();
+        if self.copy_enabled {
+            out.push(Hit::ReaderCopyAll);
+        }
+        out.push(Hit::ReaderClose);
+        out
+    }
 }
 
 #[derive(Clone, Debug, Default)]

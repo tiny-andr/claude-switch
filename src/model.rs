@@ -402,12 +402,19 @@ impl fmt::Debug for SwitchRecord {
 pub enum PendingOperation {
     Apply { record: SwitchRecord },
     Undo { record: SwitchRecord },
+    /// A guarded write made by the settings injector. `next_meta` is installed only after
+    /// recovery confirms the file reached the After state. Provider history is untouched.
+    InjectorApply { record: crate::inject::InjectorRecord, next_meta: crate::inject::InjectorMeta },
+    /// A guarded restore/update that returns one or more managed fields toward their captured
+    /// originals (or removes them when originally absent).
+    InjectorRestore { record: crate::inject::InjectorRecord, next_meta: crate::inject::InjectorMeta },
 }
 
 impl PendingOperation {
-    pub fn record(&self) -> &SwitchRecord {
+    pub fn record(&self) -> Option<&SwitchRecord> {
         match self {
-            Self::Apply { record } | Self::Undo { record } => record,
+            Self::Apply { record } | Self::Undo { record } => Some(record),
+            Self::InjectorApply { .. } | Self::InjectorRestore { .. } => None,
         }
     }
 }
@@ -423,6 +430,10 @@ pub struct AppData {
     /// Recovery compares these changes with the actual Claude settings file.
     #[serde(default)]
     pub pending: Option<PendingOperation>,
+    /// Values written by the settings injector and the originals captured before its first
+    /// write. Defaulted so provider vaults created by older versions load unchanged.
+    #[serde(default)]
+    pub injector: crate::inject::InjectorMeta,
 }
 
 impl Default for AppData {
@@ -433,6 +444,7 @@ impl Default for AppData {
             providers: Vec::new(),
             history: Vec::new(),
             pending: None,
+            injector: crate::inject::InjectorMeta::default(),
         }
     }
 }
@@ -445,6 +457,7 @@ impl fmt::Debug for AppData {
             .field("providers", &self.providers)
             .field("history", &self.history)
             .field("pending", &self.pending.as_ref().map(PendingOperation::record))
+            .field("injector_fields", &self.injector.entries.iter().map(|e| e.field.id()).collect::<Vec<_>>())
             .finish()
     }
 }
@@ -541,8 +554,16 @@ impl AppData {
         for record in &self.history {
             validate_record(record)?;
         }
+        self.injector.validate()?;
         if let Some(pending) = &self.pending {
-            validate_record(pending.record())?;
+            match pending {
+                PendingOperation::Apply { record } | PendingOperation::Undo { record } => validate_record(record)?,
+                PendingOperation::InjectorApply { record, next_meta }
+                | PendingOperation::InjectorRestore { record, next_meta } => {
+                    record.validate()?;
+                    next_meta.validate()?;
+                }
+            }
         }
         Ok(())
     }
