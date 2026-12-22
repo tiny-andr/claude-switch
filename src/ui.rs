@@ -356,6 +356,8 @@ struct CatalogState {
     fetched: Vec<String>,
     /// Context windows reported by the vendor alongside the fetched model IDs.
     context_windows: BTreeMap<String, u64>,
+    /// Verified maximum-output values reported by the vendor alongside the same model IDs.
+    output_tokens: BTreeMap<String, u64>,
     selected: HashSet<String>,
     extras: Vec<String>,
     query: String,
@@ -7263,6 +7265,7 @@ impl UiState {
                         summary: t("editor.fetch_thread_panicked").to_string(),
                         models: Vec::new(),
                         context_windows: Default::default(),
+                        output_tokens: Default::default(),
                     },
                 };
                 if let Ok(mut g) = s2.lock() {
@@ -7312,6 +7315,7 @@ impl UiState {
                     let total = res.models.len();
                     res.models.retain(|id| templates::is_known_messages_model(tpl, id));
                     res.context_windows.retain(|id, _| res.models.contains(id));
+                    res.output_tokens.retain(|id, _| res.models.contains(id));
                     let kept = res.models.len();
                     if kept == 0 {
                         // 混合目录里一个已知支持 Messages 的模型都没有：保留左侧原内容，
@@ -7331,6 +7335,7 @@ impl UiState {
                         self.init_catalog(&res.models);
                         if let Some(st) = self.catalog.as_mut() {
                             st.context_windows = std::mem::take(&mut res.context_windows);
+                            st.output_tokens = std::mem::take(&mut res.output_tokens);
                         }
                         self.tpl_fallback_available = false;
                         let kept_s = kept.to_string();
@@ -7353,6 +7358,7 @@ impl UiState {
                     self.init_catalog(&res.models);
                     if let Some(st) = self.catalog.as_mut() {
                         st.context_windows = std::mem::take(&mut res.context_windows);
+                        st.output_tokens = std::mem::take(&mut res.output_tokens);
                     }
                     self.tpl_fallback_available = false;
                     self.set_fetch_status(
@@ -7454,9 +7460,17 @@ impl UiState {
         if let Some(st) = self.catalog.as_ref() {
             context_windows.extend(st.context_windows.iter().map(|(k, &v)| (k.clone(), v)));
         }
+        let mut output_tokens = editing
+            .and_then(|id| self.service.provider(id))
+            .map(|provider| provider.model_output_tokens.clone())
+            .unwrap_or_default();
+        if let Some(st) = self.catalog.as_ref() {
+            output_tokens.extend(st.output_tokens.iter().map(|(k, &v)| (k.clone(), v)));
+        }
         let listed = draft.models.clone();
         context_windows.retain(|model, &mut tokens| listed.contains(model) && claude_switch::model::valid_context_window(tokens));
-        match self.service.save_provider_with_context(editing, draft, Some(context_windows)) {
+        output_tokens.retain(|model, &mut tokens| listed.contains(model) && claude_switch::model::valid_output_limit(tokens));
+        match self.service.save_provider_with_metadata(editing, draft, Some(context_windows), Some(output_tokens)) {
             Ok(saved_id) => {
                 self.editing_id = None;
                 self.selected_provider = Some(saved_id);
@@ -9664,6 +9678,7 @@ fn build_fetch_provider(
         api_key,
         models: Vec::new(),
         model_context_windows: Default::default(),
+            model_output_tokens: Default::default(),
     })
 }
 
@@ -10582,6 +10597,7 @@ mod tests {
             api_key: String::new(),
             models: Vec::new(),
             model_context_windows: Default::default(),
+            model_output_tokens: Default::default(),
         }
     }
 
@@ -13610,6 +13626,7 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
             api_key: different_key.into(),
             models: base.models.clone(),
             model_context_windows: Default::default(),
+            model_output_tokens: Default::default(),
         };
         let other_key = "sk-ant-test-not-real-import-ui-other-000";
         let other = Provider {
@@ -13621,6 +13638,7 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
             api_key: other_key.into(),
             models: vec!["other-opus".into(), "other-sonnet".into()],
             model_context_windows: Default::default(),
+            model_output_tokens: Default::default(),
         };
         let json = claude_export::encode_visible(&[&base, &same_name_different_key, &other]).unwrap();
         let batch_pass = "假密码-组合导入-中文";
@@ -13658,6 +13676,7 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
             api_key: plain_key.into(),
             models: vec!["plain-model".into()],
             model_context_windows: Default::default(),
+            model_output_tokens: Default::default(),
         };
         let plain_json = claude_export::encode_visible(&[&plain]).unwrap();
         let plain_archive = claude_export::build_archive(&plain_json, None).unwrap();
@@ -13689,6 +13708,7 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
             api_key: json_key.into(),
             models: vec!["json-model".into()],
             model_context_windows: Default::default(),
+            model_output_tokens: Default::default(),
         };
         let cli_json = claude_export::encode_visible(&[&json_only]).unwrap();
         let json_path = dir.join("CLI 明文导出.json");
@@ -13731,6 +13751,7 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
             api_key: new_key.into(),
             models: vec!["should-not-exist-model".into()],
             model_context_windows: Default::default(),
+            model_output_tokens: Default::default(),
         };
         let invalid_second = Provider {
             id: 0,
@@ -13741,6 +13762,7 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
             api_key: valid_first.api_key.clone(),
             models: valid_first.models.clone(),
             model_context_windows: Default::default(),
+            model_output_tokens: Default::default(),
         };
         let bad_json = claude_export::encode_visible(&[&valid_first, &invalid_second]).unwrap();
         let bad_path = dir.join("部分无效.json");

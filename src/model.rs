@@ -9,21 +9,68 @@ pub const AUTH_TOKEN_KEY: &str = "ANTHROPIC_AUTH_TOKEN";
 pub const API_KEY_KEY: &str = "ANTHROPIC_API_KEY";
 pub const BASE_URL_KEY: &str = "ANTHROPIC_BASE_URL";
 pub const PRIMARY_MODEL_KEY: &str = "ANTHROPIC_MODEL";
-pub const OPTIONAL_MODEL_SLOTS: [&str; 4] = [
+/// Model slots this tool keeps pinned to the selected model. The first five are created when
+/// absent; the deprecated small/fast key is only kept in sync when the user already has it.
+pub const OPTIONAL_MODEL_SLOTS: [&str; 6] = [
     "ANTHROPIC_DEFAULT_OPUS_MODEL",
     "ANTHROPIC_DEFAULT_SONNET_MODEL",
     "ANTHROPIC_DEFAULT_HAIKU_MODEL",
     "CLAUDE_CODE_SUBAGENT_MODEL",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
 ];
+pub const PROACTIVE_MODEL_SLOT_COUNT: usize = 5;
+pub const LEGACY_SMALL_FAST_MODEL_KEY: &str = "ANTHROPIC_SMALL_FAST_MODEL";
 pub const MAX_CONTEXT_TOKENS_KEY: &str = "CLAUDE_CODE_MAX_CONTEXT_TOKENS";
+pub const MAX_OUTPUT_TOKENS_KEY: &str = "CLAUDE_CODE_MAX_OUTPUT_TOKENS";
 pub const MIN_CONTEXT_WINDOW_TOKENS: u64 = 1_000;
 pub const MAX_CONTEXT_WINDOW_TOKENS: u64 = 100_000_000;
+/// Output ceilings below this are treated as catalog noise/non-chat entries rather than limits
+/// suitable for an agentic coding session.
+pub const MIN_OUTPUT_LIMIT_TOKENS: u64 = 1_024;
+pub const MAX_OUTPUT_LIMIT_TOKENS: u64 = 100_000_000;
+/// Claude Code's documented cap for a model ID it cannot resolve to one of its known models.
+pub const CLAUDE_UNKNOWN_MODEL_MAX_OUTPUT_TOKENS: u64 = 128_000;
 pub const MAX_HISTORY: usize = 20;
 pub const DATA_VERSION: u32 = 1;
+/// Grace period for empty-string env tombstones written while Claude Code is running.
+pub const TOMBSTONE_TTL_MS: u64 = 10_000;
+
+/// Env keys whose deletion is first written as `""` so a running Claude Code process replaces
+/// its hot-merged value, then physically removed after the grace period if still `""`.
+pub const HOT_UNSET_ENV_KEYS: [&str; 12] = [
+    BASE_URL_KEY,
+    AUTH_TOKEN_KEY,
+    API_KEY_KEY,
+    PRIMARY_MODEL_KEY,
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    MAX_CONTEXT_TOKENS_KEY,
+    MAX_OUTPUT_TOKENS_KEY,
+];
+
+pub fn is_hot_unset_key(key: &str) -> bool {
+    HOT_UNSET_ENV_KEYS.contains(&key)
+}
 
 /// Context-window values come from remote model catalogs. Only accept plausible whole token counts.
 pub fn valid_context_window(value: u64) -> bool {
     (MIN_CONTEXT_WINDOW_TOKENS..=MAX_CONTEXT_WINDOW_TOKENS).contains(&value)
+}
+
+/// A verified maximum-output value captured from a vendor catalog or bundled snapshot.
+pub fn valid_output_limit(value: u64) -> bool {
+    (MIN_OUTPUT_LIMIT_TOKENS..=MAX_OUTPUT_LIMIT_TOKENS).contains(&value)
+}
+
+/// Value written to `CLAUDE_CODE_MAX_OUTPUT_TOKENS`. Claude Code clamps an unidentified model
+/// to 128000, so writing more would misrepresent what is actually requested.
+pub fn effective_claude_output_limit(value: u64) -> Option<u64> {
+    valid_output_limit(value).then(|| value.min(CLAUDE_UNKNOWN_MODEL_MAX_OUTPUT_TOKENS))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +122,10 @@ pub struct Provider {
     /// separately at apply time when this map has no entry.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_context_windows: BTreeMap<String, u64>,
+    /// Verified maximum output tokens per model ID, from the provider's model list or the
+    /// bundled models.dev snapshot. Older vaults load with an empty map.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_output_tokens: BTreeMap<String, u64>,
 }
 
 impl Provider {
@@ -118,6 +169,7 @@ impl PartialEq for Provider {
         && self.api_key == other.api_key
         && self.models == other.models
         && self.model_context_windows == other.model_context_windows
+        && self.model_output_tokens == other.model_output_tokens
     }
 }
 
@@ -351,6 +403,7 @@ pub fn validate_provider_draft(draft: &ProviderDraft) -> Result<Provider, String
         api_key,
         models,
         model_context_windows: BTreeMap::new(),
+        model_output_tokens: BTreeMap::new(),
     })
 }
 
@@ -362,6 +415,19 @@ pub fn validate_context_windows(
     for (model, &tokens) in windows {
         if !models.iter().any(|candidate| candidate == model) || !valid_context_window(tokens) {
             return Err("模型上下文窗口元数据无效".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Validate fetched maximum-output metadata against the provider's final model list.
+pub fn validate_output_tokens(
+    models: &[String],
+    limits: &BTreeMap<String, u64>,
+) -> Result<(), String> {
+    for (model, &tokens) in limits {
+        if !models.iter().any(|candidate| candidate == model) || !valid_output_limit(tokens) {
+            return Err("模型输出上限元数据无效".to_string());
         }
     }
     Ok(())
@@ -447,6 +513,14 @@ impl PendingOperation {
     }
 }
 
+/// A hot-unset deletion waiting to be swept after Claude Code has observed the empty value.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Tombstone {
+    pub env_key: String,
+    /// Unix epoch milliseconds after which the empty placeholder may be removed.
+    pub expires_at_ms: u64,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AppData {
     pub version: u32,
@@ -462,6 +536,10 @@ pub struct AppData {
     /// write. Defaulted so provider vaults created by older versions load unchanged.
     #[serde(default)]
     pub injector: crate::inject::InjectorMeta,
+    /// Empty-string placeholders awaiting a conditional cleanup. Persisted before the grace
+    /// wait so a crash or timeout can resume instead of leaving a permanent `""` env value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tombstones: Vec<Tombstone>,
 }
 
 impl Default for AppData {
@@ -473,6 +551,7 @@ impl Default for AppData {
             history: Vec::new(),
             pending: None,
             injector: crate::inject::InjectorMeta::default(),
+            tombstones: Vec::new(),
         }
     }
 }
@@ -516,6 +595,12 @@ impl AppData {
             .filter(|(model, _)| provider.models.iter().any(|candidate| candidate == *model))
             .map(|(model, &tokens)| (model.clone(), tokens))
             .collect();
+        provider.model_output_tokens = previous
+            .model_output_tokens
+            .iter()
+            .filter(|(model, _)| provider.models.iter().any(|candidate| candidate == *model))
+            .map(|(model, &tokens)| (model.clone(), tokens))
+            .collect();
         let slot = self.providers.iter_mut().find(|p| p.id == id).expect("provider exists");
         *slot = provider;
         Ok(())
@@ -535,6 +620,22 @@ impl AppData {
             .ok_or_else(|| "找不到要修改的供应商".to_string())?;
         validate_context_windows(&provider.models, &windows)?;
         provider.model_context_windows = windows;
+        Ok(())
+    }
+
+    /// Replace the verified maximum-output map captured from the provider's model catalog.
+    pub fn set_provider_output_tokens(
+        &mut self,
+        id: u64,
+        limits: BTreeMap<String, u64>,
+    ) -> Result<(), String> {
+        let provider = self
+            .providers
+            .iter_mut()
+            .find(|p| p.id == id)
+            .ok_or_else(|| "找不到要修改的供应商".to_string())?;
+        validate_output_tokens(&provider.models, &limits)?;
+        provider.model_output_tokens = limits;
         Ok(())
     }
 
@@ -606,6 +707,18 @@ impl AppData {
             validate_context_windows(&provider.models, &provider.model_context_windows).map_err(|e| {
                 format!("本地数据损坏：{e}")
             })?;
+            validate_output_tokens(&provider.models, &provider.model_output_tokens).map_err(|e| {
+                format!("本地数据损坏：{e}")
+            })?;
+        }
+        if self.tombstones.len() > HOT_UNSET_ENV_KEYS.len() {
+            return Err("本地数据损坏：墓碑记录过多".to_string());
+        }
+        let mut tombstoned = HashSet::new();
+        for tombstone in &self.tombstones {
+            if !is_hot_unset_key(&tombstone.env_key) || !tombstoned.insert(&tombstone.env_key) {
+                return Err("本地数据损坏：墓碑字段无效或重复".to_string());
+            }
         }
         for record in &self.history {
             validate_record(record)?;

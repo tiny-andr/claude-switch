@@ -107,6 +107,8 @@ fn settings_apply_then_rollback_is_byte_exact_outside_model_fields() {
         model: "vendor/model-a".to_string(),
         max_context_tokens: None,
         remove_owned_context_value: None,
+        max_output_tokens: None,
+        remove_owned_output_value: None,
     };
     let plan = plan_apply(&path, &target).expect("plan apply");
     assert_eq!(plan.path, path);
@@ -119,7 +121,10 @@ fn settings_apply_then_rollback_is_byte_exact_outside_model_fields() {
             API_KEY_KEY,
             PRIMARY_MODEL_KEY,
             "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
             "CLAUDE_CODE_SUBAGENT_MODEL",
+            "ANTHROPIC_DEFAULT_FABLE_MODEL",
         ]
     );
     assert_eq!(plan.changes[0].before.as_deref(), Some("https://old.example.invalid/anthropic/"));
@@ -134,7 +139,7 @@ fn settings_apply_then_rollback_is_byte_exact_outside_model_fields() {
     assert_ne!(after_bytes, original);
     assert_eq!(after_bytes, plan.replacement);
 
-    // Byte-level oracle: start from the original text and edit only the six
+    // Byte-level oracle: start from the original text and edit only the
     // whitelisted model fields. Every other byte (CRLF, indentation, key order,
     // escaped numeric literals, BOM, non-model settings) must equal this.
     let quoted_new_token = serde_json::to_string(NEW_BEARER).expect("quote bearer");
@@ -148,12 +153,16 @@ fn settings_apply_then_rollback_is_byte_exact_outside_model_fields() {
         )
         .replace("\"old-primary\"", "\"vendor/model-a\"")
         .replace("\"old-opus\"", "\"vendor/model-a\"")
-        .replace("\"old-subagent\"", "\"vendor/model-a\"");
+        .replace("\"old-subagent\"", "\"vendor/model-a\"")
+        .replace(
+            "\"CLAUDE_CODE_AUTO_COMPACT_WINDOW\": \"786432\"\r\n",
+            "\"CLAUDE_CODE_AUTO_COMPACT_WINDOW\": \"786432\",\"ANTHROPIC_DEFAULT_SONNET_MODEL\":\"vendor/model-a\",\"ANTHROPIC_DEFAULT_HAIKU_MODEL\":\"vendor/model-a\",\"ANTHROPIC_DEFAULT_FABLE_MODEL\":\"vendor/model-a\"\r\n",
+        );
     let mut expected_after = vec![0xEF, 0xBB, 0xBF];
     expected_after.extend_from_slice(expected_text.as_bytes());
     assert_eq!(
         after_bytes, expected_after,
-        "apply must change only the six whitelisted model-related string values / members"
+        "apply must change only whitelisted model-related string values / members"
     );
 
     let after_json = parse_json_bytes(&after_bytes);
@@ -167,8 +176,10 @@ fn settings_apply_then_rollback_is_byte_exact_outside_model_fields() {
     assert_eq!(after_env.get("ANTHROPIC_API_KEY"), None);
     assert_eq!(after_env["HTTPS_PROXY"], "http://127.0.0.1:7890");
     assert_eq!(after_env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "786432");
-    assert_eq!(after_env.get("ANTHROPIC_DEFAULT_SONNET_MODEL"), None);
-    assert_eq!(after_env.get("ANTHROPIC_DEFAULT_HAIKU_MODEL"), None);
+    assert_eq!(after_env["ANTHROPIC_DEFAULT_SONNET_MODEL"], "vendor/model-a");
+    assert_eq!(after_env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "vendor/model-a");
+    assert_eq!(after_env["ANTHROPIC_DEFAULT_FABLE_MODEL"], "vendor/model-a");
+    assert_eq!(after_env.get("ANTHROPIC_SMALL_FAST_MODEL"), None);
 
     let inspected_after = inspect_settings(&path);
     let detected_after = inspected_after.detected.as_ref().expect("detected after");

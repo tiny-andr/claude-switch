@@ -41,6 +41,7 @@ fn main() {
                     api_key: TEST_KEY.to_string(),
                     models: Vec::new(),
                     model_context_windows: Default::default(),
+                    model_output_tokens: Default::default(),
                 };
                 let cancel = AtomicBool::new(false);
                 let timeout = Duration::from_secs(TIMEOUT_SECS);

@@ -7,12 +7,15 @@
 //! - 运行中的 Claude 会话 / 无法确认的扫描结果一律拒绝写入；
 //! - 日志只记脱敏摘要，绝不记录 Key 或原始配置。
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::guard;
 use crate::model::{
-    normalize_base_url, valid_context_window, AppData, AuthMode, PendingOperation, Provider,
-    ProviderDraft, SwitchRecord, MAX_CONTEXT_TOKENS_KEY,
+    effective_claude_output_limit, is_hot_unset_key, normalize_base_url, valid_context_window,
+    AppData, AuthMode, PendingOperation, Provider, ProviderDraft, SwitchRecord, Tombstone,
+    MAX_CONTEXT_TOKENS_KEY, MAX_OUTPUT_TOKENS_KEY, TOMBSTONE_TTL_MS,
 };
 use crate::settings::{self, ApplyTarget, ChangePosition, DetectedConfig, SettingsInspection};
 use crate::vault::{self, Vault};
@@ -224,6 +227,9 @@ pub struct AppService {
     vault: Vault,
     data: AppData,
     notices: Vec<String>,
+    /// Grace between writing hot-unset `""` placeholders and their conditional physical
+    /// removal. Production uses 10 seconds; tests shorten it.
+    tombstone_grace: Duration,
 }
 
 impl AppService {
@@ -250,6 +256,30 @@ impl AppService {
         vault_path: PathBuf,
         claude_config_path: PathBuf,
     ) -> Result<Self, String> {
+        Self::with_paths_claude_grace(
+            settings_path,
+            vault_path,
+            claude_config_path,
+            Duration::from_millis(TOMBSTONE_TTL_MS),
+        )
+    }
+
+    #[cfg(test)]
+    fn with_paths_and_grace(
+        settings_path: PathBuf,
+        vault_path: PathBuf,
+        tombstone_grace: Duration,
+    ) -> Result<Self, String> {
+        let claude_config_path = derived_claude_config_path(&settings_path);
+        Self::with_paths_claude_grace(settings_path, vault_path, claude_config_path, tombstone_grace)
+    }
+
+    fn with_paths_claude_grace(
+        settings_path: PathBuf,
+        vault_path: PathBuf,
+        claude_config_path: PathBuf,
+        tombstone_grace: Duration,
+    ) -> Result<Self, String> {
         let vault = Vault::new(vault_path.clone());
         let log_path = vault_path
             .parent()
@@ -266,6 +296,7 @@ impl AppService {
             &mut data,
             &mut notices,
             log_path.as_deref(),
+            tombstone_grace,
         )?;
 
         // 仅当供应商库为空时，才尝试从当前 Claude 配置自动导入（只写本地库，不改 Claude）。
@@ -293,7 +324,7 @@ impl AppService {
             }
         }
 
-        Ok(Self {
+        let mut service = Self {
             settings_path,
             claude_config_path,
             vault_path,
@@ -301,7 +332,12 @@ impl AppService {
             vault,
             data,
             notices,
-        })
+            tombstone_grace,
+        };
+        // Finish any tombstone grace period interrupted by a previous exit, or retry a sweep
+        // whose target file was temporarily locked. Best effort: failures stay persisted.
+        service.settle_tombstones();
+        Ok(service)
     }
 
     /// best-effort 业务日志：只写与当前库同目录的日志文件。
@@ -361,6 +397,19 @@ impl AppService {
         draft: ProviderDraft,
         context_windows: Option<std::collections::BTreeMap<String, u64>>,
     ) -> Result<u64, String> {
+        self.save_provider_with_metadata(id, draft, context_windows, None)
+    }
+
+    /// GUI save with both verified metadata maps captured during a model-list fetch. `None`
+    /// for either map preserves the previous values for surviving models; `Some(map)` replaces
+    /// that map atomically with the provider.
+    pub fn save_provider_with_metadata(
+        &mut self,
+        id: Option<u64>,
+        draft: ProviderDraft,
+        context_windows: Option<std::collections::BTreeMap<String, u64>>,
+        output_tokens: Option<std::collections::BTreeMap<String, u64>>,
+    ) -> Result<u64, String> {
         let mut new_data = self.data.clone();
         let saved_id = match id {
             Some(existing_id) => {
@@ -371,6 +420,9 @@ impl AppService {
         };
         if let Some(windows) = context_windows {
             new_data.set_provider_context_windows(saved_id, windows)?;
+        }
+        if let Some(limits) = output_tokens {
+            new_data.set_provider_output_tokens(saved_id, limits)?;
         }
 
         self.vault
@@ -453,8 +505,37 @@ impl AppService {
         model: &str,
         observer: &mut dyn FnMut(ApplyStage),
     ) -> Result<ApplyOutcome, ApplyError> {
-        let mut guard_check = real_guard_check;
-        self.apply_with_guard_observed(provider_id, model, &mut guard_check, observer)
+        let claude_running = Cell::new(false);
+        let mut guard_check = || real_guard_check_capturing(&claude_running);
+        self.apply_with_guard_observed_inner(
+            provider_id,
+            model,
+            &mut guard_check,
+            observer,
+            &claude_running,
+        )
+    }
+
+    /// Compatibility wrapper for existing service tests that call the observer form directly.
+    #[cfg(test)]
+    fn apply_with_guard_observed<F>(
+        &mut self,
+        provider_id: u64,
+        model: &str,
+        guard_check: &mut F,
+        observer: &mut dyn FnMut(ApplyStage),
+    ) -> Result<ApplyOutcome, ApplyError>
+    where
+        F: FnMut() -> Result<(), String>,
+    {
+        let claude_running = Cell::new(false);
+        self.apply_with_guard_observed_inner(
+            provider_id,
+            model,
+            guard_check,
+            observer,
+            &claude_running,
+        )
     }
 
     /// 与 `apply` 相同，但接受可注入的 guard 判断（仅测试；生产走 `apply_observed`）。
@@ -468,15 +549,44 @@ impl AppService {
     where
         F: FnMut() -> Result<(), String>,
     {
-        self.apply_with_guard_observed(provider_id, model, guard_check, &mut |_| {})
+        let claude_running = Cell::new(false);
+        self.apply_with_guard_observed_inner(
+            provider_id,
+            model,
+            guard_check,
+            &mut |_| {},
+            &claude_running,
+        )
     }
 
-    fn apply_with_guard_observed<F>(
+    /// Test-only entry that also exercises the running-session tombstone path.
+    #[cfg(test)]
+    pub(crate) fn apply_with_guard_running<F>(
+        &mut self,
+        provider_id: u64,
+        model: &str,
+        guard_check: &mut F,
+    ) -> Result<ApplyOutcome, ApplyError>
+    where
+        F: FnMut() -> Result<(), String>,
+    {
+        let claude_running = Cell::new(true);
+        self.apply_with_guard_observed_inner(
+            provider_id,
+            model,
+            guard_check,
+            &mut |_| {},
+            &claude_running,
+        )
+    }
+
+    fn apply_with_guard_observed_inner<F>(
         &mut self,
         provider_id: u64,
         model: &str,
         guard_check: &mut F,
         observer: &mut dyn FnMut(ApplyStage),
+        claude_running: &Cell<bool>,
     ) -> Result<ApplyOutcome, ApplyError>
     where
         F: FnMut() -> Result<(), String>,
@@ -513,6 +623,19 @@ impl AppService {
             .last_record()
             .and_then(|record| record.changes.iter().find(|c| c.env_key == MAX_CONTEXT_TOKENS_KEY))
             .and_then(|change| change.after.clone());
+        // Vendor-reported output metadata wins; otherwise consult the bundled snapshot. Only
+        // a valid, verified value is written, clamped to Claude Code's cap for unknown IDs.
+        let max_output_tokens = provider
+            .model_output_tokens
+            .get(model)
+            .copied()
+            .or_else(|| crate::templates::bundled_output_limit(&provider, model))
+            .and_then(effective_claude_output_limit);
+        let remove_owned_output_value = self
+            .data
+            .last_record()
+            .and_then(|record| record.changes.iter().find(|c| c.env_key == MAX_OUTPUT_TOKENS_KEY))
+            .and_then(|change| change.after.clone());
         let target = ApplyTarget {
             base_url: provider.base_url.clone(),
             auth: provider.auth,
@@ -520,8 +643,16 @@ impl AppService {
             model: model.to_string(),
             max_context_tokens,
             remove_owned_context_value,
+            max_output_tokens,
+            remove_owned_output_value,
         };
-        let plan = settings::plan_apply(&self.settings_path, &target)?;
+        // A running (idle) Claude Code process hot-merges settings and may miss immediate
+        // deletions, so only that case writes `""` tombstones and performs the delayed sweep.
+        let mut plan = if claude_running.get() {
+            settings::plan_apply_with_tombstones(&self.settings_path, &target)?
+        } else {
+            settings::plan_apply(&self.settings_path, &target)?
+        };
         if plan.changes.is_empty() {
             self.log_line(
                 "INFO",
@@ -575,6 +706,26 @@ impl AppService {
                 &format!("apply 第二次 guard 未通过，已取消（provider_id={provider_id}）"),
             );
             return Err(ApplyError::guard(join_cleanup_error(err, cleanup)));
+        }
+        // A Claude process may have started (idle) between the first guard and here. The
+        // original plan was built for direct deletion, so rebuild it in tombstone mode before
+        // touching the file; the logical record is unchanged.
+        if claude_running.get()
+            && plan.tombstones.is_empty()
+            && plan.changes.iter().any(|change| change.after.is_none())
+        {
+            match settings::plan_apply_with_tombstones(&self.settings_path, &target) {
+                Ok(tombstoned) => plan = tombstoned,
+                Err(err) => {
+                    let cleanup = self.clear_pending_and_save();
+                    self.log_line(
+                        "ERROR",
+                        &format!("apply 第二次 guard 后重新规划墓碑失败（provider_id={provider_id}）"),
+                    );
+                    let message = format!("无法为运行中的 Claude 规划安全清理：{err}");
+                    return Err(join_cleanup_error(message, cleanup).into());
+                }
+            }
         }
 
         // 真正写 Claude 配置。失败则清 pending（保存失败也如实说明）。
@@ -630,6 +781,7 @@ impl AppService {
         let mut finalized = self.data.clone();
         finalized.push_record(record.clone());
         finalized.pending = None;
+        queue_tombstones(&mut finalized, &plan.tombstones, self.tombstone_grace);
         if let Err(err) = self.vault.save(&finalized) {
             // 磁盘仍是 pending 状态，内存也保持 pending，阻止继续写入。
             self.log_line(
@@ -650,6 +802,7 @@ impl AppService {
                 change_key_list(&record.changes)
             ),
         );
+        self.settle_tombstones();
         Ok(ApplyOutcome {
             already_active: false,
             record: Some(record),
@@ -661,12 +814,38 @@ impl AppService {
     ///
     /// 生产入口：两次 guard 都调用真实 `guard::find_running_claude()`（含官方会话状态探测）。
     pub fn undo_last(&mut self) -> Result<SwitchRecord, String> {
-        let mut guard_check = real_guard_check;
-        self.undo_last_with_guard(&mut guard_check)
+        let claude_running = Cell::new(false);
+        let mut guard_check = || real_guard_check_capturing(&claude_running);
+        self.undo_last_with_guard_inner(&mut guard_check, &claude_running)
     }
 
     /// 与 `undo_last` 相同，但接受可注入的 guard 判断（仅用于测试）。
+    #[cfg(test)]
     pub(crate) fn undo_last_with_guard<F>(&mut self, guard_check: &mut F) -> Result<SwitchRecord, String>
+    where
+        F: FnMut() -> Result<(), String>,
+    {
+        let claude_running = Cell::new(false);
+        self.undo_last_with_guard_inner(guard_check, &claude_running)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn undo_last_with_guard_running<F>(
+        &mut self,
+        guard_check: &mut F,
+    ) -> Result<SwitchRecord, String>
+    where
+        F: FnMut() -> Result<(), String>,
+    {
+        let claude_running = Cell::new(true);
+        self.undo_last_with_guard_inner(guard_check, &claude_running)
+    }
+
+    fn undo_last_with_guard_inner<F>(
+        &mut self,
+        guard_check: &mut F,
+        claude_running: &Cell<bool>,
+    ) -> Result<SwitchRecord, String>
     where
         F: FnMut() -> Result<(), String>,
     {
@@ -679,7 +858,11 @@ impl AppService {
         };
 
         guard_check()?;
-        let plan = settings::plan_rollback(&self.settings_path, &record)?;
+        let mut plan = if claude_running.get() {
+            settings::plan_rollback_with_tombstones(&self.settings_path, &record)?
+        } else {
+            settings::plan_rollback(&self.settings_path, &record)?
+        };
 
         let mut pending_data = self.data.clone();
         pending_data.pending = Some(PendingOperation::Undo {
@@ -712,6 +895,24 @@ impl AppService {
             );
             return Err(join_cleanup_error(err, cleanup));
         }
+        // A newly started idle Claude process may have loaded the pre-apply config before
+        // our write; rebuild an offline plan with tombstones for keys undo would newly remove.
+        if claude_running.get()
+            && plan.tombstones.is_empty()
+            && record.changes.iter().any(|change| change.before.is_none())
+        {
+            match settings::plan_rollback_with_tombstones(&self.settings_path, &record) {
+                Ok(tombstoned) => plan = tombstoned,
+                Err(err) => {
+                    let cleanup = self.clear_pending_and_save();
+                    self.log_line(
+                        "ERROR",
+                        &format!("undo 第二次 guard 后重新规划墓碑失败（provider_id={}）", record.provider_id),
+                    );
+                    return Err(join_cleanup_error(format!("无法为运行中的 Claude 规划安全恢复：{err}"), cleanup));
+                }
+            }
+        }
 
         if let Err(err) = settings::apply_plan(&plan) {
             let cleanup = self.clear_pending_and_save();
@@ -736,6 +937,7 @@ impl AppService {
             );
         }
         finalized.pending = None;
+        queue_tombstones(&mut finalized, &plan.tombstones, self.tombstone_grace);
         if let Err(err) = self.vault.save(&finalized) {
             self.log_line(
                 "ERROR",
@@ -756,7 +958,65 @@ impl AppService {
                 change_key_list(&record.changes)
             ),
         );
+        self.settle_tombstones();
         Ok(record)
+    }
+
+    /// Wait out the persisted grace period, then remove only placeholders that are still `""`.
+    /// Runs only when this operation actually wrote tombstones, on the caller's worker thread.
+    fn settle_tombstones(&mut self) {
+        if self.data.tombstones.is_empty() {
+            return;
+        }
+        let now = unix_time_ms();
+        let expiry = self
+            .data
+            .tombstones
+            .iter()
+            .map(|t| t.expires_at_ms)
+            .max()
+            .unwrap_or(now);
+        if expiry > now {
+            std::thread::sleep(Duration::from_millis(expiry - now));
+        }
+        let keys: Vec<String> = self.data.tombstones.iter().map(|t| t.env_key.clone()).collect();
+        let mut last_err = String::new();
+        for attempt in 0..3 {
+            match settings::finish_tombstones(&self.settings_path, &keys) {
+                Ok(completed) => {
+                    let mut next = self.data.clone();
+                    next.tombstones.retain(|t| !completed.iter().any(|key| key == &t.env_key));
+                    match self.vault.save(&next) {
+                        Ok(()) => self.data = next,
+                        Err(err) => {
+                            // Settings are already clean; the persisted tombstones are harmless
+                            // and a later startup will observe the keys absent and drop them.
+                            last_err = format!("保存墓碑清理状态失败：{err}");
+                            break;
+                        }
+                    }
+                    self.log_line(
+                        "INFO",
+                        &format!("环境变量占位已条件清理：keys=[{}]", keys.join(",")),
+                    );
+                    return;
+                }
+                Err(err) => {
+                    last_err = err;
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(80));
+                    }
+                }
+            }
+        }
+        self.log_line(
+            "WARN",
+            &format!("环境变量占位暂未清理，将在下次启动或操作时重试：{last_err}"),
+        );
+        let notice = "部分环境变量暂留为空字符串占位，稍后将自动清理；若持续失败请重启应用".to_string();
+        if !self.notices.contains(&notice) {
+            self.notices.push(notice);
+        }
     }
 
     /// Fresh live values of the four injectable settings plus this vault's ownership
@@ -888,9 +1148,51 @@ fn derived_claude_config_path(settings_path: &Path) -> PathBuf {
     parent.join(".claude.json")
 }
 
-/// 真实环境的 guard 判断（生产入口使用）。
+/// 真实环境的 guard 判断（生产入口使用）。Only a completely idle report is accepted; when
+/// that report also saw live Claude processes, remember it so deletions use hot-unset
+/// tombstones. Busy/unknown reports keep the flag false and are rejected as before.
+fn real_guard_check_capturing(claude_running: &Cell<bool>) -> Result<(), String> {
+    let report = guard::find_running_claude();
+    let verdict = guard_check_from_report(&report);
+    if verdict.is_ok() && !report.processes.is_empty() {
+        claude_running.set(true);
+    }
+    verdict
+}
+
+/// Guard used by the injector's own transactional paths (they never use provider tombstones).
 fn real_guard_check() -> Result<(), String> {
     guard_check_from_report(&guard::find_running_claude())
+}
+
+fn unix_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Persist placeholders before waiting: the expiry is saved together with the finalized
+/// history so a crash mid-grace resumes cleanup instead of stranding `""` in settings.
+fn queue_tombstones(data: &mut AppData, keys: &[String], grace: Duration) {
+    if keys.is_empty() {
+        return;
+    }
+    let grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+    let expires_at_ms = unix_time_ms().saturating_add(grace_ms);
+    for key in keys {
+        if !is_hot_unset_key(key) {
+            continue;
+        }
+        if let Some(existing) = data.tombstones.iter_mut().find(|t| t.env_key == *key) {
+            existing.expires_at_ms = existing.expires_at_ms.max(expires_at_ms);
+        } else {
+            data.tombstones.push(Tombstone {
+                env_key: key.clone(),
+                expires_at_ms,
+            });
+        }
+    }
 }
 
 /// best-effort 业务日志：没有注入日志目录时静默跳过，绝不回落到真实用户目录。
@@ -978,6 +1280,7 @@ fn recover_pending(
     data: &mut AppData,
     notices: &mut Vec<String>,
     log_path: Option<&Path>,
+    tombstone_grace: Duration,
 ) -> Result<(), String> {
     let log = |level: &str, message: &str| {
         log_to_path(log_path, level, message);
@@ -1027,6 +1330,20 @@ fn recover_pending(
     match pending {
         PendingOperation::Apply { .. } => match located {
             Ok(ChangePosition::After) => {
+                // The settings already contain the new state. If it still holds `""`
+                // placeholders, persist their grace period so construction can sweep them.
+                let candidates: Vec<String> = record
+                    .changes
+                    .iter()
+                    .filter(|change| change.after.is_none() && is_hot_unset_key(&change.env_key))
+                    .map(|change| change.env_key.clone())
+                    .collect();
+                // If the live file cannot be re-read after a successful locate, track every
+                // candidate rather than losing a possibly-still-present placeholder. Sweeping
+                // an already-absent key is a harmless no-op.
+                let active = settings::empty_hot_env_keys(settings_path, &candidates)
+                    .unwrap_or_else(|_| candidates.clone());
+                queue_tombstones(data, &active, tombstone_grace);
                 data.push_record(record);
                 data.pending = None;
                 notices.push("已恢复上次已完成的切换记录".to_string());
@@ -1053,6 +1370,18 @@ fn recover_pending(
                     .map(|last| records_match(last, &record))
                     .unwrap_or(false);
                 if matches_last {
+                    let candidates: Vec<String> = record
+                        .changes
+                        .iter()
+                        .filter(|change| change.before.is_none() && is_hot_unset_key(&change.env_key))
+                        .map(|change| change.env_key.clone())
+                        .collect();
+                    // If the live file cannot be re-read after a successful locate, track every
+                    // candidate rather than losing a possibly-still-present placeholder. Sweeping
+                    // an already-absent key is a harmless no-op.
+                    let active = settings::empty_hot_env_keys(settings_path, &candidates)
+                        .unwrap_or_else(|_| candidates.clone());
+                    queue_tombstones(data, &active, tombstone_grace);
                     data.pop_record();
                     data.pending = None;
                     notices.push("已恢复上次已完成的撤销记录".to_string());
@@ -1468,6 +1797,8 @@ mod tests {
                 model: NEW_MODEL.to_string(),
                 max_context_tokens: None,
                 remove_owned_context_value: None,
+                max_output_tokens: None,
+                remove_owned_output_value: None,
             },
         )
         .unwrap()
@@ -1502,9 +1833,10 @@ mod tests {
         assert_eq!(map[AUTH_TOKEN_KEY].before, None);
         assert_eq!(map[API_KEY_KEY].after, None);
         assert_eq!(map[PRIMARY_MODEL_KEY].after.as_deref(), Some(NEW_MODEL));
-        for slot in OPTIONAL_MODEL_SLOTS {
-            assert_eq!(map[slot].after.as_deref(), Some(NEW_MODEL), "slot {slot}");
+        for slot in &OPTIONAL_MODEL_SLOTS[..crate::model::PROACTIVE_MODEL_SLOT_COUNT] {
+            assert_eq!(map[*slot].after.as_deref(), Some(NEW_MODEL), "slot {slot}");
         }
+        assert!(!map.contains_key("ANTHROPIC_SMALL_FAST_MODEL"), "deprecated key must not be invented");
 
         // 磁盘上的 Claude 配置真的改了。
         let insp = svc.inspect_claude();
@@ -1598,7 +1930,8 @@ mod tests {
                 "ANTHROPIC_DEFAULT_OPUS_MODEL": NEW_MODEL,
                 "ANTHROPIC_DEFAULT_SONNET_MODEL": NEW_MODEL,
                 "ANTHROPIC_DEFAULT_HAIKU_MODEL": NEW_MODEL,
-                "CLAUDE_CODE_SUBAGENT_MODEL": NEW_MODEL
+                "CLAUDE_CODE_SUBAGENT_MODEL": NEW_MODEL,
+                "ANTHROPIC_DEFAULT_FABLE_MODEL": NEW_MODEL
             },
             "theme": "dark",
             "permissions": {"allow": ["Read"]}
@@ -1610,7 +1943,7 @@ mod tests {
     fn apply_when_already_active_is_noop_and_writes_no_history() {
         let env = TempEnv::new("already-active");
         env.write_settings(
-            r#"{"env":{"ANTHROPIC_BASE_URL":"https://api.example.com","ANTHROPIC_AUTH_TOKEN":"test-token-not-real-0123456789abcdef","ANTHROPIC_MODEL":"claude-test-sonnet"}}"#,
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://api.example.com","ANTHROPIC_AUTH_TOKEN":"test-token-not-real-0123456789abcdef","ANTHROPIC_MODEL":"claude-test-sonnet","ANTHROPIC_DEFAULT_OPUS_MODEL":"claude-test-sonnet","ANTHROPIC_DEFAULT_SONNET_MODEL":"claude-test-sonnet","ANTHROPIC_DEFAULT_HAIKU_MODEL":"claude-test-sonnet","CLAUDE_CODE_SUBAGENT_MODEL":"claude-test-sonnet","ANTHROPIC_DEFAULT_FABLE_MODEL":"claude-test-sonnet"}}"#,
         );
         let mut svc = env.service();
         let provider = svc.providers()[0].clone();
@@ -1629,6 +1962,343 @@ mod tests {
         assert!(svc.last_record().is_none());
         assert!(!svc.pending());
         assert_eq!(fs::read(&env.settings).unwrap(), before);
+    }
+
+    #[test]
+    fn apply_injects_saved_output_metadata_clamps_to_claude_cap_and_tracks_ownership() {
+        let env = TempEnv::new("output-metadata");
+        env.write_settings(&initial_apply_json());
+        let mut svc = env.service();
+        let id = svc
+            .save_provider(
+                None,
+                draft(
+                    "输出上限供应商",
+                    "https://api.example.com",
+                    AuthMode::Bearer,
+                    TEST_KEY,
+                    &["model-a", "model-b", "model-c"],
+                ),
+            )
+            .unwrap();
+        let mut contexts = std::collections::BTreeMap::new();
+        contexts.insert("model-a".to_string(), 200_000u64);
+        let mut outputs = std::collections::BTreeMap::new();
+        outputs.insert("model-a".to_string(), 393_216u64);
+        outputs.insert("model-b".to_string(), 64_000u64);
+        svc.save_provider_with_metadata(
+            Some(id),
+            draft(
+                "输出上限供应商",
+                "https://api.example.com",
+                AuthMode::Bearer,
+                TEST_KEY,
+                &["model-a", "model-b", "model-c"],
+            ),
+            Some(contexts),
+            Some(outputs.clone()),
+        )
+        .unwrap();
+        let persisted = svc.provider(id).unwrap();
+        assert_eq!(persisted.model_context_windows.get("model-a"), Some(&200_000));
+        assert_eq!(persisted.model_output_tokens, outputs);
+
+        let read_env = || -> serde_json::Value {
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&env.settings).unwrap()).unwrap()["env"].clone()
+        };
+        let mut ok = || -> Result<(), String> { Ok(()) };
+        let first = svc.apply_with_guard(id, "model-a", &mut ok).unwrap();
+        let record_a = first.record.expect("record a");
+        let output_a = record_a.changes.iter().find(|c| c.env_key == MAX_OUTPUT_TOKENS_KEY).unwrap();
+        assert_eq!(output_a.before, None);
+        assert_eq!(output_a.after.as_deref(), Some("128000"), "393216 is clamped to Claude Code's unknown-model cap");
+        let first_env = read_env();
+        assert_eq!(first_env[MAX_OUTPUT_TOKENS_KEY], "128000");
+        assert_eq!(first_env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "200000");
+
+        // Switching to model-b overwrites with its own verified 64000 limit.
+        svc.apply_with_guard(id, "model-b", &mut ok).unwrap();
+        assert_eq!(read_env()[MAX_OUTPUT_TOKENS_KEY], "64000");
+        let undone = svc.undo_last_with_guard(&mut ok).unwrap();
+        assert_eq!(undone.model, "model-b");
+        assert_eq!(read_env()[MAX_OUTPUT_TOKENS_KEY], "128000");
+
+        // model-c has no verified output metadata. The stale 128000 was written by us and is
+        // still live, so it is removed (directly when no Claude process is running).
+        let third = svc.apply_with_guard(id, "model-c", &mut ok).unwrap();
+        let record_c = third.record.expect("record c");
+        assert!(record_c.changes.iter().any(|c| c.env_key == MAX_OUTPUT_TOKENS_KEY && c.before.as_deref() == Some("128000") && c.after.is_none()));
+        assert!(read_env().get(MAX_OUTPUT_TOKENS_KEY).is_none());
+        svc.undo_last_with_guard(&mut ok).unwrap();
+        assert_eq!(read_env()[MAX_OUTPUT_TOKENS_KEY], "128000");
+
+        // A manual edit to the output setting is not owned by the latest record and survives
+        // a switch to a model without metadata.
+        let mut edited: serde_json::Value = serde_json::from_slice(&fs::read(&env.settings).unwrap()).unwrap();
+        edited["env"][MAX_OUTPUT_TOKENS_KEY] = serde_json::json!("77777");
+        fs::write(&env.settings, serde_json::to_vec(&edited).unwrap()).unwrap();
+        let fourth = svc.apply_with_guard(id, "model-c", &mut ok).unwrap();
+        assert!(fourth.record.unwrap().changes.iter().all(|c| c.env_key != MAX_OUTPUT_TOKENS_KEY));
+        assert_eq!(read_env()[MAX_OUTPUT_TOKENS_KEY], "77777");
+    }
+
+    #[test]
+    fn bundled_metadata_injects_output_and_context_for_the_observed_unknown_deepseek_model() {
+        let env = TempEnv::new("bundled-deepseek-metadata");
+        env.write_settings(&initial_apply_json());
+        let mut svc = env.service();
+        // Even a custom gateway URL can use an unambiguous bundled ID. Its raw vendor output
+        // ceilings (393216/384000) both clamp to 128000; catalog context windows agree on 1M.
+        let model = "deepseek-v4.1-flash-1214";
+        let id = svc
+            .save_provider(
+                None,
+                draft(
+                    "自定义网关",
+                    "https://gateway.example.test/anthropic",
+                    AuthMode::Bearer,
+                    TEST_KEY,
+                    &[model],
+                ),
+            )
+            .unwrap();
+        assert!(svc.provider(id).unwrap().model_output_tokens.is_empty());
+        assert!(svc.provider(id).unwrap().model_context_windows.is_empty());
+        let mut ok = || -> Result<(), String> { Ok(()) };
+        let outcome = svc.apply_with_guard(id, model, &mut ok).unwrap();
+        assert!(!outcome.already_active);
+        let stored: serde_json::Value = serde_json::from_slice(&fs::read(&env.settings).unwrap()).unwrap();
+        assert_eq!(stored["env"][PRIMARY_MODEL_KEY], model);
+        assert_eq!(stored["env"][MAX_OUTPUT_TOKENS_KEY], "128000");
+        assert_eq!(stored["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "1000000");
+        let record = outcome.record.unwrap();
+        assert!(record.changes.iter().any(|c| c.env_key == MAX_OUTPUT_TOKENS_KEY && c.after.as_deref() == Some("128000")));
+    }
+
+    #[test]
+    fn running_apply_writes_tombstone_waits_then_preserves_user_replacement() {
+        let env = TempEnv::new("service-tombstone-apply");
+        env.write_settings(&initial_apply_json());
+        let grace = Duration::from_millis(140);
+        let mut svc = env.service();
+        svc.tombstone_grace = grace;
+        let id = add_test_provider(&mut svc);
+
+        let settings_path = env.settings.clone();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let editor = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Ok(raw) = fs::read(&settings_path) {
+                    if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                        if value["env"][API_KEY_KEY].as_str() == Some("") {
+                            // Simulate the user setting a real value during the grace period.
+                            value["env"][API_KEY_KEY] = serde_json::json!("user-written-during-grace");
+                            let _ = seen_tx.send(());
+                            fs::write(&settings_path, serde_json::to_vec(&value).unwrap()).unwrap();
+                            return true;
+                        }
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        });
+        let started = std::time::Instant::now();
+        let mut ok = || -> Result<(), String> { Ok(()) };
+        let outcome = svc.apply_with_guard_running(id, NEW_MODEL, &mut ok).unwrap();
+        let elapsed = started.elapsed();
+        assert!(seen_rx.try_recv().is_ok(), "the running-session path must expose an empty-string tombstone during grace");
+        assert!(editor.join().unwrap());
+        assert!(elapsed >= grace - Duration::from_millis(15), "must wait out the grace period: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "shortened test grace must be honored: {elapsed:?}");
+        assert!(!outcome.already_active);
+        assert!(svc.data.tombstones.is_empty());
+        assert!(!svc.pending());
+        let final_env: serde_json::Value = serde_json::from_slice::<serde_json::Value>(&fs::read(&env.settings).unwrap()).unwrap()["env"].clone();
+        assert_eq!(final_env[AUTH_TOKEN_KEY], TEST_KEY);
+        assert_eq!(final_env[API_KEY_KEY], "user-written-during-grace", "conditional sweep must not delete a real replacement");
+        assert_eq!(final_env[PRIMARY_MODEL_KEY], NEW_MODEL);
+        assert_eq!(final_env["ANTHROPIC_DEFAULT_FABLE_MODEL"], NEW_MODEL);
+        assert!(final_env.as_object().unwrap().values().all(|v| v.as_str() != Some("")));
+        let reloaded = Vault::new(env.vault.clone()).load().unwrap();
+        assert!(reloaded.tombstones.is_empty());
+        assert!(reloaded.pending.is_none());
+        assert_eq!(reloaded.history.len(), 1);
+    }
+
+    #[test]
+    fn process_starting_between_the_two_guards_triggers_replan_with_tombstones() {
+        let env = TempEnv::new("service-tombstone-second-guard");
+        env.write_settings(&initial_apply_json());
+        let grace = Duration::from_millis(120);
+        let mut svc = env.service();
+        svc.tombstone_grace = grace;
+        let id = add_test_provider(&mut svc);
+        let running = Cell::new(false);
+        let calls = Cell::new(0u32);
+        let mut guard = || -> Result<(), String> {
+            calls.set(calls.get() + 1);
+            // First guard: no Claude process. By the second guard an idle one has appeared.
+            if calls.get() == 2 {
+                running.set(true);
+            }
+            Ok(())
+        };
+        let started = std::time::Instant::now();
+        let outcome = svc
+            .apply_with_guard_observed_inner(id, NEW_MODEL, &mut guard, &mut |_| {}, &running)
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(calls.get(), 2);
+        assert!(!outcome.already_active);
+        assert!(elapsed >= grace - Duration::from_millis(15), "replanned tombstones must be waited out: {elapsed:?}");
+        assert!(svc.data.tombstones.is_empty());
+        let stored: serde_json::Value = serde_json::from_slice(&fs::read(&env.settings).unwrap()).unwrap();
+        assert!(stored["env"].get(API_KEY_KEY).is_none(), "placeholder must have been swept");
+        assert_eq!(stored["env"][AUTH_TOKEN_KEY], TEST_KEY);
+        assert!(stored["env"].as_object().unwrap().values().all(|v| v.as_str() != Some("")));
+    }
+
+    #[test]
+    fn running_undo_tombstones_new_keys_then_sweeps_them_to_original_values() {
+        let env = TempEnv::new("service-tombstone-undo");
+        env.write_settings(&initial_apply_json());
+        let grace = Duration::from_millis(140);
+        let mut svc = env.service();
+        svc.tombstone_grace = grace;
+        let id = add_test_provider(&mut svc);
+        let mut ok = || -> Result<(), String> { Ok(()) };
+        svc.apply_with_guard(id, NEW_MODEL, &mut ok).unwrap();
+
+        let settings_path = env.settings.clone();
+        let watcher = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Ok(raw) = fs::read(&settings_path) {
+                    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                        if value["env"][AUTH_TOKEN_KEY].as_str() == Some("")
+                            && value["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"].as_str() == Some("")
+                        {
+                            return true;
+                        }
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        });
+        let started = std::time::Instant::now();
+        let undone = svc.undo_last_with_guard_running(&mut ok).unwrap();
+        let elapsed = started.elapsed();
+        assert!(watcher.join().unwrap(), "undo must tombstone newly added hot keys while Claude is running");
+        assert!(elapsed >= grace - Duration::from_millis(15), "undo must wait out the grace period: {elapsed:?}");
+        assert_eq!(undone.model, NEW_MODEL);
+        assert!(svc.data.tombstones.is_empty());
+        assert!(svc.last_record().is_none());
+        let final_value: serde_json::Value = serde_json::from_slice(&fs::read(&env.settings).unwrap()).unwrap();
+        let original: serde_json::Value = serde_json::from_str(&initial_apply_json()).unwrap();
+        assert_eq!(final_value, original, "after the sweep only original settings remain");
+        assert!(final_value["env"].as_object().unwrap().values().all(|v| v.as_str() != Some("")));
+        let reloaded = Vault::new(env.vault.clone()).load().unwrap();
+        assert!(reloaded.tombstones.is_empty());
+        assert!(reloaded.pending.is_none());
+        assert!(reloaded.history.is_empty());
+    }
+
+    #[test]
+    fn startup_recovery_resumes_apply_tombstones_left_by_a_crash() {
+        let env = TempEnv::new("recover-tombstone-apply");
+        env.write_settings(&initial_apply_json());
+        let mut svc = env.service();
+        let id = add_test_provider(&mut svc);
+        let target = ApplyTarget {
+            base_url: "https://api.example.com".to_string(),
+            auth: AuthMode::Bearer,
+            api_key: TEST_KEY.to_string(),
+            model: NEW_MODEL.to_string(),
+            max_context_tokens: None,
+            remove_owned_context_value: None,
+            max_output_tokens: None,
+            remove_owned_output_value: None,
+        };
+        let plan = settings::plan_apply_with_tombstones(&env.settings, &target).unwrap();
+        assert_eq!(plan.tombstones, vec![API_KEY_KEY.to_string()]);
+        settings::apply_plan(&plan).unwrap();
+        let record = SwitchRecord {
+            created_at: "2026-12-22 10:00:00".to_string(),
+            provider_id: id,
+            provider_name: "测试供应商".to_string(),
+            model: NEW_MODEL.to_string(),
+            changes: plan.changes.clone(),
+        };
+        // Simulate a crash after settings.json was written but before the finalized vault
+        // (including tombstone records) was saved: the vault still holds only pending.
+        let mut crashed = svc.data.clone();
+        crashed.pending = Some(PendingOperation::Apply { record });
+        crashed.tombstones.clear();
+        Vault::new(env.vault.clone()).save(&crashed).unwrap();
+        let interim: serde_json::Value = serde_json::from_slice::<serde_json::Value>(&fs::read(&env.settings).unwrap()).unwrap();
+        assert_eq!(interim["env"][API_KEY_KEY], "", "fixture must be a real placeholder state");
+
+        let grace = Duration::from_millis(40);
+        let started = std::time::Instant::now();
+        let recovered = AppService::with_paths_and_grace(env.settings.clone(), env.vault.clone(), grace).unwrap();
+        assert!(started.elapsed() >= grace - Duration::from_millis(10), "recovery must honor the grace period");
+        assert!(!recovered.pending());
+        assert_eq!(recovered.last_record().map(|r| r.model.as_str()), Some(NEW_MODEL));
+        assert!(recovered.data.tombstones.is_empty());
+        let final_value: serde_json::Value = serde_json::from_slice(&fs::read(&env.settings).unwrap()).unwrap();
+        assert!(final_value["env"].get(API_KEY_KEY).is_none());
+        assert_eq!(final_value["env"][AUTH_TOKEN_KEY], TEST_KEY);
+        assert_eq!(final_value["env"][PRIMARY_MODEL_KEY], NEW_MODEL);
+        assert!(final_value["env"].as_object().unwrap().values().all(|v| v.as_str() != Some("")));
+        let disk = Vault::new(env.vault.clone()).load().unwrap();
+        assert!(disk.pending.is_none());
+        assert!(disk.tombstones.is_empty());
+        assert_eq!(disk.history.len(), 1);
+    }
+
+    #[test]
+    fn startup_recovery_resumes_undo_tombstones_left_by_a_crash() {
+        let env = TempEnv::new("recover-tombstone-undo");
+        env.write_settings(&initial_apply_json());
+        let mut svc = env.service();
+        let id = add_test_provider(&mut svc);
+        let mut ok = || -> Result<(), String> { Ok(()) };
+        svc.apply_with_guard(id, NEW_MODEL, &mut ok).unwrap();
+        let record = svc.last_record().unwrap().clone();
+        let plan = settings::plan_rollback_with_tombstones(&env.settings, &record).unwrap();
+        assert_eq!(plan.tombstones, vec![AUTH_TOKEN_KEY.to_string(), "ANTHROPIC_DEFAULT_FABLE_MODEL".to_string()]);
+        settings::apply_plan(&plan).unwrap();
+        let mut crashed = svc.data.clone();
+        crashed.pending = Some(PendingOperation::Undo { record });
+        crashed.tombstones.clear();
+        Vault::new(env.vault.clone()).save(&crashed).unwrap();
+        let interim: serde_json::Value = serde_json::from_slice::<serde_json::Value>(&fs::read(&env.settings).unwrap()).unwrap();
+        assert_eq!(interim["env"][AUTH_TOKEN_KEY], "");
+        assert_eq!(interim["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"], "");
+        assert_eq!(interim["env"][API_KEY_KEY], "test-old-apikey-not-real-000000000000");
+
+        let grace = Duration::from_millis(40);
+        let started = std::time::Instant::now();
+        let recovered = AppService::with_paths_and_grace(env.settings.clone(), env.vault.clone(), grace).unwrap();
+        assert!(started.elapsed() >= grace - Duration::from_millis(10), "recovery must honor the grace period");
+        assert!(!recovered.pending());
+        assert!(recovered.last_record().is_none());
+        assert!(recovered.data.tombstones.is_empty());
+        let final_value: serde_json::Value = serde_json::from_slice(&fs::read(&env.settings).unwrap()).unwrap();
+        let original: serde_json::Value = serde_json::from_str(&initial_apply_json()).unwrap();
+        assert_eq!(final_value, original);
+        assert!(final_value["env"].as_object().unwrap().values().all(|v| v.as_str() != Some("")));
+        let disk = Vault::new(env.vault.clone()).load().unwrap();
+        assert!(disk.pending.is_none());
+        assert!(disk.tombstones.is_empty());
+        assert!(disk.history.is_empty());
     }
 
     #[test]
@@ -1904,6 +2574,8 @@ mod tests {
             model: NEW_MODEL.to_string(),
             max_context_tokens: None,
             remove_owned_context_value: None,
+            max_output_tokens: None,
+            remove_owned_output_value: None,
         };
         let plan = plan_apply(&env.settings, &target).expect("plan apply");
         assert!(!plan.changes.is_empty());
@@ -2478,7 +3150,7 @@ mod tests {
     fn apply_already_active_reports_not_attempted_and_leaves_trust_file_alone() {
         let env = TempEnv::new("trust-noop");
         env.write_settings(
-            r#"{"env":{"ANTHROPIC_BASE_URL":"https://api.example.com","ANTHROPIC_AUTH_TOKEN":"test-token-not-real-0123456789abcdef","ANTHROPIC_MODEL":"claude-test-sonnet"}}"#,
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://api.example.com","ANTHROPIC_AUTH_TOKEN":"test-token-not-real-0123456789abcdef","ANTHROPIC_MODEL":"claude-test-sonnet","ANTHROPIC_DEFAULT_OPUS_MODEL":"claude-test-sonnet","ANTHROPIC_DEFAULT_SONNET_MODEL":"claude-test-sonnet","ANTHROPIC_DEFAULT_HAIKU_MODEL":"claude-test-sonnet","CLAUDE_CODE_SUBAGENT_MODEL":"claude-test-sonnet","ANTHROPIC_DEFAULT_FABLE_MODEL":"claude-test-sonnet"}}"#,
         );
         let trust = env.dir.join(".claude.json");
         let mut svc = env.service();

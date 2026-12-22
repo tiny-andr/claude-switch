@@ -118,6 +118,9 @@ pub struct ModelListResult {
     pub models: Vec<String>,
     /// Context windows returned by the vendor for models in `models` (validated token counts).
     pub context_windows: BTreeMap<String, u64>,
+    /// Maximum output tokens per model declared by the vendor's model metadata. Absence is
+    /// normal; a response's own `max_tokens` limit is never inferred from anything else.
+    pub output_tokens: BTreeMap<String, u64>,
 }
 
 pub fn check_key(provider: &Provider, model: &str, cancel: &AtomicBool) -> KeyCheckResult {
@@ -356,6 +359,7 @@ fn models_text_result(
         summary,
         models: Vec::new(),
         context_windows: BTreeMap::new(),
+        output_tokens: BTreeMap::new(),
     }
 }
 
@@ -377,6 +381,7 @@ fn fetch_models_worker(
 ) -> ModelListResult {
     let mut models: Vec<String> = Vec::new();
     let mut context_windows: BTreeMap<String, u64> = BTreeMap::new();
+    let mut output_tokens: BTreeMap<String, u64> = BTreeMap::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut seen_cursors: HashSet<String> = HashSet::new();
     let mut cursor: Option<String> = None;
@@ -467,9 +472,16 @@ fn fetch_models_worker(
             }
         };
         pages += 1;
+        // First occurrence wins, matching the order in which duplicate IDs are folded into
+        // `models`. Metadata from a repeated ID on a later page is ignored.
         for (id, tokens) in page.context_windows {
-            if seen.contains(&id) {
+            if !seen.contains(&id) {
                 context_windows.insert(id, tokens);
+            }
+        }
+        for (id, tokens) in page.output_tokens {
+            if !seen.contains(&id) {
+                output_tokens.insert(id, tokens);
             }
         }
         for id in page.models {
@@ -502,6 +514,7 @@ fn fetch_models_worker(
                     summary: format!("接口调用成功，但未返回任何模型（HTTP 200，{ms} ms）"),
                     models,
                     context_windows: BTreeMap::new(),
+                    output_tokens: BTreeMap::new(),
                 };
             }
             return ModelListResult {
@@ -514,6 +527,7 @@ fn fetch_models_worker(
                 ),
                 models,
                 context_windows,
+                output_tokens,
             };
         }
 
@@ -623,6 +637,7 @@ fn models_http_result(status: u16, started: Instant, custom_openai: bool) -> Mod
 struct ModelsPage {
     models: Vec<String>,
     context_windows: BTreeMap<String, u64>,
+    output_tokens: BTreeMap<String, u64>,
     has_more: bool,
     last_id: Option<String>,
 }
@@ -671,6 +686,47 @@ fn extract_context_window(item: &serde_json::Value) -> Option<u64> {
     None
 }
 
+fn output_tokens_value(value: &serde_json::Value) -> Option<u64> {
+    let tokens = match value {
+        serde_json::Value::Number(number) => number.as_u64()?,
+        serde_json::Value::String(text) => {
+            let text = text.trim();
+            if text.is_empty() || text.len() > 12 || !text.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            text.parse::<u64>().ok()?
+        }
+        _ => return None,
+    };
+    crate::model::valid_output_limit(tokens).then_some(tokens)
+}
+
+/// Maximum-output metadata, kept separate from context limits. Anthropic's Models API uses
+/// `max_tokens`; models.dev/OpenRouter-style objects use `limit.output` or
+/// `top_provider.max_completion_tokens`; several compatible gateways use the remaining names.
+/// Anything else (including missing/zero/float/negative values) is ignored rather than guessed.
+fn extract_output_limit(item: &serde_json::Value) -> Option<u64> {
+    const FIELDS: [&str; 6] = [
+        "max_tokens",
+        "max_output_tokens",
+        "max_completion_tokens",
+        "maxOutputTokens",
+        "max_output_length",
+        "output_token_limit",
+    ];
+    for key in FIELDS {
+        if let Some(value) = item.get(key).and_then(output_tokens_value) {
+            return Some(value);
+        }
+    }
+    for (object, key) in [("limit", "output"), ("top_provider", "max_completion_tokens")] {
+        if let Some(value) = item.get(object).and_then(|v| v.get(key)).and_then(output_tokens_value) {
+            return Some(value);
+        }
+    }
+    None
+}
+
 /// 解析一页模型列表。只接受顶层 `data` 数组（Anthropic / OpenAI 兼容形状），
 /// 提取每个对象的字符串 `id`；Anthropic 的 display_name 等展示字段不进入模型配置。
 fn parse_models_page(body: &[u8]) -> Result<ModelsPage, &'static str> {
@@ -682,6 +738,7 @@ fn parse_models_page(body: &[u8]) -> Result<ModelsPage, &'static str> {
 
     let mut models = Vec::new();
     let mut context_windows = BTreeMap::new();
+    let mut output_tokens = BTreeMap::new();
     for item in items {
         let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
             continue;
@@ -693,6 +750,9 @@ fn parse_models_page(body: &[u8]) -> Result<ModelsPage, &'static str> {
         models.push(id.to_string());
         if let Some(tokens) = extract_context_window(item) {
             context_windows.entry(id.to_string()).or_insert(tokens);
+        }
+        if let Some(tokens) = extract_output_limit(item) {
+            output_tokens.entry(id.to_string()).or_insert(tokens);
         }
     }
     if !items.is_empty() && models.is_empty() {
@@ -712,6 +772,7 @@ fn parse_models_page(body: &[u8]) -> Result<ModelsPage, &'static str> {
     Ok(ModelsPage {
         models,
         context_windows,
+        output_tokens,
         has_more,
         last_id,
     })
@@ -1650,6 +1711,7 @@ mod tests {
             api_key: TEST_KEY.into(),
             models: vec!["claude-test".into()],
             model_context_windows: Default::default(),
+            model_output_tokens: Default::default(),
         }
     }
 
@@ -2419,8 +2481,10 @@ mod tests {
 
     #[test]
     fn fetch_models_paginates_and_percent_encodes_cursor() {
-        let page1 = br#"{"data":[{"id":"m1"}],"has_more":true,"last_id":"models/\u5019\u9009+1"}"#;
-        let page2 = br#"{"data":[{"id":"m2"},{"id":"m1"},{"id":"m3"}],"has_more":false}"#;
+        let page1 = br#"{"data":[{"id":"m1","context_window":100000,"max_tokens":8192}],"has_more":true,"last_id":"models/\u5019\u9009+1"}"#;
+        // Duplicate m1 on a later page has conflicting metadata and must not overwrite the
+        // first occurrence (regression: an inverted condition dropped all first-page metadata).
+        let page2 = br#"{"data":[{"id":"m2"},{"id":"m1","context_window":200000,"max_tokens":4096},{"id":"m3","max_input_tokens":131072,"max_output_tokens":64000}],"has_more":false}"#;
         let (result, captured) = fetch_fixed(
             vec![
                 response_bytes(200, page1),
@@ -2430,6 +2494,13 @@ mod tests {
         );
         assert_eq!(result.status, ModelListStatus::Success);
         assert_eq!(result.models, vec!["m1", "m2", "m3"]);
+        assert_eq!(result.context_windows.len(), 2);
+        assert_eq!(result.context_windows.get("m1"), Some(&100_000));
+        assert_eq!(result.context_windows.get("m3"), Some(&131_072));
+        assert_eq!(result.output_tokens.len(), 2);
+        assert_eq!(result.output_tokens.get("m1"), Some(&8_192));
+        assert_eq!(result.output_tokens.get("m3"), Some(&64_000));
+        assert!(!result.output_tokens.contains_key("m2"));
         assert!(result.summary.contains("3 个模型"));
         assert!(result.summary.contains("2 页"));
         assert_eq!(captured.len(), 2);
@@ -2736,6 +2807,8 @@ mod tests {
         assert_eq!(page.context_windows["vendor-window-string"], 262_144);
         assert_eq!(page.context_windows["vendor-camel"], 131_072);
         assert_eq!(page.context_windows["vendor-openrouter"], 65_536);
+        assert_eq!(page.output_tokens.get("output-only"), Some(&8_192));
+        assert_eq!(page.output_tokens.len(), 1, "context fields must never be treated as output limits");
         for absent in ["output-only", "bad-string", "bad-negative", "bad-small", "bad-huge", "bad-float", "real-opencode-shape"] {
             assert!(!page.context_windows.contains_key(absent), "{absent}");
         }
@@ -2743,5 +2816,62 @@ mod tests {
         assert_eq!(context_tokens_value(&serde_json::json!("100000000")), Some(100_000_000));
         assert_eq!(context_tokens_value(&serde_json::json!("+1000")), None);
         assert_eq!(context_tokens_value(&serde_json::json!(null)), None);
+    }
+
+    #[test]
+    fn models_page_extracts_verified_output_limits_separately_from_context() {
+        let body = serde_json::json!({"data": [
+            {"id": "anthropic-official", "max_tokens": 64000, "max_input_tokens": 200000},
+            {"id": "prefer-canonical", "max_tokens": 8192, "max_output_tokens": 4096},
+            {"id": "output-string", "max_output_tokens": " 128000 "},
+            {"id": "output-camel", "maxOutputTokens": 32768},
+            {"id": "output-max-completion", "max_completion_tokens": 16384},
+            {"id": "output-length", "max_output_length": 12288},
+            {"id": "output-token-limit", "output_token_limit": 24576},
+            {"id": "vendor-nested", "limit": {"context": 1000000, "output": 393216}},
+            {"id": "vendor-openrouter", "top_provider": {"context_length": 65536, "max_completion_tokens": 65536}},
+            {"id": "bad-zero", "max_tokens": 0},
+            {"id": "bad-small-int", "max_tokens": 1023},
+            {"id": "bad-small-string", "max_output_tokens": "512"},
+            {"id": "bad-negative", "max_tokens": -5},
+            {"id": "bad-huge", "max_tokens": 100000001},
+            {"id": "bad-float", "max_tokens": 8192.5},
+            {"id": "bad-suffix", "max_output_tokens": "1m"},
+            {"id": "bad-null", "max_tokens": null},
+            {"id": "context-only", "context_window": 200000, "max_input_tokens": 200000}
+        ]});
+        let page = parse_models_page(body.to_string().as_bytes()).unwrap();
+        assert_eq!(page.models.len(), 18);
+        assert_eq!(page.output_tokens.len(), 9);
+        assert_eq!(page.output_tokens["anthropic-official"], 64_000);
+        assert_eq!(page.output_tokens["prefer-canonical"], 8_192);
+        assert_eq!(page.output_tokens["output-string"], 128_000);
+        assert_eq!(page.output_tokens["output-camel"], 32_768);
+        assert_eq!(page.output_tokens["output-max-completion"], 16_384);
+        assert_eq!(page.output_tokens["output-length"], 12_288);
+        assert_eq!(page.output_tokens["output-token-limit"], 24_576);
+        assert_eq!(page.output_tokens["vendor-nested"], 393_216);
+        assert_eq!(page.output_tokens["vendor-openrouter"], 65_536);
+        for absent in ["bad-zero", "bad-small-int", "bad-small-string", "bad-negative", "bad-huge", "bad-float", "bad-suffix", "bad-null", "context-only"] {
+            assert!(!page.output_tokens.contains_key(absent), "{absent}");
+        }
+        // Output metadata never leaks into context metadata and vice versa.
+        assert_eq!(page.context_windows.len(), 4);
+        assert_eq!(page.context_windows["vendor-nested"], 1_000_000);
+        assert_eq!(page.context_windows["vendor-openrouter"], 65_536);
+        // `max_input_tokens` is documented context metadata; it must not enter output_tokens,
+        // while max_tokens/max_output/limit.output stay out of context_windows.
+        assert_eq!(page.context_windows["anthropic-official"], 200_000);
+        assert_eq!(page.context_windows["context-only"], 200_000);
+        for output_name in ["prefer-canonical", "output-string", "output-camel", "output-max-completion", "output-length", "output-token-limit"] {
+            assert!(!page.context_windows.contains_key(output_name), "{output_name}");
+        }
+        assert!(!page.output_tokens.contains_key("context-only"));
+        assert_eq!(page.output_tokens["anthropic-official"], 64_000);
+
+        assert_eq!(output_tokens_value(&serde_json::json!(1024)), Some(1024));
+        assert_eq!(output_tokens_value(&serde_json::json!("100000000")), Some(100_000_000));
+        assert_eq!(output_tokens_value(&serde_json::json!(1_000)), None);
+        assert_eq!(output_tokens_value(&serde_json::json!("+8192")), None);
     }
 }

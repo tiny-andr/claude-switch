@@ -28,7 +28,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::model::{
-    validate_context_windows, validate_provider_draft, AppData, AuthMode, Provider, ProviderDraft,
+    validate_context_windows, validate_output_tokens, validate_provider_draft, AppData, AuthMode,
+    Provider, ProviderDraft,
 };
 
 pub const EXPORT_SCHEMA: u32 = 1;
@@ -213,6 +214,8 @@ struct ExportProviderDto<'a> {
     default_model: &'a str,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     model_context_windows: &'a BTreeMap<String, u64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    model_output_tokens: &'a BTreeMap<String, u64>,
 }
 
 #[derive(Serialize)]
@@ -235,6 +238,7 @@ pub fn encode_visible(visible: &[&Provider]) -> Result<Zeroizing<Vec<u8>>, Expor
             models: &provider.models,
             default_model: provider.models.first().map(String::as_str).unwrap_or(""),
             model_context_windows: &provider.model_context_windows,
+            model_output_tokens: &provider.model_output_tokens,
         })
         .collect();
     let file = ExportFileDto {
@@ -553,6 +557,8 @@ struct ImportProvider {
     default_model: Option<String>,
     #[serde(default)]
     model_context_windows: BTreeMap<String, u64>,
+    #[serde(default)]
+    model_output_tokens: BTreeMap<String, u64>,
 }
 
 /// One decoded entry, not yet validated or merged. Deliberately has no `Debug`/`Clone`.
@@ -560,6 +566,7 @@ pub struct ImportEntry {
     pub draft: ProviderDraft,
     pub default_model: Option<String>,
     pub model_context_windows: BTreeMap<String, u64>,
+    pub model_output_tokens: BTreeMap<String, u64>,
 }
 
 /// A completely decoded and parsed source. Entries are validated and merged only by
@@ -619,6 +626,7 @@ pub fn parse_import_json(raw: &[u8]) -> Result<Vec<ImportEntry>, ImportError> {
             },
             default_model: entry.default_model,
             model_context_windows: entry.model_context_windows,
+            model_output_tokens: entry.model_output_tokens,
         })
         .collect())
 }
@@ -731,7 +739,12 @@ pub fn merge_imported(data: &mut AppData, entries: Vec<ImportEntry>) -> Result<I
     let mut counts = ImportCounts::default();
     for (index, entry) in entries.into_iter().enumerate() {
         let position = index + 1;
-        let ImportEntry { draft, default_model, mut model_context_windows } = entry;
+        let ImportEntry {
+            draft,
+            default_model,
+            mut model_context_windows,
+            mut model_output_tokens,
+        } = entry;
         let mut normalized = validate_provider_draft(&draft)
             .map_err(|reason| ImportError::InvalidProvider { position, reason })?;
         if let Some(default) = default_model {
@@ -778,11 +791,17 @@ pub fn merge_imported(data: &mut AppData, entries: Vec<ImportEntry>) -> Result<I
         };
         validate_context_windows(&normalized.models, &model_context_windows)
             .map_err(|reason| ImportError::InvalidProvider { position, reason })?;
+        validate_output_tokens(&normalized.models, &model_output_tokens)
+            .map_err(|reason| ImportError::InvalidProvider { position, reason })?;
         let added = data
             .add_provider(draft)
             .map_err(|reason| ImportError::AddProvider { position, reason })?;
         if !model_context_windows.is_empty() {
             data.set_provider_context_windows(added, std::mem::take(&mut model_context_windows))
+                .map_err(|reason| ImportError::AddProvider { position, reason })?;
+        }
+        if !model_output_tokens.is_empty() {
+            data.set_provider_output_tokens(added, std::mem::take(&mut model_output_tokens))
                 .map_err(|reason| ImportError::AddProvider { position, reason })?;
         }
         counts.imported += 1;
@@ -823,6 +842,7 @@ mod tests {
                 api_key: FAKE_KEY.into(),
                 models: vec!["claude-opus-5-5".into(), "claude-sonnet-5-5".into()],
                 model_context_windows: Default::default(),
+                model_output_tokens: Default::default(),
             },
             Provider {
                 id: 9,
@@ -833,6 +853,7 @@ mod tests {
                 api_key: FAKE_KEY_2.into(),
                 models: vec!["lab-model".into()],
                 model_context_windows: Default::default(),
+                model_output_tokens: Default::default(),
             },
         ]
     }
@@ -869,9 +890,11 @@ mod tests {
         let mut providers = sample();
         providers[0].model_context_windows.insert("claude-sonnet-5-5".into(), 1_000_000);
         providers[0].model_context_windows.insert("claude-opus-5-5".into(), 200_000);
+        providers[0].model_output_tokens.insert("claude-sonnet-5-5".into(), 393_216);
         let json = encode_visible(&[&providers[0]]).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
         assert_eq!(value["providers"][0]["model_context_windows"]["claude-sonnet-5-5"], 1_000_000);
+        assert_eq!(value["providers"][0]["model_output_tokens"]["claude-sonnet-5-5"], 393_216);
         let entries = parse_import_json(&json).unwrap();
         let mut data = AppData::default();
         let counts = merge_imported(&mut data, entries).unwrap();
@@ -879,10 +902,12 @@ mod tests {
         let imported = data.providers.iter().find(|p| p.name == "Work").unwrap();
         assert_eq!(imported.model_context_windows.get("claude-opus-5-5"), Some(&200_000));
         assert_eq!(imported.model_context_windows.get("claude-sonnet-5-5"), Some(&1_000_000));
+        assert_eq!(imported.model_output_tokens.get("claude-sonnet-5-5"), Some(&393_216));
         // An empty map is omitted on export, preserving the old document shape for plain providers.
         let plain = encode_visible(&[&providers[1]]).unwrap();
         let plain_value: serde_json::Value = serde_json::from_slice(&plain).unwrap();
         assert!(plain_value["providers"][0].get("model_context_windows").is_none());
+        assert!(plain_value["providers"][0].get("model_output_tokens").is_none());
 
         let mut bad = value.clone();
         bad["providers"][0]["model_context_windows"] = serde_json::json!({"not-listed-model": 131072});
@@ -894,6 +919,13 @@ mod tests {
         bad_value["providers"][0]["model_context_windows"] = serde_json::json!({"claude-sonnet-5-5": 5});
         let entries = parse_import_json(bad_value.to_string().as_bytes()).unwrap();
         assert!(matches!(merge_imported(&mut fresh, entries), Err(ImportError::InvalidProvider { position: 1, .. })));
+
+        for invalid_output in [serde_json::json!({"claude-sonnet-5-5": 0}), serde_json::json!({"claude-sonnet-5-5": 128}), serde_json::json!({"not-listed": 8192})] {
+            let mut bad_output = serde_json::from_slice::<serde_json::Value>(&encode_visible(&[&providers[0]]).unwrap()).unwrap();
+            bad_output["providers"][0]["model_output_tokens"] = invalid_output;
+            let entries = parse_import_json(bad_output.to_string().as_bytes()).unwrap();
+            assert!(matches!(merge_imported(&mut fresh, entries), Err(ImportError::InvalidProvider { position: 1, .. })));
+        }
     }
 
     #[test]

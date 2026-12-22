@@ -9,7 +9,7 @@
 ; never touched by setup or uninstall.
 
 #ifndef AppVersion
-  #define AppVersion "1.2.0"
+  #define AppVersion "1.2.1"
 #endif
 
 #define AppName "ClaudeSwitch"

@@ -1843,6 +1843,49 @@ pub fn bundled_context_window(provider: &Provider, model: &str) -> Option<u64> {
     agreed
 }
 
+/// Bundled offline maximum-output limits (`{provider_id: {model_id: limit.output}}`) from the
+/// public models.dev snapshot (captured 2026-12-22 for the same 45 template providers). Only
+/// integer values in the valid output range are retained. The same ownership rules as
+/// [`bundled_context_window`] apply: a recognized template reads only its own entry; a custom
+/// gateway gets a global fallback only when every catalog provider listing that exact ID agrees
+/// on the effective value. Returns the value to inject: the vendor ceiling clamped to Claude
+/// Code's 128000 cap for unrecognized model IDs. Comparing after clamping lets a custom gateway
+/// use an ID whose vendors report 393216 and 384000 (both effectively 128000) without guessing
+/// between conflicting values below the cap.
+pub fn bundled_output_limit(provider: &Provider, model: &str) -> Option<u64> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static CATALOG: OnceLock<HashMap<String, HashMap<String, u64>>> = OnceLock::new();
+    let catalog = CATALOG.get_or_init(|| {
+        serde_json::from_str(include_str!("../resources/model_output.json")).unwrap_or_default()
+    });
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    if let Some(template) = all().iter().find(|t| t.base_url.eq_ignore_ascii_case(&provider.base_url)) {
+        return catalog
+            .get(template.id)
+            .and_then(|models| models.get(model))
+            .copied()
+            .and_then(crate::model::effective_claude_output_limit);
+    }
+    let mut agreed: Option<u64> = None;
+    for models in catalog.values() {
+        if let Some(&raw) = models.get(model) {
+            let Some(tokens) = crate::model::effective_claude_output_limit(raw) else {
+                continue;
+            };
+            match agreed {
+                None => agreed = Some(tokens),
+                Some(previous) if previous != tokens => return None,
+                _ => {}
+            }
+        }
+    }
+    agreed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2063,6 +2106,7 @@ mod tests {
             api_key: "test-not-real".into(),
             models: vec!["deepseek-v4.1-flash".into(), "deepseek-v4.1-flash-1214".into(), "claude-opus-4-5".into()],
             model_context_windows: Default::default(),
+            model_output_tokens: Default::default(),
         };
         // The exact observed VM endpoint: OpenCode Go's own snapshot entry.
         let go = find("opencode-go").unwrap();
@@ -2097,5 +2141,48 @@ mod tests {
             }
         }
         assert!(total > 1500, "unexpectedly small bundled snapshot: {total}");
+    }
+
+    #[test]
+    fn bundled_output_limits_are_provider_scoped_and_never_guess_ambiguous_ids() {
+        let provider = |base_url: &str| Provider {
+            id: 1,
+            name: "test".into(),
+            base_url: base_url.into(),
+            models_url: None,
+            auth: AuthMode::Bearer,
+            api_key: "test-not-real".into(),
+            models: vec!["deepseek-v4.1-flash".into(), "deepseek-v4.1-flash-1214".into()],
+            model_context_windows: Default::default(),
+            model_output_tokens: Default::default(),
+        };
+        let alibaba = find("alibaba").unwrap();
+        let custom = provider("https://gateway.example.test/anthropic");
+        // Template-scoped raw vendor ceiling 393216 is returned as the effective Claude Code value.
+        assert_eq!(bundled_output_limit(&provider(alibaba.base_url), "deepseek-v4.1-flash-1214"), Some(128_000));
+        // Catalog rows disagree on the raw ceiling (393216 vs 384000) but all are above Claude
+        // Code's 128000 unknown-model cap, so a custom gateway can safely use 128000.
+        assert_eq!(bundled_output_limit(&custom, "deepseek-v4.1-flash-1214"), Some(128_000));
+        assert_eq!(bundled_output_limit(&provider(alibaba.base_url), "not-a-real-model"), None);
+        assert_eq!(bundled_output_limit(&custom, ""), None);
+    }
+
+    #[test]
+    fn bundled_output_snapshot_has_only_valid_template_providers_and_values() {
+        use std::collections::HashMap;
+        let catalog: HashMap<String, HashMap<String, u64>> =
+            serde_json::from_str(include_str!("../resources/model_output.json")).unwrap();
+        assert_eq!(catalog.len(), TEMPLATES.len());
+        let mut total = 0usize;
+        for (id, models) in &catalog {
+            assert!(TEMPLATES.iter().any(|t| t.id == id), "unknown provider {id}");
+            assert!(!models.is_empty());
+            for (model, &tokens) in models {
+                assert!(!model.is_empty() && !model.chars().any(char::is_control));
+                assert!(crate::model::valid_output_limit(tokens), "{id}/{model}: {tokens}");
+                total += 1;
+            }
+        }
+        assert!(total > 1800, "unexpectedly small bundled snapshot: {total}");
     }
 }

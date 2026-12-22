@@ -1,4 +1,4 @@
-# ClaudeSwitchCli（v1.2.0）
+# ClaudeSwitchCli（v1.2.1）
 
 给 agent / 脚本用的无窗口控制台入口，与 `ClaudeSwitch.exe` 共用供应商库、Claude 配置、会话保护和撤销历史。CLI 可自行新增/编辑/删除供应商、在线拉取模型列表并检测 Key，也可选择已保存的供应商与模型应用/撤销，并在 Windows 与 Linux 上导出/导入供应商。Windows 上还可用 `tools status` / `tools install` 检测或安装官方原生 Claude Code（与 GUI 工具面板共用后端）。
 
@@ -62,7 +62,12 @@ printf '%s\n' "$MY_KEY" | ClaudeSwitchCli add --name Work --base-url https://api
 ```
 
 - `already_active:true` 时 `changed_fields` 为空、`next_action` 为 `none`、`key_trust` 为 `not_attempted`，重复调用是幂等成功。
-- 所选模型有已保存的供应商上下文元数据，或内嵌 models.dev 快照能按供应商/无歧义模型 ID 确定窗口时，`apply` 还会写入 `env.CLAUDE_CODE_MAX_CONTEXT_TOKENS`（纯十进制字符串），`changed_fields` 相应包含该键。两边都查不到时不猜；如果上次 apply 写入的值仍原样留在配置中，会连同切换记录一起清除，此删除出现在 `changed_fields` 中且 `undo` 可恢复。用户手改或自行设置的值不算本工具所有，不会清除。`undo` 对新增的该键直接删除。GUI 拉取模型列表时识别 `limit.context`、`context_window` 等整数上限并随供应商保存；输出上限字段不被采信。
+- 每次非幂等 `apply` 都把主模型同时写入 `ANTHROPIC_DEFAULT_OPUS_MODEL`、`ANTHROPIC_DEFAULT_SONNET_MODEL`、`ANTHROPIC_DEFAULT_HAIKU_MODEL`、`CLAUDE_CODE_SUBAGENT_MODEL`、`ANTHROPIC_DEFAULT_FABLE_MODEL`（已有不同值会被覆盖，新增键出现在 `changed_fields`）；已存在的 `ANTHROPIC_SMALL_FAST_MODEL` 同步为主模型，但不存在时不创建。不会写 `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`。`undo` 逐项恢复旧值或删除当时新增的键。
+- 所选模型有已保存的供应商上下文元数据，或内嵌 models.dev 快照能按供应商/无歧义模型 ID 确定窗口时，`apply` 还会写入 `env.CLAUDE_CODE_MAX_CONTEXT_TOKENS`（纯十进制字符串），`changed_fields` 相应包含该键。优先使用供应商模型列表返回的已核实整数（`limit.context`、`context_window`、`contextWindow`、`context_length`、`contextLength`、`max_context_tokens`、`max_context_length`、`max_input_tokens`、`input_token_limit`、`max_model_len`、`context_size`、`top_provider.context_length`），其次按 Base URL 使用打包的 models.dev 快照，自定义网关仅采用全局无歧义的值。
+- 输出上限同理：优先使用供应商模型列表声明的整数最大输出（Anthropic Models API `max_tokens`，以及 `max_output_tokens`、`max_completion_tokens`、`maxOutputTokens`、`max_output_length`、`output_token_limit`、`limit.output`、`top_provider.max_completion_tokens`），其次打包的 models.dev `limit.output` 快照。只接受 1024–100000000 的整数；`apply` 把 `min(值, 128000)` 写入 `env.CLAUDE_CODE_MAX_OUTPUT_TOKENS`（十进制字符串），这是 Claude Code 对未识别模型 ID 的上限。自定义网关只有所有匹配该模型 ID 的目录条目折算到该上限后一致时才采用；例如不同供应商报 393216 与 384000 都折算为 128000，可以采用；64000 与 128000 有分歧则不猜。输入与输出字段严格分开解析，不会互相当作上限。
+- 某类元数据两边都查不到时不猜、不写入该键，也不会拿另一类上限代替；上次由 ClaudeSwitch 写入的输出/上下文旧值仍原样留在配置中时才会清除，用户手改或自行设置的值保留。`undo` 对新增的这些键删除、对被改值的键恢复旧值。`CLAUDE_CODE_AUTO_COMPACT_WINDOW` 不由此流程自动写入。
+- GUI 拉取模型列表时识别并随供应商保存上述两类已核实整数；CLI `models` 只展示列表，不写供应商库。元数据保存在加密库并随 `export`/`import` 的可选字段往返，内容不会写进日志或新拼出其他 Claude 配置字段。
+- 仅当真实会话检查发现 Claude Code 进程存在但已确认空闲时，`apply`/`undo` 待删除的受管 env 键先写 `""` 占位，保存到期时间（约 10 秒）后条件清扫仍恰为 `""` 的键；被用户改成真实值的键不删除。CLI 操作会等待该宽限再返回，所以返回成功时占位已清理或清扫失败记录已保留待重试。清理被锁、外部改动或进程退出时记录保留在库中，下次启动/操作重试。没有运行中的 Claude 进程时直接删除，不写占位。`changed_fields` 始终报告逻辑上的字段移除（不是临时的 `""`），`already_active` 与幂等语义不变。
 - 应用成功写入 Claude `settings.json` 后，会 best-effort 把本次写入 Key 的最后 20 个字符加入 Claude Code 信任文件 `~/.claude.json`（`$CLAUDE_CONFIG_DIR/.claude.json` 非空时优先，Windows 为 `%USERPROFILE%\.claude.json`）的 `customApiKeyResponses.approved` 并从 `rejected` 移除，只改该字段、保留其余内容，避免下次启动 Claude Code 再次询问是否信任该 Key。`key_trust` 报告结果：`approved` / `already_approved` / `skipped_short_key`（Key 少于 20 字符）/ `failed`（文件缺失且无法创建、只读或格式异常，只在日志记脱敏告警）；失败不影响退出码、切换结果或撤销，`undo` 也不改动该信任文件。
 
 ```json
@@ -207,7 +212,7 @@ ClaudeSwitchCli.exe tools status claude-code           # 人读短输出（英�
 ```
 
   - `models_url` 仅在已设置时出现；`default_model` 为 `models` 中的默认模型（第一个）。
-  - `model_context_windows` 仅在 GUI 从供应商模型列表取得并保存了至少一个有效窗口时出现，是 `{模型ID: 整数 token 数}` 对象；旧导出文件没有此字段仍可导入。导入时每个键必须是该供应商 `models` 中的模型，值必须是 1000–100000000 的整数，否则整笔按 `INVALID_JSON` 拒绝；元数据只随供应商库和导出文件流动，不写进 Claude 配置或日志，也不改变 `providers`/`export`/`import` 的顶层 JSON 形状。
+  - `model_context_windows` 仅在保存了至少一个已核实上下文窗口时出现，是 `{模型ID: 整数 token 数}` 对象；`model_output_tokens` 同理保存供应商声明的原始最大输出上限（可能是 393216 这类超过 Claude Code 上限的原始值，应用时才折算并封顶 128000）。两者都可由 GUI 从供应商模型列表取得并保存，旧导出文件没有这些字段仍可导入，空映射省略。导入时每个键必须是该供应商 `models` 中的模型，上下文值必须是 1000–100000000 的整数，输出值必须是 1024–100000000 的整数，否则整笔按 `INVALID_JSON` 拒绝；整笔导入校验与写入在提交前完成。元数据只随供应商库和导出文件流动，不直接原样写进 Claude 配置或日志，也不改变 `providers`/`export`/`import` 的顶层 JSON 形状。
   - 不包含内部 `id`、`history`、`pending`、settings 或任何 Claude 配置内容。
   - 输出文件含明文 API Key / Token，这是导出功能的目的；请妥善保管，不要提交到版本库或发给不可信的人。
   - Unix（含 Linux）上文件权限固定为 `0600`；写入使用同目录临时文件 + 原子重命名。

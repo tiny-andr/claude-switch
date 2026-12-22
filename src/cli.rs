@@ -1170,6 +1170,8 @@ struct ExportProviderDto<'a> {
     default_model: &'a str,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     model_context_windows: &'a std::collections::BTreeMap<String, u64>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    model_output_tokens: &'a std::collections::BTreeMap<String, u64>,
 }
 
 #[derive(Serialize)]
@@ -1980,6 +1982,7 @@ fn command_export(
             models: &provider.models,
             default_model: provider.models.first().map(String::as_str).unwrap_or(""),
             model_context_windows: &provider.model_context_windows,
+            model_output_tokens: &provider.model_output_tokens,
         })
         .collect();
     let count = providers.len();
@@ -3732,6 +3735,7 @@ mod tests {
             summary: "timeout".into(),
             models: Vec::new(),
             context_windows: Default::default(),
+            output_tokens: Default::default(),
         };
         let failure = map_model_list_failure(&timeout_models);
         assert_eq!((failure.exit, failure.code, failure.retryable), (EXIT_FAILURE, "TIMEOUT", true));

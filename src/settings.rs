@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::model::{
-    mask_key, normalize_base_url, valid_context_window, validate_claude_base_url, AuthMode, FieldChange,
-    SwitchRecord, API_KEY_KEY, AUTH_TOKEN_KEY, BASE_URL_KEY, MAX_CONTEXT_TOKENS_KEY,
-    OPTIONAL_MODEL_SLOTS, PRIMARY_MODEL_KEY,
+    is_hot_unset_key, mask_key, normalize_base_url, valid_context_window, valid_output_limit,
+    validate_claude_base_url, AuthMode, FieldChange, SwitchRecord, API_KEY_KEY, AUTH_TOKEN_KEY,
+    BASE_URL_KEY, CLAUDE_UNKNOWN_MODEL_MAX_OUTPUT_TOKENS, MAX_CONTEXT_TOKENS_KEY,
+    MAX_OUTPUT_TOKENS_KEY, OPTIONAL_MODEL_SLOTS, PRIMARY_MODEL_KEY, PROACTIVE_MODEL_SLOT_COUNT,
 };
 
 const MAX_SETTINGS_BYTES: usize = 16 * 1024 * 1024;
@@ -97,6 +98,12 @@ pub struct ApplyTarget {
     /// When the selected model has no known window, remove this key only if it still equals
     /// the value ClaudeSwitch itself last wrote (stale value from a previous model).
     pub remove_owned_context_value: Option<String>,
+    /// Verified maximum output for the selected model, already clamped to Claude Code's
+    /// 128000 ceiling for unrecognized IDs; written as `CLAUDE_CODE_MAX_OUTPUT_TOKENS`.
+    pub max_output_tokens: Option<u64>,
+    /// When output metadata is unavailable, remove this key only if it still equals the value
+    /// ClaudeSwitch itself last wrote; a user-edited value is preserved.
+    pub remove_owned_output_value: Option<String>,
 }
 
 /// 一份可审计的修改计划：原始字节、替换字节与逐字段变化。
@@ -105,6 +112,8 @@ pub struct WritePlan {
     pub original: Vec<u8>,
     pub replacement: Vec<u8>,
     pub changes: Vec<FieldChange>,
+    /// Hot env keys that received an empty-string tombstone instead of immediate deletion.
+    pub tombstones: Vec<String>,
 }
 
 impl fmt::Debug for WritePlan {
@@ -263,6 +272,7 @@ fn is_whitelist_key(key: &str) -> bool {
         || key == API_KEY_KEY
         || key == PRIMARY_MODEL_KEY
         || key == MAX_CONTEXT_TOKENS_KEY
+        || key == MAX_OUTPUT_TOKENS_KEY
         || OPTIONAL_MODEL_SLOTS.iter().any(|slot| *slot == key)
 }
 
@@ -822,7 +832,7 @@ fn build_checks(d: &DetectedConfig) -> Vec<ConfigCheck> {
             checks.push(ConfigCheck {
                 level: CheckLevel::Info,
                 title: format!("可选槽位 {}", sf.key),
-                detail: format!("当前值：{}；与主模型不同，将沿用现有映射。", sf.value),
+                detail: format!("当前值：{}；与主模型不同，应用供应商时会统一为所选主模型。", sf.value),
             });
         } else {
             checks.push(ConfigCheck {
@@ -926,6 +936,17 @@ fn delete_member_edit(members: &[JMember], index: usize) -> Result<Edit, String>
 // ---------------------------------------------------------------------------
 
 pub fn plan_apply(path: &Path, target: &ApplyTarget) -> Result<WritePlan, String> {
+    plan_apply_inner(path, target, false)
+}
+
+/// Plan a provider switch that may race a running Claude Code process. Deletions of model env
+/// keys are written as `""` and reported in `WritePlan::tombstones`; the caller must sweep them
+/// after the grace period. `plan_apply` keeps direct deletion for offline/test callers.
+pub fn plan_apply_with_tombstones(path: &Path, target: &ApplyTarget) -> Result<WritePlan, String> {
+    plan_apply_inner(path, target, true)
+}
+
+fn plan_apply_inner(path: &Path, target: &ApplyTarget, tombstone_mode: bool) -> Result<WritePlan, String> {
     let base_url = normalize_base_url(&target.base_url)?;
     validate_claude_base_url(&base_url)?;
 
@@ -955,7 +976,13 @@ pub fn plan_apply(path: &Path, target: &ApplyTarget) -> Result<WritePlan, String
             return Err("模型上下文窗口无效".to_string());
         }
     }
+    if let Some(tokens) = target.max_output_tokens {
+        if !valid_output_limit(tokens) || tokens > CLAUDE_UNKNOWN_MODEL_MAX_OUTPUT_TOKENS {
+            return Err("模型输出上限无效".to_string());
+        }
+    }
     let desired_max = target.max_context_tokens.map(|v| v.to_string());
+    let desired_output = target.max_output_tokens.map(|v| v.to_string());
 
     let original = fs::read(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -986,6 +1013,12 @@ pub fn plan_apply(path: &Path, target: &ApplyTarget) -> Result<WritePlan, String
         if let Some(tokens) = &desired_max {
             pairs.push(member_pair(MAX_CONTEXT_TOKENS_KEY, tokens));
         }
+        if let Some(tokens) = &desired_output {
+            pairs.push(member_pair(MAX_OUTPUT_TOKENS_KEY, tokens));
+        }
+        for slot in &OPTIONAL_MODEL_SLOTS[..PROACTIVE_MODEL_SLOT_COUNT] {
+            pairs.push(member_pair(slot, model));
+        }
         let env_member_text = format!("{}:{{{}}}", json_quote("env"), pairs.join(","));
         let edit = insert_members_edit(&doc.root, &[env_member_text])?;
         let replacement = apply_edits(&original, vec![edit])?;
@@ -1013,7 +1046,27 @@ pub fn plan_apply(path: &Path, target: &ApplyTarget) -> Result<WritePlan, String
                 after: Some(tokens.clone()),
             });
         }
-        return Ok(WritePlan { path: path.to_path_buf(), original, replacement, changes });
+        if let Some(tokens) = &desired_output {
+            changes.push(FieldChange {
+                env_key: MAX_OUTPUT_TOKENS_KEY.to_string(),
+                before: None,
+                after: Some(tokens.clone()),
+            });
+        }
+        for slot in &OPTIONAL_MODEL_SLOTS[..PROACTIVE_MODEL_SLOT_COUNT] {
+            changes.push(FieldChange {
+                env_key: (*slot).to_string(),
+                before: None,
+                after: Some(model.to_string()),
+            });
+        }
+        return Ok(WritePlan {
+            path: path.to_path_buf(),
+            original,
+            replacement,
+            changes,
+            tombstones: Vec::new(),
+        });
     }
 
     let env_node = env_object_node(&doc)
@@ -1033,13 +1086,13 @@ pub fn plan_apply(path: &Path, target: &ApplyTarget) -> Result<WritePlan, String
     let before_other = get_initial(target.auth.other_env_key());
     let before_model = get_initial(PRIMARY_MODEL_KEY);
     let before_max = get_initial(MAX_CONTEXT_TOKENS_KEY);
+    let before_output = get_initial(MAX_OUTPUT_TOKENS_KEY);
     let remove_owned_max = desired_max.is_none()
         && before_max.is_some()
         && target.remove_owned_context_value.as_deref() == before_max.as_deref();
-    let slot_before: Vec<(&str, String)> = OPTIONAL_MODEL_SLOTS
-        .iter()
-        .filter_map(|slot| get_initial(slot).map(|v| (*slot, v)))
-        .collect();
+    let remove_owned_output = desired_output.is_none()
+        && before_output.is_some()
+        && target.remove_owned_output_value.as_deref() == before_output.as_deref();
 
     let mut set_values: Vec<(&str, String)> = vec![
         (BASE_URL_KEY, base_url.clone()),
@@ -1049,8 +1102,13 @@ pub fn plan_apply(path: &Path, target: &ApplyTarget) -> Result<WritePlan, String
     if let Some(tokens) = &desired_max {
         set_values.push((MAX_CONTEXT_TOKENS_KEY, tokens.clone()));
     }
-    for slot in OPTIONAL_MODEL_SLOTS.iter() {
-        if find_member(env_members, slot).is_some() {
+    if let Some(tokens) = &desired_output {
+        set_values.push((MAX_OUTPUT_TOKENS_KEY, tokens.clone()));
+    }
+    for (index, slot) in OPTIONAL_MODEL_SLOTS.iter().enumerate() {
+        // Opus/Sonnet/Haiku/subagent/Fable are always created or pointed at the selected model.
+        // The deprecated small/fast key is only kept in sync if the user already has it.
+        if index < PROACTIVE_MODEL_SLOT_COUNT || find_member(env_members, slot).is_some() {
             set_values.push((*slot, model.to_string()));
         }
     }
@@ -1099,13 +1157,34 @@ pub fn plan_apply(path: &Path, target: &ApplyTarget) -> Result<WritePlan, String
             after: None,
         });
     }
-    for (slot, before) in &slot_before {
-        if before.as_str() != model {
+    if let Some(tokens) = &desired_output {
+        if before_output.as_deref() != Some(tokens.as_str()) {
             changes.push(FieldChange {
-                env_key: (*slot).to_string(),
-                before: Some(before.clone()),
-                after: Some(model.to_string()),
+                env_key: MAX_OUTPUT_TOKENS_KEY.to_string(),
+                before: before_output.clone(),
+                after: Some(tokens.clone()),
             });
+        }
+    } else if remove_owned_output {
+        changes.push(FieldChange {
+            env_key: MAX_OUTPUT_TOKENS_KEY.to_string(),
+            before: before_output.clone(),
+            after: None,
+        });
+    }
+    for (index, slot) in OPTIONAL_MODEL_SLOTS.iter().enumerate() {
+        match get_initial(slot) {
+            Some(before) if before != model => changes.push(FieldChange {
+                env_key: (*slot).to_string(),
+                before: Some(before),
+                after: Some(model.to_string()),
+            }),
+            None if index < PROACTIVE_MODEL_SLOT_COUNT => changes.push(FieldChange {
+                env_key: (*slot).to_string(),
+                before: None,
+                after: Some(model.to_string()),
+            }),
+            _ => {}
         }
     }
 
@@ -1115,8 +1194,10 @@ pub fn plan_apply(path: &Path, target: &ApplyTarget) -> Result<WritePlan, String
             original: original.clone(),
             replacement: original,
             changes,
+            tombstones: Vec::new(),
         });
     }
+    let mut tombstones: Vec<String> = Vec::new();
 
     let mut state = original.clone();
 
@@ -1141,7 +1222,8 @@ pub fn plan_apply(path: &Path, target: &ApplyTarget) -> Result<WritePlan, String
         state = apply_edits(&state, edits)?;
     }
 
-    // 阶段 2：删除另一认证键。
+    // 阶段 2：删除另一认证键；运行中的会话先写 "" 墓碑。
+    let other_auth = target.auth.other_env_key();
     {
         let doc2 = parse_settings_document(&state)?;
         let env2 = env_object_node(&doc2)
@@ -1149,24 +1231,54 @@ pub fn plan_apply(path: &Path, target: &ApplyTarget) -> Result<WritePlan, String
         let members2 = env2
             .as_object()
             .ok_or_else(|| "配置文件结构错误：env 必须是 JSON 对象".to_string())?;
-        if let Some(idx) = members2
-            .iter()
-            .position(|m| m.key == target.auth.other_env_key())
-        {
-            let edit = delete_member_edit(members2, idx)?;
-            state = apply_edits(&state, vec![edit])?;
+        if let Some(idx) = members2.iter().position(|m| m.key == other_auth) {
+            let member = &members2[idx];
+            if tombstone_mode && is_hot_unset_key(other_auth) {
+                tombstones.push(other_auth.to_string());
+                if member.value.as_str() != Some("") {
+                    let edit = Edit {
+                        start: member.value.start,
+                        end: member.value.end,
+                        bytes: b"\"\"".to_vec(),
+                    };
+                    state = apply_edits(&state, vec![edit])?;
+                }
+            } else {
+                let edit = delete_member_edit(members2, idx)?;
+                state = apply_edits(&state, vec![edit])?;
+            }
         }
     }
 
-    // 阶段 2b：新模型没有已核实的窗口时，只清除本工具上次写下的过期值。
+    // 阶段 2b：新模型没有已核实的上限时，只清除本工具上次写下的过期值。
+    let mut owned_stale: Vec<&str> = Vec::new();
     if remove_owned_max {
+        owned_stale.push(MAX_CONTEXT_TOKENS_KEY);
+    }
+    if remove_owned_output {
+        owned_stale.push(MAX_OUTPUT_TOKENS_KEY);
+    }
+    for key in owned_stale {
         let doc2 = parse_settings_document(&state)?;
         let members2 = env_object_node(&doc2)
             .and_then(|n| n.as_object())
             .ok_or_else(|| "配置文件结构错误：env 必须是 JSON 对象".to_string())?;
-        if let Some(idx) = members2.iter().position(|m| m.key == MAX_CONTEXT_TOKENS_KEY) {
-            let edit = delete_member_edit(members2, idx)?;
-            state = apply_edits(&state, vec![edit])?;
+        if let Some(idx) = members2.iter().position(|m| m.key == key) {
+            let member = &members2[idx];
+            if tombstone_mode && is_hot_unset_key(key) {
+                tombstones.push(key.to_string());
+                if member.value.as_str() != Some("") {
+                    let edit = Edit {
+                        start: member.value.start,
+                        end: member.value.end,
+                        bytes: b"\"\"".to_vec(),
+                    };
+                    state = apply_edits(&state, vec![edit])?;
+                }
+            } else {
+                let edit = delete_member_edit(members2, idx)?;
+                state = apply_edits(&state, vec![edit])?;
+            }
         }
     }
 
@@ -1195,7 +1307,13 @@ pub fn plan_apply(path: &Path, target: &ApplyTarget) -> Result<WritePlan, String
         .map_err(|e| format!("内部错误：修改后的配置无法解析（{}）", e))?;
     validate_structure(&check)?;
 
-    Ok(WritePlan { path: path.to_path_buf(), original, replacement: state, changes })
+    Ok(WritePlan {
+        path: path.to_path_buf(),
+        original,
+        replacement: state,
+        changes,
+        tombstones,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1568,7 +1686,28 @@ fn read_for_rollback(path: &Path) -> Result<Vec<u8>, String> {
     })
 }
 
+/// Whether a live env value matches one side of a switch record. A hot key whose recorded
+/// value is `None` may still be an empty-string tombstone awaiting its conditional sweep.
+fn value_matches_record(key: &str, current: Option<&str>, expected: Option<&str>) -> bool {
+    current == expected
+        || (expected.is_none() && current == Some("") && is_hot_unset_key(key))
+}
+
 pub fn plan_rollback(path: &Path, record: &SwitchRecord) -> Result<WritePlan, String> {
+    plan_rollback_inner(path, record, false)
+}
+
+/// Rollback while Claude Code is running: newly added hot keys are tombstoned (`""`) rather
+/// than deleted so the live process sees the unset. The caller owns the delayed sweep.
+pub fn plan_rollback_with_tombstones(path: &Path, record: &SwitchRecord) -> Result<WritePlan, String> {
+    plan_rollback_inner(path, record, true)
+}
+
+fn plan_rollback_inner(
+    path: &Path,
+    record: &SwitchRecord,
+    tombstone_mode: bool,
+) -> Result<WritePlan, String> {
     if record.changes.is_empty() {
         return Err("切换记录为空，无法撤销".to_string());
     }
@@ -1608,12 +1747,13 @@ pub fn plan_rollback(path: &Path, record: &SwitchRecord) -> Result<WritePlan, St
                 },
             },
         };
-        if cur.as_deref() != change.after.as_deref() {
+        if !value_matches_record(&change.env_key, cur.as_deref(), change.after.as_deref()) {
             return Err(conflict_error(&change.env_key));
         }
     }
 
     let mut state = original.clone();
+    let mut tombstones: Vec<String> = Vec::new();
 
     for change in &record.changes {
         match &change.before {
@@ -1650,8 +1790,21 @@ pub fn plan_rollback(path: &Path, record: &SwitchRecord) -> Result<WritePlan, St
                         .as_object()
                         .ok_or_else(|| conflict_error(&change.env_key))?;
                     if let Some(idx) = members.iter().position(|m| m.key == change.env_key) {
-                        let edit = delete_member_edit(members, idx)?;
-                        state = apply_edits(&state, vec![edit])?;
+                        let member = &members[idx];
+                        if tombstone_mode && is_hot_unset_key(&change.env_key) {
+                            tombstones.push(change.env_key.clone());
+                            if member.value.as_str() != Some("") {
+                                let edit = Edit {
+                                    start: member.value.start,
+                                    end: member.value.end,
+                                    bytes: b"\"\"".to_vec(),
+                                };
+                                state = apply_edits(&state, vec![edit])?;
+                            }
+                        } else {
+                            let edit = delete_member_edit(members, idx)?;
+                            state = apply_edits(&state, vec![edit])?;
+                        }
                     }
                 }
             }
@@ -1667,6 +1820,7 @@ pub fn plan_rollback(path: &Path, record: &SwitchRecord) -> Result<WritePlan, St
         original,
         replacement: state,
         changes: record.changes.clone(),
+        tombstones,
     })
 }
 
@@ -1709,10 +1863,10 @@ pub fn locate_record(path: &Path, changes: &[FieldChange]) -> Result<ChangePosit
                 ),
             },
         };
-        if cur.as_deref() != change.after.as_deref() {
+        if !value_matches_record(&change.env_key, cur.as_deref(), change.after.as_deref()) {
             all_after = false;
         }
-        if cur.as_deref() != change.before.as_deref() {
+        if !value_matches_record(&change.env_key, cur.as_deref(), change.before.as_deref()) {
             all_before = false;
         }
     }
@@ -1782,6 +1936,87 @@ pub fn apply_plan(plan: &WritePlan) -> Result<(), String> {
         return Ok(());
     }
     apply_replacement(&plan.path, &plan.original, &plan.replacement)
+}
+
+/// Of `keys`, report which hot env keys currently hold exactly the empty-string placeholder.
+/// Used by crash recovery to decide which deletions still need a persisted grace period.
+pub fn empty_hot_env_keys(path: &Path, keys: &[String]) -> Result<Vec<String>, String> {
+    let bytes = fs::read(path).map_err(|err| format!("读取 Claude 配置文件失败：{err}"))?;
+    let doc = parse_settings_document(&bytes)?;
+    validate_structure(&doc)?;
+    let Some(env) = env_object_node(&doc) else {
+        return Ok(Vec::new());
+    };
+    let members = env
+        .as_object()
+        .ok_or_else(|| "配置文件结构错误：env 必须是 JSON 对象".to_string())?;
+    Ok(keys
+        .iter()
+        .filter(|key| {
+            is_hot_unset_key(key)
+                && find_member(members, key).and_then(|m| m.value.as_str()) == Some("")
+        })
+        .cloned()
+        .collect())
+}
+
+/// Remove only those tombstoned env keys whose live value is still exactly `""`. Keys already
+/// absent or changed to any real value (including non-strings) are left untouched. Returns the
+/// keys that no longer need tracking (removed now or overwritten by someone else). A CAS/IO
+/// failure returns Err and leaves the whole list persisted for a later retry.
+pub fn finish_tombstones(path: &Path, keys: &[String]) -> Result<Vec<String>, String> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    for key in keys {
+        if !is_hot_unset_key(key) {
+            return Err("内部错误：墓碑字段不在允许清理的范围内".to_string());
+        }
+    }
+    let original = fs::read(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!("清理环境变量占位失败：未找到 Claude 配置文件（{}）", path.display())
+        } else {
+            format!("清理环境变量占位失败：{}", err)
+        }
+    })?;
+    let initial = parse_settings_document(&original)?;
+    validate_structure(&initial)?;
+    if env_object_node(&initial).is_none() {
+        return Ok(keys.to_vec());
+    }
+    let mut state = original.clone();
+    let mut completed: Vec<String> = Vec::new();
+    for key in keys {
+        let doc = parse_settings_document(&state)?;
+        validate_structure(&doc)?;
+        let Some(env) = env_object_node(&doc) else {
+            completed.push(key.clone());
+            continue;
+        };
+        let members = env
+            .as_object()
+            .ok_or_else(|| "配置文件结构错误：env 必须是 JSON 对象".to_string())?;
+        let Some(idx) = members.iter().position(|m| m.key == *key) else {
+            completed.push(key.clone());
+            continue;
+        };
+        if members[idx].value.as_str() != Some("") {
+            // The user (or another tool) wrote a real value during the grace period.
+            completed.push(key.clone());
+            continue;
+        }
+        let edit = delete_member_edit(members, idx)?;
+        state = apply_edits(&state, vec![edit])?;
+        completed.push(key.clone());
+    }
+    let check = parse_settings_document(&state)
+        .map_err(|e| format!("内部错误：墓碑清理后的配置无法解析（{}）", e))?;
+    validate_structure(&check)?;
+    if state != original {
+        apply_replacement(path, &original, &state)?;
+    }
+    Ok(completed)
 }
 
 /// Atomically replace a settings file only if it still matches the bytes a plan was built
@@ -2173,6 +2408,8 @@ mod tests {
             model: "claude-new-model".to_string(),
             max_context_tokens: None,
             remove_owned_context_value: None,
+            max_output_tokens: None,
+            remove_owned_output_value: None,
         }
     }
 
@@ -2246,19 +2483,18 @@ mod tests {
             vec![
                 ModelField { key: "ANTHROPIC_DEFAULT_SONNET_MODEL".into(), value: "claude-sonnet-4-5".into() },
                 ModelField { key: "CLAUDE_CODE_SUBAGENT_MODEL".into(), value: "claude-haiku-4-5".into() },
+                ModelField { key: "ANTHROPIC_SMALL_FAST_MODEL".into(), value: "claude-haiku-4-5".into() },
             ]
         );
-        assert_eq!(
-            d.other_env_model_keys,
-            vec![ModelField { key: "ANTHROPIC_SMALL_FAST_MODEL".into(), value: "claude-haiku-4-5".into() }]
-        );
+        // Legacy small/fast is now a recognized (conditionally synchronized) slot, not an unknown key.
+        assert!(d.other_env_model_keys.is_empty());
 
         assert!(r.checks.iter().any(|c| c.level == CheckLevel::Ok && c.title.contains("解析")));
         assert!(has_phrase(&r.checks, "ANTHROPIC_BASE_URL 有效"));
         assert!(has_phrase(&r.checks, "ANTHROPIC_AUTH_TOKEN"));
         assert!(has_phrase(&r.checks, "顶层 model"));
         assert!(has_phrase(&r.checks, "ANTHROPIC_SMALL_FAST_MODEL"));
-        assert!(has_phrase(&r.checks, "沿用现有映射"));
+        assert!(has_phrase(&r.checks, "统一为所选主模型"));
         let text = all_check_text(&r.checks);
         assert!(!text.contains("sk-test-auth-token-0001"), "checks 不得含明文 Key");
         assert!(text.contains(&mask_key("sk-test-auth-token-0001")));
@@ -2420,7 +2656,13 @@ mod tests {
             .replace("\"sk-old-token-0001\"", "\"new-token-xyz-789\"")
             .replace("\"claude-old-model\"", "\"claude-new-model\"")
             .replace("\"claude-old-sonnet\"", "\"claude-new-model\"")
-            .replace("\"claude-old-subagent\"", "\"claude-new-model\"");
+            .replace("\"claude-old-subagent\"", "\"claude-new-model\"")
+            // Missing proactive aliases are appended to the end of env; the pre-existing NUM
+            // token, whitespace, CRLF and BOM are otherwise untouched.
+            .replace(
+                "\"NUM\": 1.2300e+05\r\n",
+                "\"NUM\": 1.2300e+05,\"ANTHROPIC_DEFAULT_OPUS_MODEL\":\"claude-new-model\",\"ANTHROPIC_DEFAULT_HAIKU_MODEL\":\"claude-new-model\",\"ANTHROPIC_DEFAULT_FABLE_MODEL\":\"claude-new-model\"\r\n",
+            );
         assert_eq!(plan.replacement, exp.as_bytes());
 
         assert_eq!(
@@ -2429,8 +2671,11 @@ mod tests {
                 ("ANTHROPIC_BASE_URL".into(), Some("https://old.example.com/v1/".into()), Some("https://new.example.com/api".into())),
                 ("ANTHROPIC_AUTH_TOKEN".into(), Some("sk-old-token-0001".into()), Some("new-token-xyz-789".into())),
                 ("ANTHROPIC_MODEL".into(), Some("claude-old-model".into()), Some("claude-new-model".into())),
+                ("ANTHROPIC_DEFAULT_OPUS_MODEL".into(), None, Some("claude-new-model".into())),
                 ("ANTHROPIC_DEFAULT_SONNET_MODEL".into(), Some("claude-old-sonnet".into()), Some("claude-new-model".into())),
+                ("ANTHROPIC_DEFAULT_HAIKU_MODEL".into(), None, Some("claude-new-model".into())),
                 ("CLAUDE_CODE_SUBAGENT_MODEL".into(), Some("claude-old-subagent".into()), Some("claude-new-model".into())),
+                ("ANTHROPIC_DEFAULT_FABLE_MODEL".into(), None, Some("claude-new-model".into())),
             ]
         );
 
@@ -2444,8 +2689,10 @@ mod tests {
         assert_eq!(d.auth_token.as_deref(), Some("new-token-xyz-789"));
         assert_eq!(d.primary_model.as_deref(), Some("claude-new-model"));
         assert_eq!(d.top_level_model.as_deref(), Some("top-level-model"));
-        assert_eq!(d.slot_models.len(), 2);
+        // Five proactive slots are present; the deprecated small/fast key was never invented.
+        assert_eq!(d.slot_models.len(), 5);
         assert!(d.slot_models.iter().all(|m| m.value == "claude-new-model"));
+        assert!(d.slot_models.iter().all(|m| m.key != "ANTHROPIC_SMALL_FAST_MODEL"));
         assert_eq!(d.other_env_model_keys.len(), 0);
     }
 
@@ -2464,10 +2711,24 @@ mod tests {
                 model: "same-model".into(),
                 max_context_tokens: None,
                 remove_owned_context_value: None,
+                max_output_tokens: None,
+                remove_owned_output_value: None,
             };
             let plan = plan_apply(&path, &target).unwrap();
             let keys: Vec<&str> = plan.changes.iter().map(|c| c.env_key.as_str()).collect();
-            assert_eq!(keys, vec!["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"], "{name}");
+            assert_eq!(
+                keys,
+                vec![
+                    "ANTHROPIC_API_KEY",
+                    "ANTHROPIC_AUTH_TOKEN",
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                    "CLAUDE_CODE_SUBAGENT_MODEL",
+                    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+                ],
+                "{name}"
+            );
             assert_eq!(plan.changes[0].before.as_deref(), Some("old-api-key"));
             assert_eq!(plan.changes[0].after.as_deref(), Some("new-api-key"));
             assert_eq!(plan.changes[1].before.as_deref(), Some("old-bearer-token"));
@@ -2491,7 +2752,7 @@ mod tests {
             let dir = TestDir::new("insert");
             let path = dir.write(body.as_bytes());
             let plan = plan_apply(&path, &bearer_target()).unwrap();
-            assert_eq!(plan.changes.len(), 3);
+            assert_eq!(plan.changes.len(), 8);
             assert_eq!(plan.changes[0].env_key, "ANTHROPIC_BASE_URL");
             assert_eq!(plan.changes[1].env_key, "ANTHROPIC_AUTH_TOKEN");
             assert_eq!(plan.changes[2].env_key, "ANTHROPIC_MODEL");
@@ -2501,7 +2762,11 @@ mod tests {
             assert_eq!(v["env"]["ANTHROPIC_BASE_URL"], "https://new.example.com/api");
             assert_eq!(v["env"]["ANTHROPIC_AUTH_TOKEN"], "new-token-xyz-789");
             assert_eq!(v["env"]["ANTHROPIC_MODEL"], "claude-new-model");
-            assert_eq!(v["env"].as_object().unwrap().len(), 3);
+            for slot in ["ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL"] {
+                assert_eq!(v["env"][slot], "claude-new-model", "{slot}");
+            }
+            assert!(v["env"].get("ANTHROPIC_SMALL_FAST_MODEL").is_none());
+            assert_eq!(v["env"].as_object().unwrap().len(), 8);
 
             apply_plan(&plan).unwrap();
             let r = inspect_settings(&path);
@@ -2512,29 +2777,33 @@ mod tests {
     }
 
     #[test]
-    fn plan_apply_only_touches_existing_optional_slots() {
+    fn plan_apply_populates_proactive_slots_without_creating_legacy_slot() {
         let dir = TestDir::new("slots");
         let body = r#"{"env":{"ANTHROPIC_BASE_URL":"https://x.example.com","ANTHROPIC_AUTH_TOKEN":"t-old-1234567890","ANTHROPIC_MODEL":"m-old","ANTHROPIC_DEFAULT_OPUS_MODEL":"o-old","ANTHROPIC_DEFAULT_HAIKU_MODEL":"h-old"}}"#;
         let path = dir.write(body.as_bytes());
         let plan = plan_apply(&path, &bearer_target()).unwrap();
         let after_str = String::from_utf8(plan.replacement.clone()).unwrap();
-        assert!(!after_str.contains("ANTHROPIC_DEFAULT_SONNET_MODEL"));
-        assert!(!after_str.contains("CLAUDE_CODE_SUBAGENT_MODEL"));
+        for slot in ["ANTHROPIC_DEFAULT_SONNET_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL"] {
+            assert!(after_str.contains(slot), "{slot}");
+        }
+        assert!(!after_str.contains("ANTHROPIC_SMALL_FAST_MODEL"));
         let keys: Vec<&str> = plan.changes.iter().map(|c| c.env_key.as_str()).collect();
-        assert!(keys.contains(&"ANTHROPIC_DEFAULT_OPUS_MODEL"));
-        assert!(keys.contains(&"ANTHROPIC_DEFAULT_HAIKU_MODEL"));
-        assert!(!keys.contains(&"ANTHROPIC_DEFAULT_SONNET_MODEL"));
+        for slot in ["ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL"] {
+            assert!(keys.contains(&slot), "{slot}");
+        }
+        assert!(!keys.contains(&"ANTHROPIC_SMALL_FAST_MODEL"));
         apply_plan(&plan).unwrap();
         let v: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(v["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "claude-new-model");
-        assert_eq!(v["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "claude-new-model");
-        assert!(v["env"].get("ANTHROPIC_DEFAULT_SONNET_MODEL").is_none());
+        for slot in ["ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL"] {
+            assert_eq!(v["env"][slot], "claude-new-model", "{slot}");
+        }
+        assert!(v["env"].get("ANTHROPIC_SMALL_FAST_MODEL").is_none());
     }
 
     #[test]
     fn plan_apply_noop_does_not_write() {
         let dir = TestDir::new("noop");
-        let original = r#"{"env":{"ANTHROPIC_BASE_URL":"https://new.example.com/api","ANTHROPIC_AUTH_TOKEN":"new-token-xyz-789","ANTHROPIC_MODEL":"claude-new-model"}}"#;
+        let original = r#"{"env":{"ANTHROPIC_BASE_URL":"https://new.example.com/api","ANTHROPIC_AUTH_TOKEN":"new-token-xyz-789","ANTHROPIC_MODEL":"claude-new-model","ANTHROPIC_DEFAULT_OPUS_MODEL":"claude-new-model","ANTHROPIC_DEFAULT_SONNET_MODEL":"claude-new-model","ANTHROPIC_DEFAULT_HAIKU_MODEL":"claude-new-model","CLAUDE_CODE_SUBAGENT_MODEL":"claude-new-model","ANTHROPIC_DEFAULT_FABLE_MODEL":"claude-new-model"}}"#;
         let path = dir.write(original.as_bytes());
         let plan = plan_apply(&path, &bearer_target()).unwrap();
         assert!(plan.is_noop());
@@ -2646,6 +2915,8 @@ mod tests {
             model: special_model.into(),
             max_context_tokens: None,
             remove_owned_context_value: None,
+            max_output_tokens: None,
+            remove_owned_output_value: None,
         };
         let plan = plan_apply(&path, &target).unwrap();
         let s = std::str::from_utf8(&plan.replacement).unwrap();
@@ -2758,7 +3029,7 @@ mod tests {
         // 换 auth 删除的旧键在 rollback 时要写回原值。
         let path3 = dir.path.join("auth.json");
         fs::write(&path3, r#"{"env":{"ANTHROPIC_BASE_URL":"https://same.example.com","ANTHROPIC_AUTH_TOKEN":"old-bearer-token","ANTHROPIC_MODEL":"same-model"}}"#).unwrap();
-        let target = ApplyTarget { base_url: "https://same.example.com".into(), auth: AuthMode::ApiKey, api_key: "new-api-key".into(), model: "same-model".into(), max_context_tokens: None, remove_owned_context_value: None };
+        let target = ApplyTarget { base_url: "https://same.example.com".into(), auth: AuthMode::ApiKey, api_key: "new-api-key".into(), model: "same-model".into(), max_context_tokens: None, remove_owned_context_value: None, max_output_tokens: None, remove_owned_output_value: None };
         let plan3 = plan_apply(&path3, &target).unwrap();
         let rec3 = make_record(plan3.changes.clone());
         apply_plan(&plan3).unwrap();
@@ -2827,6 +3098,171 @@ mod tests {
         let r = inspect_settings(&path);
         assert!(r.error.is_none());
         assert_eq!(r.detected.unwrap().base_url.as_deref(), Some("https://new.example.com/api"));
+    }
+
+    #[test]
+    fn proactive_slots_sync_existing_legacy_small_fast_and_rollback_restores_bytes() {
+        let dir = TestDir::new("legacy-slot");
+        let original = r#"{"env":{"ANTHROPIC_BASE_URL":"https://old.example.com","ANTHROPIC_AUTH_TOKEN":"old-token-not-real","ANTHROPIC_MODEL":"old-model","ANTHROPIC_SMALL_FAST_MODEL":"old-haiku"}}
+"#;
+        let path = dir.write(original.as_bytes());
+        let plan = plan_apply(&path, &bearer_target()).unwrap();
+        let map: std::collections::HashMap<&str, &FieldChange> =
+            plan.changes.iter().map(|c| (c.env_key.as_str(), c)).collect();
+        for slot in &OPTIONAL_MODEL_SLOTS[..PROACTIVE_MODEL_SLOT_COUNT] {
+            assert_eq!(map[slot].after.as_deref(), Some("claude-new-model"), "{slot}");
+        }
+        assert_eq!(map["ANTHROPIC_SMALL_FAST_MODEL"].before.as_deref(), Some("old-haiku"));
+        assert_eq!(map["ANTHROPIC_SMALL_FAST_MODEL"].after.as_deref(), Some("claude-new-model"));
+        let record = make_record(plan.changes.clone());
+        apply_plan(&plan).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(v["env"]["ANTHROPIC_SMALL_FAST_MODEL"], "claude-new-model");
+        for slot in &OPTIONAL_MODEL_SLOTS[..PROACTIVE_MODEL_SLOT_COUNT] {
+            assert_eq!(v["env"][slot], "claude-new-model", "{slot}");
+        }
+        let rb = plan_rollback(&path, &record).unwrap();
+        assert!(rb.tombstones.is_empty(), "offline rollback deletes directly");
+        apply_plan(&rb).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+    }
+
+    #[test]
+    fn output_limit_is_injected_with_ownership_and_manual_value_preserved() {
+        let dir = TestDir::new("output-limit");
+        let original = r#"{"env":{"ANTHROPIC_BASE_URL":"https://new.example.com/api","ANTHROPIC_AUTH_TOKEN":"new-token-xyz-789","ANTHROPIC_MODEL":"claude-new-model","ANTHROPIC_DEFAULT_OPUS_MODEL":"claude-new-model","ANTHROPIC_DEFAULT_SONNET_MODEL":"claude-new-model","ANTHROPIC_DEFAULT_HAIKU_MODEL":"claude-new-model","CLAUDE_CODE_SUBAGENT_MODEL":"claude-new-model","ANTHROPIC_DEFAULT_FABLE_MODEL":"claude-new-model","CLAUDE_CODE_MAX_OUTPUT_TOKENS":"64000"}}"#;
+        let path = dir.write(original.as_bytes());
+        // A user's own output setting is overwritten when verified metadata exists, but kept in
+        // the record and restored by undo.
+        let mut target = bearer_target();
+        target.max_output_tokens = Some(128_000);
+        let plan = plan_apply(&path, &target).unwrap();
+        let output_change = plan.changes.iter().find(|c| c.env_key == MAX_OUTPUT_TOKENS_KEY).unwrap();
+        assert_eq!(output_change.before.as_deref(), Some("64000"));
+        assert_eq!(output_change.after.as_deref(), Some("128000"));
+        assert_eq!(plan.changes.len(), 1);
+        let record = make_record(plan.changes.clone());
+        apply_plan(&plan).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(v["env"][MAX_OUTPUT_TOKENS_KEY], "128000");
+        let rb = plan_rollback(&path, &record).unwrap();
+        apply_plan(&rb).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+
+        // No verified metadata for the next model: a stale value ClaudeSwitch wrote is removed
+        // only when it still equals the owned value. A manual edit survives untouched.
+        let mut no_metadata = bearer_target();
+        no_metadata.remove_owned_output_value = Some("128000".into());
+        let tomb = plan_apply_with_tombstones(&path, &no_metadata).unwrap();
+        assert!(tomb.is_noop(), "path currently holds manual 64000, which is not owned");
+        assert!(tomb.tombstones.is_empty());
+        fs::write(&path, original.replace("\"64000\"", "\"128000\"").as_bytes()).unwrap();
+        let stale = plan_apply_with_tombstones(&path, &no_metadata).unwrap();
+        assert_eq!(stale.tombstones, vec![MAX_OUTPUT_TOKENS_KEY.to_string()]);
+        assert!(stale.changes.iter().any(|c| c.env_key == MAX_OUTPUT_TOKENS_KEY && c.after.is_none()));
+        let bytes = String::from_utf8(stale.replacement.clone()).unwrap();
+        assert!(bytes.contains(r#""CLAUDE_CODE_MAX_OUTPUT_TOKENS":"""#), "{bytes}");
+
+        for invalid in [0, 1023, 128_001, 393_216, 100_000_001] {
+            let mut bad = bearer_target();
+            bad.max_output_tokens = Some(invalid);
+            assert!(plan_apply(&path, &bad).is_err(), "{invalid}");
+        }
+        let mut floor = bearer_target();
+        floor.max_output_tokens = Some(1024);
+        assert!(plan_apply_with_tombstones(&path, &floor).is_ok());
+    }
+
+    #[test]
+    fn running_session_tombstones_apply_then_conditional_sweep_preserves_user_edits() {
+        let dir = TestDir::new("tombstone-apply");
+        let original = r#"{"env":{"ANTHROPIC_BASE_URL":"https://new.example.com/api","ANTHROPIC_AUTH_TOKEN":"old-bearer","ANTHROPIC_API_KEY":"old-api","ANTHROPIC_MODEL":"claude-new-model","CLAUDE_CODE_MAX_CONTEXT_TOKENS":"200000","CLAUDE_CODE_MAX_OUTPUT_TOKENS":"32000","KEEP":"yes"},"theme":"dark"}"#;
+        let path = dir.write(original.as_bytes());
+        let mut target = bearer_target();
+        target.auth = AuthMode::ApiKey;
+        target.api_key = "new-api-key".into();
+        target.remove_owned_context_value = Some("200000".into());
+        target.remove_owned_output_value = Some("32000".into());
+        let plan = plan_apply_with_tombstones(&path, &target).unwrap();
+        assert_eq!(
+            plan.tombstones,
+            vec![AUTH_TOKEN_KEY.to_string(), MAX_CONTEXT_TOKENS_KEY.to_string(), MAX_OUTPUT_TOKENS_KEY.to_string()]
+        );
+        for key in &plan.tombstones {
+            let change = plan.changes.iter().find(|c| c.env_key == *key).unwrap();
+            assert!(change.after.is_none() && change.before.is_some(), "{key}");
+        }
+        let record = make_record(plan.changes.clone());
+        apply_plan(&plan).unwrap();
+        let interim: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for key in &plan.tombstones {
+            assert!(interim["env"].get(key).is_some(), "{key} must still be present as placeholder");
+            assert_eq!(interim["env"][key], "", "{key}");
+        }
+        assert_eq!(interim["env"]["ANTHROPIC_API_KEY"], "new-api-key");
+        assert_eq!(interim["env"]["KEEP"], "yes");
+        assert_eq!(interim["theme"], "dark");
+        assert_eq!(interim["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"], "claude-new-model");
+        // An interim file full of placeholders is recognized as the completed apply, not Mixed.
+        assert_eq!(locate_record(&path, &record.changes).unwrap(), ChangePosition::After);
+        assert_eq!(empty_hot_env_keys(&path, &plan.tombstones).unwrap(), plan.tombstones);
+
+        // During the grace period a user replaces one placeholder with a real value.
+        let mut edited: serde_json::Value = interim.clone();
+        edited["env"][AUTH_TOKEN_KEY] = serde_json::json!("user-written-during-grace");
+        fs::write(&path, serde_json::to_vec(&edited).unwrap()).unwrap();
+        let completed = finish_tombstones(&path, &plan.tombstones).unwrap();
+        assert_eq!(completed.len(), 3);
+        let after: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(after["env"][AUTH_TOKEN_KEY], "user-written-during-grace");
+        assert!(after["env"].get(MAX_CONTEXT_TOKENS_KEY).is_none());
+        assert!(after["env"].get(MAX_OUTPUT_TOKENS_KEY).is_none());
+        assert_eq!(after["env"]["ANTHROPIC_API_KEY"], "new-api-key");
+        assert_eq!(after["env"]["KEEP"], "yes");
+        assert_eq!(after["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "claude-new-model");
+        // Re-running is idempotent and never touches the remaining real values.
+        let before_repeat = fs::read(&path).unwrap();
+        assert_eq!(finish_tombstones(&path, &plan.tombstones).unwrap().len(), 3);
+        assert_eq!(fs::read(&path).unwrap(), before_repeat);
+        // The overwritten auth key now conflicts with undo: nothing is silently deleted.
+        assert!(plan_rollback(&path, &record).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before_repeat);
+    }
+
+    #[test]
+    fn running_session_tombstones_rollback_restores_old_auth_and_sweeps_new_keys() {
+        let dir = TestDir::new("tombstone-undo");
+        let original = r#"{"env":{"ANTHROPIC_BASE_URL":"https://new.example.com/api","ANTHROPIC_AUTH_TOKEN":"old-token-not-real","ANTHROPIC_MODEL":"claude-new-model"}}"#;
+        let path = dir.write(original.as_bytes());
+        let mut target = bearer_target();
+        target.auth = AuthMode::ApiKey;
+        target.api_key = "new-api-key".into();
+        let plan = plan_apply_with_tombstones(&path, &target).unwrap();
+        let record = make_record(plan.changes.clone());
+        assert_eq!(plan.tombstones, vec![AUTH_TOKEN_KEY.to_string()]);
+        apply_plan(&plan).unwrap();
+        assert_eq!(locate_record(&path, &record.changes).unwrap(), ChangePosition::After);
+
+        let rb = plan_rollback_with_tombstones(&path, &record).unwrap();
+        let expected: Vec<String> = std::iter::once(API_KEY_KEY.to_string())
+            .chain(OPTIONAL_MODEL_SLOTS[..PROACTIVE_MODEL_SLOT_COUNT].iter().map(|s| s.to_string()))
+            .collect();
+        assert_eq!(rb.tombstones, expected);
+        // Undo itself also wrote/observed placeholders for the keys it introduced, so the
+        // original state is recognized as Before despite `""` still being present.
+        apply_plan(&rb).unwrap();
+        assert_eq!(locate_record(&path, &record.changes).unwrap(), ChangePosition::Before);
+        let interim: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(interim["env"][AUTH_TOKEN_KEY], "old-token-not-real");
+        assert_eq!(interim["env"][API_KEY_KEY], "");
+        for slot in &OPTIONAL_MODEL_SLOTS[..PROACTIVE_MODEL_SLOT_COUNT] {
+            assert_eq!(interim["env"][slot], "", "{slot}");
+        }
+        assert_eq!(finish_tombstones(&path, &rb.tombstones).unwrap(), expected);
+        let cleaned: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let wanted: serde_json::Value = serde_json::from_str(original).unwrap();
+        assert_eq!(cleaned, wanted);
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
     }
 
     // ---- Claude Code API Key 信任预批准 ---------------------------------
