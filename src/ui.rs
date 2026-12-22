@@ -16,6 +16,8 @@
 pub mod icons;
 pub mod motion;
 pub mod paint;
+#[cfg(all(windows, feature = "test-hooks"))]
+pub mod test_hook;
 pub mod theme;
 pub mod tray;
 pub mod view;
@@ -671,6 +673,9 @@ struct UiState {
     /// Set only by the tray's Exit command, an installer's graceful-exit request, or a Windows
     /// session ending. Until then WM_CLOSE hides to the tray instead of destroying the window.
     exit_requested: bool,
+    /// True only in `--test-mode`: disables real registry reads/writes and external
+    /// tool-release network checks as defense in depth.
+    test_mode: bool,
     /// True between an installer/self-upgrade exit request and the moment in-flight safe
     /// writers finish. While set, normal close requests may hide but the real close waits.
     exit_pending: bool,
@@ -1055,10 +1060,43 @@ fn injector_success_notice(changed_count: usize, restoring_all: bool, had_owned:
     }
 }
 
+/// Guard report used only in test mode: never enumerates real processes or spawns the real
+/// `claude agents --json` probe, so sandboxed GUI tests stay deterministic and isolated.
+#[cfg(all(windows, feature = "test-hooks"))]
+fn test_guard_report() -> guard::GuardReport {
+    guard::GuardReport {
+        processes: Vec::new(),
+        scan_complete: false,
+        sessions: Vec::new(),
+        activity: guard::SessionActivity::Unknown,
+        warnings: Vec::new(),
+    }
+}
+
 impl UiState {
     fn new(service: AppService, scale: f32) -> Self {
+        Self::new_with_mode(service, scale, false)
+    }
+
+    #[cfg(all(windows, feature = "test-hooks"))]
+    fn new_test_mode(service: AppService, scale: f32) -> Self {
+        Self::new_with_mode(service, scale, true)
+    }
+
+    fn new_with_mode(service: AppService, scale: f32, test_mode: bool) -> Self {
         let insp = service.inspect_claude();
-        let guard_rep = guard::find_running_claude();
+        let guard_rep = if test_mode {
+            #[cfg(all(windows, feature = "test-hooks"))]
+            {
+                test_guard_report()
+            }
+            #[cfg(not(all(windows, feature = "test-hooks")))]
+            {
+                guard::find_running_claude()
+            }
+        } else {
+            guard::find_running_claude()
+        };
         Self {
             hwnd: null_mut(),
             hinst: null_mut(),
@@ -1129,6 +1167,7 @@ impl UiState {
             minimize_to_tray: true,
             tray: None,
             exit_requested: false,
+            test_mode,
             exit_pending: false,
             update_from_tray: false,
             settings_open: false,
@@ -2645,6 +2684,19 @@ impl UiState {
 
     fn start_tools_release(&mut self, version: String) {
         if self.tools_release.is_some() {
+            return;
+        }
+        // Test mode never contacts the external release channel (no real network from a
+        // sandboxed GUI run); report the same "unknown / network" state locally.
+        if self.test_mode {
+            self.tools_release_result = Some(claude_tools::ReleaseCheckResult {
+                channel: claude_tools::CHANNEL,
+                installed_version: version,
+                latest_version: None,
+                state: claude_tools::ReleaseState::Unknown { reason: claude_tools::ReleaseFailure::Network },
+                http_status: None,
+                elapsed_ms: 0,
+            });
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
@@ -4523,7 +4575,18 @@ impl UiState {
         self.model_scroll =
             clamp_list_scroll(self.model_scroll, models.len(), MODEL_ROW_H, MODEL_LIST_MIN_H);
         self.insp = self.service.inspect_claude();
-        self.guard_rep = guard::find_running_claude();
+        if self.test_mode {
+            #[cfg(all(windows, feature = "test-hooks"))]
+            {
+                self.guard_rep = test_guard_report();
+            }
+            #[cfg(not(all(windows, feature = "test-hooks")))]
+            {
+                self.guard_rep = guard::find_running_claude();
+            }
+        } else {
+            self.guard_rep = guard::find_running_claude();
+        }
     }
 
     fn hero_warning(&self) -> Option<String> {
@@ -5392,6 +5455,10 @@ impl UiState {
 
     /// 从注册表重新读取「系统登录时是否会启动」，返回是否与当前绘制状态不同。
     fn refresh_autostart_state(&mut self) -> bool {
+        // Test mode never reads or writes the real HKCU Run entry.
+        if self.test_mode {
+            return false;
+        }
         // Headless fixtures have no window and no registry access; they set `autostart_on`
         // explicitly. Only a live controller reads the real startup entry back.
         if self.hwnd.is_null() {
@@ -6551,6 +6618,13 @@ impl UiState {
             .last_click
             .map_or(false, |(h, t)| h == hit && now.duration_since(t) < Duration::from_millis(450));
         self.last_click = Some((hit, now));
+        self.dispatch_hit(hit, is_double);
+    }
+
+    /// Dispatch one click without consulting the 450 ms double-click window. Real mouse
+    /// clicks call this from `perform_click` with the computed flag; test-hook semantic
+    /// clicks always pass `false` and never update `last_click`.
+    fn dispatch_hit(&mut self, hit: Hit, is_double: bool) {
         match hit {
             Hit::Refresh => self.on_refresh_clicked(),
             Hit::AddProvider => self.on_add_clicked(),
@@ -10029,6 +10103,16 @@ unsafe extern "system" fn wnd_proc(
     }
     let state = &mut *ptr;
     match msg {
+        #[cfg(all(windows, feature = "test-hooks"))]
+        test_hook::WM_TEST_COMMAND => {
+            test_hook::on_test_command(state, wparam as u64);
+            0
+        }
+        #[cfg(all(windows, feature = "test-hooks"))]
+        test_hook::WM_TEST_SHUTDOWN => {
+            test_hook::on_shutdown_message(state);
+            0
+        }
         WM_ERASEBKGND => 1,
         // 标准窗口：由 DefWindowProc/DWM 处理 WM_NCCALCSIZE、WM_NCHITTEST、非客户区绘制、
         // 系统菜单、拖动、边缘缩放、贴靠与最大化动画。这里只声明最小尺寸并设定最大化范围。
@@ -10342,6 +10426,8 @@ unsafe extern "system" fn wnd_proc(
             }
         }
         WM_DESTROY => {
+            #[cfg(all(windows, feature = "test-hooks"))]
+            test_hook::on_wm_destroy();
             // Remove the notification-area icon while the window handle is still valid.
             state.tray.take();
             unsafe {
@@ -10380,14 +10466,56 @@ unsafe extern "system" fn wnd_proc(
 // 入口
 // ---------------------------------------------------------------------------
 
+/// Startup failure with a stable process exit code (`5` for GUI/service start failures,
+/// `4` for sandbox path validation failures reported by the test-mode launcher).
+pub(crate) struct UiStartupError {
+    pub(crate) code: i32,
+    message: String,
+}
+
+impl UiStartupError {
+    fn new(code: i32, message: impl Into<String>) -> Self {
+        Self { code, message: message.into() }
+    }
+}
+
+#[cfg(all(windows, feature = "test-hooks"))]
+#[allow(dead_code)]
+pub fn run_test_mode(args_rest: &[std::ffi::OsString]) -> i32 {
+    test_hook::run_test_mode(args_rest)
+}
+
+pub(crate) enum UiRunMode {
+    Production,
+    #[cfg(all(windows, feature = "test-hooks"))]
+    Test(test_hook::TestModeConfig),
+}
+
 /// 运行主界面消息循环；关窗后返回。
 pub fn run_ui() -> Result<(), String> {
+    run_ui_with(UiRunMode::Production).map_err(|err| err.message)
+}
+
+fn run_ui_with(mode: UiRunMode) -> Result<(), UiStartupError> {
+    #[cfg(all(windows, feature = "test-hooks"))]
+    let is_test = matches!(mode, UiRunMode::Test(_));
+    #[cfg(not(all(windows, feature = "test-hooks")))]
+    let is_test = false;
     // 启用 Per-Monitor V2 DPI 感知：跨不同缩放的显示器时由 WM_DPICHANGED 重算缩放并重建字体。
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let service = AppService::new_default()
-        .map_err(|e| tf("err.init_service", &[("e", &e.to_string())]))?;
+    let service = match &mode {
+        UiRunMode::Production => AppService::new_default()
+            .map_err(|e| UiStartupError::new(5, tf("err.init_service", &[("e", &e.to_string())])))?,
+        #[cfg(all(windows, feature = "test-hooks"))]
+        UiRunMode::Test(cfg) => AppService::with_paths_and_claude_config(
+            cfg.settings_path(),
+            cfg.vault_path(),
+            cfg.claude_config_path(),
+        )
+        .map_err(|e| UiStartupError::new(5, format!("test service init failed: {e}")))?,
+    };
     // 在任何首帧/窗口标题创建之前加载 prefs.json（缺失/无效回退系统 UI 语言）。
     let _ = i18n::init_language_for_vault(service.vault_path());
     let dpi = unsafe { GetDpiForSystem() };
@@ -10400,6 +10528,13 @@ pub fn run_ui() -> Result<(), String> {
         let _ = icc;
         let hinst = GetModuleHandleW(null());
         let (small_icon, big_icon) = register_window_class(hinst);
+        #[cfg(all(windows, feature = "test-hooks"))]
+        let mut state = if is_test {
+            UiState::new_test_mode(service, scale)
+        } else {
+            UiState::new(service, scale)
+        };
+        #[cfg(not(all(windows, feature = "test-hooks")))]
         let mut state = UiState::new(service, scale);
         let prefs = i18n::UiPrefs::load(&i18n::prefs_path_for_vault(state.service.vault_path()));
         state.mask_keys = prefs.mask_keys;
@@ -10416,7 +10551,8 @@ pub fn run_ui() -> Result<(), String> {
                 state.proxy = config;
             }
             Ok(None) => {
-                let defaults = ProxyConfig::default();
+                let mut defaults = ProxyConfig::default();
+                if is_test { defaults.enabled = false; }
                 state.proxy_port_text = defaults.port.to_string();
                 state.proxy = defaults;
                 if proxy::save_proxy(&proxy_path, &state.proxy).is_err() {
@@ -10425,12 +10561,21 @@ pub fn run_ui() -> Result<(), String> {
                 }
             }
             Err(_) => {
-                let defaults = ProxyConfig::default();
+                let mut defaults = ProxyConfig::default();
+                if is_test { defaults.enabled = false; }
                 state.proxy_port_text = defaults.port.to_string();
                 state.proxy = defaults;
                 state.proxy_test_text = t("settings.proxy.load_failed").to_string();
                 state.proxy_test_tone = Tone::Error;
             }
+        }
+        if is_test {
+            // Always start disabled in test mode and never carry production prefs/tray.
+            state.proxy.enabled = false;
+            state.autostart_on = false;
+            state.minimize_to_tray = false;
+            state.auto_update_check = false;
+            state.test_mode = true;
         }
         state.hinst = hinst;
         let ptr: *mut UiState = Box::into_raw(Box::new(state));
@@ -10474,7 +10619,7 @@ pub fn run_ui() -> Result<(), String> {
         if hwnd.is_null() {
             STATE.store(null_mut(), Ordering::SeqCst);
             drop(Box::from_raw(ptr));
-            return Err(t("err.create_window").to_string());
+            return Err(UiStartupError::new(5, t("err.create_window").to_string()));
         }
         // 显式把 exe 内嵌图标同时设为小图标（任务栏 / Alt+Tab 小组）和大图标，
         // 不只依赖窗口类默认值。图标句柄由类共享，应用退出时随进程回收。
@@ -10486,8 +10631,16 @@ pub fn run_ui() -> Result<(), String> {
         }
         // Only the Run entry written by autostart::enable_current carries this marker. A
         // manual double-click / shell launch has no arguments and always opens normally.
-        let launched_by_autostart = autostart::args_request_autostart(std::env::args_os().skip(1));
+        let launched_by_autostart = if is_test {
+            false
+        } else {
+            autostart::args_request_autostart(std::env::args_os().skip(1))
+        };
         let started_in_tray;
+        #[cfg(all(windows, feature = "test-hooks"))]
+        let mut test_runtime: Option<test_hook::TestRuntime> = None;
+        #[cfg_attr(not(all(windows, feature = "test-hooks")), allow(unused_mut))]
+        let mut runtime_failed = false;
         {
             let state = &mut *ptr;
             state.hwnd = hwnd;
@@ -10497,31 +10650,58 @@ pub fn run_ui() -> Result<(), String> {
             state.client_h = (client.bottom - client.top) as f32 / scale;
             state.create_children();
             state.refresh_all();
-            // Remove leftover staging dirs from an earlier finished upgrade, then proactively
-            // check for an upgrade on every launch unless the user opted out. The request runs
-            // off the UI thread and silent failures never toast; a newer version not skipped
-            // notifies once and stays ready for the second-click install in Settings.
-            claude_switch::upgrade::cleanup_stale_updates();
-            state.begin_update_check(false);
-            // 启动时校准开机自启：已登记则把旧路径改写为当前 exe，并读回真实开关状态。
-            state.init_autostart();
-            state.compute_geometries();
-            // The daily tray exists for every launch, regardless of how it was started or
-            // whether the autostart switches are on. It is the only way back after closing
-            // the window and the only place to exit, so it is never tied to first-frame
-            // visibility. If the shell rejects the icon, the app still opens normally and
-            // WM_CLOSE keeps standard exit semantics because `tray` is None.
-            state.tray = tray::TrayIcon::install(hwnd, hinst, t("app.title"));
-            // Subordinate to the live registry state read above. The window was created
-            // without WS_VISIBLE, so a hidden sign-in start never shows even one frame.
-            // Only stay hidden when the tray icon really exists; otherwise fall back to the
-            // normal visible startup so the app can never become unreachable.
-            started_in_tray = state.tray.is_some()
-                && should_start_in_tray(
-                    launched_by_autostart,
-                    state.minimize_to_tray,
-                    state.autostart_on,
-                );
+            if is_test {
+                #[cfg(all(windows, feature = "test-hooks"))]
+                {
+                    // Hidden sandbox startup: no cleanup of the real upgrade dir, no update
+                    // check, no autostart calibration, no tray icon and no ShowWindow.
+                    state.autostart_on = false;
+                    state.tray = None;
+                    state.minimize_to_tray = false;
+                    state.auto_update_check = false;
+                    state.compute_geometries();
+                    state.sync_children();
+                    if let UiRunMode::Test(cfg) = &mode {
+                        match test_hook::start_runtime(hwnd, cfg) {
+                            Ok(runtime) => test_runtime = Some(runtime),
+                            Err(()) => runtime_failed = true,
+                        }
+                    }
+                }
+                started_in_tray = true;
+            } else {
+                // Remove leftover staging dirs from an earlier finished upgrade, then proactively
+                // check for an upgrade on every launch unless the user opted out. The request runs
+                // off the UI thread and silent failures never toast; a newer version not skipped
+                // notifies once and stays ready for the second-click install in Settings.
+                claude_switch::upgrade::cleanup_stale_updates();
+                state.begin_update_check(false);
+                // 启动时校准开机自启：已登记则把旧路径改写为当前 exe，并读回真实开关状态。
+                state.init_autostart();
+                state.compute_geometries();
+                // The daily tray exists for every launch, regardless of how it was started or
+                // whether the autostart switches are on. It is the only way back after closing
+                // the window and the only place to exit, so it is never tied to first-frame
+                // visibility. If the shell rejects the icon, the app still opens normally and
+                // WM_CLOSE keeps standard exit semantics because `tray` is None.
+                state.tray = tray::TrayIcon::install(hwnd, hinst, t("app.title"));
+                // Subordinate to the live registry state read above. The window was created
+                // without WS_VISIBLE, so a hidden sign-in start never shows even one frame.
+                // Only stay hidden when the tray icon really exists; otherwise fall back to the
+                // normal visible startup so the app can never become unreachable.
+                started_in_tray = state.tray.is_some()
+                    && should_start_in_tray(
+                        launched_by_autostart,
+                        state.minimize_to_tray,
+                        state.autostart_on,
+                    );
+            }
+        }
+        if runtime_failed {
+            DestroyWindow(hwnd);
+            STATE.store(null_mut(), Ordering::SeqCst);
+            drop(Box::from_raw(ptr));
+            return Err(UiStartupError::new(5, "test runtime start failed".to_string()));
         }
         if !started_in_tray {
             ShowWindow(hwnd, SW_SHOWDEFAULT);
@@ -10553,6 +10733,8 @@ pub fn run_ui() -> Result<(), String> {
         }
         STATE.store(null_mut(), Ordering::SeqCst);
         drop(Box::from_raw(ptr));
+        #[cfg(all(windows, feature = "test-hooks"))]
+        drop(test_runtime);
     }
     Ok(())
 }

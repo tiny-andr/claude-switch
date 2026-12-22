@@ -310,7 +310,7 @@ cargo build --release --locked --bin ClaudeSwitchCli
 
 ## 单写者与限制
 
-- CLI 与 GUI 争用同一个单写者锁：Windows 上是会话级命名互斥体（GUI 开着时 CLI 立即返回 `APP_BUSY`，GUI 不会启动第二条写入路径）；Linux 上是数据目录锁文件上的非阻塞 `flock`。当前不做 GUI IPC、不自动关闭 GUI。
+- CLI 与 GUI 争用同一个单写者锁：Windows 上是会话级命名互斥体（GUI 开着时 CLI 立即返回 `APP_BUSY`，GUI 不会启动第二条写入路径）；Linux 上是数据目录锁文件上的非阻塞 `flock`。当前生产路径不做 GUI IPC、不自动关闭 GUI；测试用的 `--test-mode` 回环控制面仅在编译期 feature `test-hooks` 且显式参数 + 沙箱根 + 令牌下启用，契约见 `docs/test-hooks.md`，不改变本文件任何 CLI 命令、JSON 形状、错误码或退出码。
 - `add` / `edit` / `remove` / `import` / `export` 在单写者锁下只读写本工具供应商库：不读取或写入 Claude 的 `settings.json`、不自动导入 Claude 配置、不运行会话 guard。`models` / `check` 同样只读供应商库并发起在线探测，不修改 Claude 配置与供应商库；它们还会只读同目录下可能存在的 `proxy.dat`，但不会创建、修改或删除它。代理设置可在 GUI 设置中修改并测试。
 - Windows 供应商库由 DPAPI（CurrentUser）加密；Linux 上为 `0600` 明文 JSON（无 DPAPI）。`export`/`import` 在两端使用同一明文 JSON 格式，可用于跨平台迁移。
 - `apply/undo` 与 GUI 一样做两次 guard 检查，只有所有运行中的 Claude Code CLI 会话明确空闲才写入。调用方本身就是活动 Claude 会话时会被拒绝，这是安全边界。

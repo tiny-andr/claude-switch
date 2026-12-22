@@ -78,6 +78,17 @@ cargo build --locked                     # 调试构建，仅供开发，不能�
 
 Linux 只构建 CLI：`cargo build --release --locked --bin ClaudeSwitchCli`，产物为 `target/release/ClaudeSwitchCli`。
 
+- **GUI 测试钩子（默认关闭）**：`test-hooks` feature 不在 `default` 中，权威契约见 `docs/test-hooks.md`。带 feature 的构建**必须**设置独立输出目录，禁止写入默认 `target/release`：
+
+```powershell
+$env:CARGO_TARGET_DIR = (Join-Path $PWD 'tmp\test-hooks-target')
+cargo test --locked --features test-hooks --test gui_hook_gate
+cargo test --locked --features test-hooks --test gui_test_hook -- --test-threads=1
+Remove-Item Env:CARGO_TARGET_DIR
+```
+
+  测试钩子只在显式 `--test-mode` + `CLAUDE_SWITCH_TEST_ROOT` 沙箱 + `CLAUDE_SWITCH_TEST_TOKEN` 令牌 + 仅 `127.0.0.1` 下启动，隐藏窗口、独立互斥体、不装托盘/不写自启/不查更新/不碰真实外网；`gui_test_hook` 只在交互式 Windows 会话运行。feature 关闭时 `--test-mode` 必须退出 2（由 `cargo test --locked --test gui_hook_gate` 验证）。
+
 - 只跑部分测试：`cargo test --locked <模块或测试名>`，例如 `cargo test --locked templates`。
 - `build.rs` 在 Windows 上查找 `rc.exe`（可用 `RC_EXE` 指定）把 `resources/app.manifest` 和图标嵌入二进制；找不到只告警跳过，不阻断构建。非 Windows 直接跳过。
 - `tests/cli_acceptance.rs` 会启动真实 CLI 进程，它与 GUI 共用当前登录会话的命名互斥体。跑测试前请先退出正在运行的 `ClaudeSwitch.exe`（包括 `target\debug` 的调试实例），否则这些用例会收到 `APP_BUSY` 而失败。不要为此杀掉用户的进程或放宽互斥体。
@@ -146,6 +157,7 @@ Linux 只构建 CLI：`cargo build --release --locked --bin ClaudeSwitchCli`，�
 
 - 测试不得访问真实网络、真实 `%USERPROFILE%\.claude` / `.claude.json`、真实 `%LOCALAPPDATA%\ClaudeSwitch` 供应商库或真实启动项。新测试沿用现有模式：系统临时目录 + 合成 profile/vault + 注入空闲/忙碌 guard + 进程内回环 `TcpListener`。
 - 不要为了“手工验证”而对用户真实 Claude 配置执行 apply/undo/import/export，除非用户明确要求；CLI 在线检测会消耗请求，也不属于自动化测试。
+- GUI 黑盒测试只走 feature `test-hooks` + 显式 `--test-mode` 的沙箱回环控制面（见 `docs/test-hooks.md`），使用临时 `CLAUDE_SWITCH_TEST_ROOT`、独立测试互斥体、隐藏窗口与令牌；测试模式不读写真实配置/供应商库/HKCU `Run`/升级目录/真实外网，自启、更新、代理测试、安装、文件选择框与沙箱外路径永久拒绝。不要对真实运行中的 `ClaudeSwitch.exe` 启用测试模式、发送测试消息或杀掉用户进程。
 
 ### CLI 契约
 

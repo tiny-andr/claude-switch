@@ -8,6 +8,10 @@ description = "Minimal native Windows switcher for Claude Code model providers"
 name = "claude_switch"
 path = "src/lib.rs"
 
+[features]
+default = []
+test-hooks = []
+
 [[bin]]
 name = "ClaudeSwitch"
 path = "src/main.rs"

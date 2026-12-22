@@ -12,6 +12,19 @@ use claude_switch::instance;
 
 #[cfg(windows)]
 fn main() {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args.iter().any(|arg| arg == "--test-mode") {
+        #[cfg(feature = "test-hooks")]
+        {
+            let code = ui::run_test_mode(&args[1..]);
+            std::process::exit(code);
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        {
+            let _ = args;
+            std::process::exit(2);
+        }
+    }
     // 语言必须在任何首帧/错误弹窗之前确定（prefs.json → 系统 UI 语言）。
     let _ = i18n::init_default_language();
     // 锁必须覆盖整个 UI 生命周期，且在其他初始化之前获取。

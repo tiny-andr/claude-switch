@@ -90,6 +90,11 @@ impl InstanceGuard {
         Self::acquire_named(INSTANCE_MUTEX_NAME)
     }
 
+    /// 按显式互斥体名获取锁（测试模式按沙箱根派生独立名字，生产仍用固定名）。
+    pub fn acquire_scoped(name: &str) -> Result<Self, InstanceError> {
+        Self::acquire_named(name)
+    }
+
     fn acquire_named(name: &str) -> Result<Self, InstanceError> {
         let mut wide: Vec<u16> = name.encode_utf16().collect();
         wide.push(0);
