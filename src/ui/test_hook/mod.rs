@@ -201,7 +201,7 @@ fn prepare_sandbox(cfg: &TestModeConfig) -> Result<(), i32> {
         fs::create_dir_all(&dir).map_err(|_| 4i32)?;
     }
     // Fail-closed default: no outbound proxy is configured unless a sandbox file already
-    // exists. Never inherit the production default enabled proxy.
+    // exists. Kept explicit even though production also defaults to a disabled proxy.
     if !cfg.proxy_path().exists() {
         let disabled = ProxyConfig {
             enabled: false,

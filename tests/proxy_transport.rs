@@ -479,7 +479,7 @@ fn refused_and_silent_proxies_are_reported_as_unreachable_and_timeout() {
 #[test]
 fn invalid_config_is_rejected_before_any_request_and_disabled_means_direct() {
     let timeout = Duration::from_secs(8);
-    let bad = ProxyConfig { host: "http://not-a-host".into(), ..ProxyConfig::default() };
+    let bad = ProxyConfig { enabled: true, host: "http://not-a-host".into(), ..ProxyConfig::default() };
     let key = netcheck::check_key_with_proxy(&provider("http://127.0.0.1:9"), "fake-model", &NO_PROXY, timeout, &bad);
     assert_eq!(key.status, KeyCheckStatus::InvalidInput);
     assert!(key.summary.contains("代理设置无效"));
@@ -532,7 +532,7 @@ fn tools_release_metadata_check_uses_explicit_proxy_and_disabled_means_direct() 
     socks.join().unwrap();
 
     // Invalid enabled configuration is rejected before any socket is opened.
-    let bad = ProxyConfig { host: "http://not-a-host".into(), ..ProxyConfig::default() };
+    let bad = ProxyConfig { enabled: true, host: "http://not-a-host".into(), ..ProxyConfig::default() };
     let rejected = tools::check_latest_for_at_with_proxy(&endpoint, &bad, "2.1.353", &NO_PROXY, timeout);
     assert!(matches!(rejected.state, ReleaseState::Unknown { reason: ReleaseFailure::Network }), "{rejected:?}");
     assert_eq!(rejected.http_status, None);

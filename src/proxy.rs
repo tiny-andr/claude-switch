@@ -27,9 +27,6 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-/// Conventional local mixed-port default; both supported schemes use the editable fields.
-pub const DEFAULT_HOST: &str = "127.0.0.1";
-pub const DEFAULT_PORT: u16 = 7897;
 /// Small HTTPS endpoint requested only by the explicit "Test proxy" action. Any HTTP response
 /// proves the proxy handshake, authentication and TLS tunnel worked.
 pub const TEST_URL: &str = "https://api.github.com/zen";
@@ -87,10 +84,12 @@ pub struct ProxyConfig {
 impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            // Opt-in only, with no endpoint baked in: a fresh install connects directly and
+            // the user supplies scheme, address and port when they turn the proxy on.
+            enabled: false,
             scheme: ProxyScheme::default(),
-            host: DEFAULT_HOST.to_string(),
-            port: DEFAULT_PORT,
+            host: String::new(),
+            port: 0,
             username: String::new(),
             password: String::new(),
         }
@@ -548,7 +547,7 @@ fn decode_proxy(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
 }
 
 /// Load saved proxy preferences. `Ok(None)` means the file does not exist yet; callers in the
-/// GUI use `ProxyConfig::default()` (local proxy enabled) in that case.
+/// GUI use `ProxyConfig::default()` (proxy disabled, direct connection) in that case.
 pub fn load_proxy(path: &Path) -> Result<Option<ProxyConfig>, String> {
     let Some(bytes) = read_proxy_file(path)? else {
         return Ok(None);
@@ -556,7 +555,9 @@ pub fn load_proxy(path: &Path) -> Result<Option<ProxyConfig>, String> {
     let plaintext = decode_proxy(&bytes)?;
     let stored: StoredProxy = serde_json::from_slice(&plaintext)
         .map_err(|_| "代理设置文件已损坏或格式无效".to_string())?;
-    if stored.version != 1 || stored.port == 0 || stored.host.len() > MAX_HOST_BYTES {
+    // Port 0 is the persisted "not configured yet" draft; an enabled configuration with a
+    // zero port is still rejected by `validate` before any request.
+    if stored.version != 1 || stored.host.len() > MAX_HOST_BYTES {
         return Err("代理设置文件格式无效".to_string());
     }
     if stored.username.len() > MAX_CREDENTIAL_BYTES || stored.password.len() > MAX_CREDENTIAL_BYTES {
@@ -634,34 +635,45 @@ mod tests {
     }
 
     #[test]
-    fn defaults_to_enabled_http_proxy_on_local_mixed_port_without_credentials() {
+    fn defaults_to_disabled_http_proxy_without_any_endpoint_or_credentials() {
         let c = ProxyConfig::default();
-        assert!(c.enabled);
-        assert_eq!(c.scheme, ProxyScheme::Http);
-        assert_eq!(c.host, "127.0.0.1");
-        assert_eq!(c.port, 7897);
+        assert!(!c.enabled, "a fresh install connects directly instead of assuming a local proxy");
+        assert!(matches!(ProxyRoute::from_config(&c).unwrap(), ProxyRoute::Direct));
+        assert_eq!(c.scheme, ProxyScheme::Http, "enabling the switch starts on HTTP without assuming an address");
+        assert!(c.host.is_empty() && c.port == 0, "no address or port is configured by default");
         assert!(c.username.is_empty() && c.password.is_empty());
-        let v = c.validate().unwrap();
-        assert_eq!((v.host(), v.port(), v.has_credentials()), ("127.0.0.1", 7897, false));
+        assert_eq!(c.validate().unwrap_err(), ProxyConfigError::HostEmpty);
+    }
+
+    #[test]
+    fn default_disabled_config_with_empty_endpoint_round_trips_and_stays_direct() {
+        let dir = temp_dir("default-roundtrip");
+        let path = dir.join(PROXY_FILE_NAME);
+        let c = ProxyConfig::default();
+        save_proxy(&path, &c).unwrap();
+        let loaded = load_proxy(&path).unwrap().expect("default proxy.dat loads");
+        assert_eq!(loaded, c);
+        assert!(matches!(ProxyRoute::from_config(&loaded).unwrap(), ProxyRoute::Direct));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn validation_accepts_ipv4_and_hostnames_and_rejects_unsafe_forms() {
         for host in ["127.0.0.1", "localhost", "proxy.example.test", "proxy-1.internal", "10.0.0.2"] {
-            let c = ProxyConfig { host: host.into(), ..Default::default() };
+            let c = ProxyConfig { enabled: true, host: host.into(), port: 7897, ..Default::default() };
             assert!(c.validate().is_ok(), "{host}");
         }
         for host in ["", "   ", "http://127.0.0.1", "127.0.0.1:7897", "proxy/path", "user@proxy", "[::1]", "::1", "bad host", "256.256.256.256"] {
-            let c = ProxyConfig { host: host.into(), ..Default::default() };
+            let c = ProxyConfig { enabled: true, host: host.into(), port: 7897, ..Default::default() };
             assert!(c.validate().is_err(), "{host}");
         }
-        let c = ProxyConfig { port: 0, ..Default::default() };
+        let c = ProxyConfig { enabled: true, host: "127.0.0.1".into(), port: 0, ..Default::default() };
         assert_eq!(c.validate().unwrap_err(), ProxyConfigError::PortInvalid);
     }
 
     #[test]
     fn credentials_are_optional_but_never_partially_applied() {
-        let mut c = ProxyConfig::default();
+        let mut c = ProxyConfig { enabled: true, host: "127.0.0.1".into(), port: 7897, ..ProxyConfig::default() };
         c.username = "fake-user".into();
         assert_eq!(c.validate().unwrap_err(), ProxyConfigError::CredentialsPartial);
         c.username.clear();
@@ -752,7 +764,7 @@ mod tests {
 
     #[test]
     fn already_cancelled_or_zero_budget_proxy_test_returns_without_network() {
-        let c = ProxyConfig::default();
+        let c = ProxyConfig { enabled: true, host: "127.0.0.1".into(), port: 7897, ..ProxyConfig::default() };
         let r = test_proxy(&c, &AtomicBool::new(true), TEST_TIMEOUT);
         assert_eq!(r.status, ProxyTestStatus::Cancelled);
         let r = test_proxy(&c, &AtomicBool::new(false), Duration::ZERO);

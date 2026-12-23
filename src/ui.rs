@@ -1118,7 +1118,7 @@ impl UiState {
             settings_focus: SETTINGS_FOCUS_LANGUAGE,
             settings_focus_visible: true,
             proxy: ProxyConfig::default(),
-            proxy_port_text: proxy::DEFAULT_PORT.to_string(),
+            proxy_port_text: String::new(),
             proxy_test_in_flight: None,
             proxy_test_text: String::new(),
             proxy_test_tone: Tone::Neutral,
@@ -10404,18 +10404,21 @@ fn run_ui_with(mode: UiRunMode) -> Result<(), UiStartupError> {
         state.minimize_to_tray = prefs.minimize_to_tray;
         state.auto_update_check = prefs.auto_update_check;
         state.skipped_update_version = prefs.skipped_update_version.clone();
-        // Load the protected proxy preferences before any native child is created. Existing
-        // installations without proxy.dat adopt the new local default once and persist it.
+        // Load the protected proxy preferences before any native child is created. When no
+        // proxy.dat exists yet (fresh install, or an older install that predates the proxy),
+        // persist the neutral opt-in state once: proxy off/direct, no address or port filled in.
+        // Existing saved files are honored as-is, including the old enabled local default.
+        let port_text = |port: u16| if port == 0 { String::new() } else { port.to_string() };
         let proxy_path = proxy::proxy_path_for_vault(state.service.vault_path());
         match proxy::load_proxy(&proxy_path) {
             Ok(Some(config)) => {
-                state.proxy_port_text = config.port.to_string();
+                state.proxy_port_text = port_text(config.port);
                 state.proxy = config;
             }
             Ok(None) => {
                 let mut defaults = ProxyConfig::default();
                 if is_test { defaults.enabled = false; }
-                state.proxy_port_text = defaults.port.to_string();
+                state.proxy_port_text = port_text(defaults.port);
                 state.proxy = defaults;
                 if proxy::save_proxy(&proxy_path, &state.proxy).is_err() {
                     state.proxy_test_text = t("settings.proxy.save_failed").to_string();
@@ -10425,7 +10428,7 @@ fn run_ui_with(mode: UiRunMode) -> Result<(), UiStartupError> {
             Err(_) => {
                 let mut defaults = ProxyConfig::default();
                 if is_test { defaults.enabled = false; }
-                state.proxy_port_text = defaults.port.to_string();
+                state.proxy_port_text = port_text(defaults.port);
                 state.proxy = defaults;
                 state.proxy_test_text = t("settings.proxy.load_failed").to_string();
                 state.proxy_test_tone = Tone::Error;
@@ -11794,8 +11797,19 @@ fn proxy_controls_persist_choices_validate_before_testing_and_render_results() {
     let (mut st, dir) = settings_test_state(1.0);
     let path = proxy::proxy_path_for_vault(st.service.vault_path());
     assert_eq!(proxy::load_proxy(&path).unwrap(), None, "UiState alone performs no disk writes");
-    assert!(st.proxy.enabled && st.proxy.scheme == ProxyScheme::Http);
-    assert_eq!(st.settings_focusable(), (0..=SETTINGS_FOCUS_AUTO_UPDATE).chain(std::iter::once(SETTINGS_FOCUS_DONE)).collect::<Vec<_>>(), "all proxy controls, the active tray row and the launch-check opt-out are keyboard reachable when enabled; Skip stays absent until a version is offered");
+    assert!(!st.proxy.enabled && st.proxy.scheme == ProxyScheme::Http, "a fresh GUI starts direct");
+    assert!(st.proxy.host.is_empty() && st.proxy.port == 0 && st.proxy_port_text.is_empty(), "no proxy address or port is prefilled");
+    let initial = settings_layout(st.client_w, st.client_h, st.proxy.enabled);
+    assert!(!initial.proxy_expanded && initial.panel.h == SETTINGS_H_COLLAPSED);
+    assert_eq!(st.settings_focusable(), vec![SETTINGS_FOCUS_LANGUAGE, SETTINGS_FOCUS_AUTOSTART, SETTINGS_FOCUS_TRAY, SETTINGS_FOCUS_MASK, SETTINGS_FOCUS_PROXY_ENABLE, SETTINGS_FOCUS_UPDATE, SETTINGS_FOCUS_AUTO_UPDATE, SETTINGS_FOCUS_DONE], "disabled proxy controls stay out of the Tab order; Skip stays absent until a version is offered");
+
+    // Opting in persists immediately and expands the blank detail card for the user to fill.
+    st.on_proxy_enable_clicked();
+    assert!(st.proxy.enabled);
+    let opted_in = proxy::load_proxy(&path).unwrap().unwrap();
+    assert!(opted_in.enabled && opted_in.scheme == ProxyScheme::Http && opted_in.host.is_empty() && opted_in.port == 0);
+    assert!(opted_in.username.is_empty() && opted_in.password.is_empty());
+    assert_eq!(st.settings_focusable(), (0..=SETTINGS_FOCUS_AUTO_UPDATE).chain(std::iter::once(SETTINGS_FOCUS_DONE)).collect::<Vec<_>>(), "all proxy controls, the active tray row and the launch-check opt-out are keyboard reachable when enabled");
 
     // Switching the master toggle off persists immediately, collapses the detail card and
 // moves focus off a field that has just disappeared.
@@ -11813,10 +11827,8 @@ fn proxy_controls_persist_choices_validate_before_testing_and_render_results() {
     assert_eq!(closed.proxy_toggle, open.proxy_toggle, "switch stays under the pointer");
     assert!(closed.done_btn.y < open.done_btn.y && closed.update_btn.y < open.update_btn.y);
     assert_eq!(st.make_settings_vm().proxy_test_text, "", "collapsed card carries no stale status");
-    st.on_proxy_enable_clicked(); // second click re-enables; first saved false in between
-    st.on_proxy_enable_clicked();
     let saved = proxy::load_proxy(&path).unwrap().unwrap();
-    assert!(!saved.enabled && saved.scheme == ProxyScheme::Http && saved.host == proxy::DEFAULT_HOST && saved.port == proxy::DEFAULT_PORT);
+    assert!(!saved.enabled && saved.scheme == ProxyScheme::Http && saved.host.is_empty() && saved.port == 0);
     assert!(saved.username.is_empty() && saved.password.is_empty());
     assert!(!st.make_settings_vm().proxy_enabled);
     assert_eq!(st.settings_focusable(), vec![SETTINGS_FOCUS_LANGUAGE, SETTINGS_FOCUS_AUTOSTART, SETTINGS_FOCUS_TRAY, SETTINGS_FOCUS_MASK, SETTINGS_FOCUS_PROXY_ENABLE, SETTINGS_FOCUS_UPDATE, SETTINGS_FOCUS_AUTO_UPDATE, SETTINGS_FOCUS_DONE], "collapsed scheme, fields and test leave the Tab order");
@@ -11836,6 +11848,9 @@ fn proxy_controls_persist_choices_validate_before_testing_and_render_results() {
     assert!(!st.make_settings_vm().proxy_test_busy);
 
     // Partial credentials are rejected locally with an inline error; no worker is started.
+    // The headless fixture has no native EDIT controls, so supply a syntactically valid endpoint.
+    st.proxy.host = "127.0.0.1".into();
+    st.proxy.port = 7897;
     st.proxy.username = "fake-user".into();
     st.on_proxy_test_clicked();
     assert!(st.proxy_test_in_flight.is_none(), "invalid settings must not trigger network I/O");
@@ -11889,6 +11904,7 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
     let (mut st, dir) = settings_test_state(1.0);
     let (cw, ch): (usize, usize) = (1252, 920);
     st.focus = Some(Focus::Settings);
+    st.proxy.enabled = true; // fresh state is disabled; this test turns an active proxy off
     let open = settings_layout(1252.0, 920.0, true);
     assert_eq!(open.proxy_toggle.right(), open.autostart_toggle.right());
     assert_eq!(open.proxy_toggle.right(), open.mask_toggle.right());
@@ -12049,6 +12065,7 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         let (cw, ch) = (1565, 1150);
         st.mask_keys = false;
         st.focus = Some(Focus::Settings);
+        st.proxy.enabled = true; // fresh state is disabled; this test also covers the expanded proxy card
         let check = |st: &mut UiState, label: &str| {
             let mut reference = Canvas::new(cw, ch, st.scale);
             st.render_frame(&mut reference);
