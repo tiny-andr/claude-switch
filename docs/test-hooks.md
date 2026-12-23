@@ -73,7 +73,7 @@ Remove-Item Env:CARGO_TARGET_DIR
 
 | 方法与路径 | 请求 JSON | 成功响应 |
 |---|---|---|
-| `GET /v1/health` | 无 | `{"ok":true,"schema":1,"mode":"test","pid":1234,"version":"1.2.1"}` |
+| `GET /v1/health` | 无 | `{"ok":true,"schema":1,"mode":"test","pid":1234,"version":"1.2.2"}` |
 | `GET /v1/state` | 无 | 语义快照（见下） |
 | `POST /v1/actions` | `{"schema":1,"action":"click","target":"main.add"}` | `{"ok":true,"schema":1,"seq":1,"action":"click","target":"main.add"}` |
 | `POST /v1/actions` | `{"schema":1,"action":"set_text","target":"editor.field.name","value":"Work"}` | `{"ok":true,"schema":1,"seq":2,"action":"set_text","target":"editor.field.name","filled":true}` |
