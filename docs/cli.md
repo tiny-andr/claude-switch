@@ -1,50 +1,59 @@
-# ClaudeSwitchCli（v1.2.1）
+# ClaudeSwitch CLI（v1.2.1）
 
-给 agent / 脚本用的无窗口控制台入口，与 `ClaudeSwitch.exe` 共用供应商库、Claude 配置、写前日志、崩溃恢复和撤销历史。CLI 可自行新增/编辑/删除供应商、在线拉取模型列表并检测 Key，也可选择已保存的供应商与模型应用/撤销，并在 Windows 与 Linux 上导出/导入供应商。Windows 上还可用 `tools status` / `tools install` 检测或安装官方原生 Claude Code（与 GUI 工具面板共用后端）。`injector status` / `injector apply` / `injector restore` 在 Windows 与 Linux 上都可用，和 GUI 的 Claude 配置注入器共用同一套封闭预设、加密归属记录、写前日志与恢复规则。
+同一个 `ClaudeSwitch` 可执行文件既是 Windows 图形界面，也是给 agent / 脚本用的无窗口命令行入口；不再单独构建或发布独立的 CLI 可执行文件。GUI 与 CLI 共用供应商库、Claude 配置、写前日志、崩溃恢复和撤销历史。CLI 可自行新增/编辑/删除供应商、在线拉取模型列表并检测 Key，也可选择已保存的供应商与模型应用/撤销，并在 Windows 与 Linux 上导出/导入供应商。Windows 上还可用 `tools status` / `tools install` 检测或安装官方原生 Claude Code（与 GUI 工具面板共用后端）。`injector status` / `injector apply` / `injector restore` 在 Windows 与 Linux 上都可用，和 GUI 的 Claude 配置注入器共用同一套封闭预设、加密归属记录、写前日志与恢复规则。
 
-Windows 上提供 GUI（`ClaudeSwitch.exe`）与 CLI（`ClaudeSwitchCli.exe`）；Linux 上只构建与提供 `ClaudeSwitchCli`。
+Windows 只发布 `ClaudeSwitch.exe`；Linux 只构建 `ClaudeSwitch`。命令行子命令、参数、JSON 形状、错误码、退出码与原来单独发布的 CLI 完全一致，只是入口程序名改成主程序：以前脚本里调用旧 CLI 可执行文件的地方，全部换成 `ClaudeSwitch.exe <command>`（Linux 为 `ClaudeSwitch <command>`）即可。安装包不再包含第二个 exe；覆盖安装会删除旧版留在安装目录里的独立 CLI 副本，避免脚本继续调用过期的可执行文件。
+
+## 入口与调用方式（Windows 单 exe）
+
+- 无参数，或带登录自启标记 `--autostart`：启动图形界面（与以前双击/自启行为一致；已有 GUI 在运行时唤出它的窗口）。`--autostart` 只由登录启动项写入，出现该标记时不会被当作 CLI 参数解析。
+- 带任意其它参数（子命令、`--help` / `-h` / `help`、`--version` / `version`、未知选项）：只走命令行入口，在初始化语言、运行锁、窗口和托盘之前完成分派，不显示任何 GUI。`--help`、`--version` 与用法错误不读写状态、不取锁。
+- `--test-mode` 仍是编译期 `test-hooks` 门禁的专用参数，优先级高于以上两者，契约见 [test-hooks.md](test-hooks.md)。
+- GUI 正在运行时从命令行执行子命令：仍按单写者锁规则立即返回 `APP_BUSY`（退出码 3），不会被当成"再次启动 GUI"去唤出窗口。
+- 控制台输出：从管道、`>` / `<` 重定向、`Start-Process -RedirectStandardOutput` 或 `Command::output()` 启动时沿用继承的标准句柄；直接在 cmd / PowerShell 提示符里键入时，发布版 GUI 子系统 exe 会自动附着到父控制台（`AttachConsole(ATTACH_PARENT_PROCESS)`）来写 stdout/stderr，绝不新建控制台窗口。没有父控制台（例如从资源管理器直接拉起带参数的 exe）时不报错也不弹窗，命令照常执行并返回退出码，只是没有可显示的终端输出。
+- 交互式 cmd / PowerShell 提示符按 PE 子系统判断是否等待，对 GUI 子系统程序可能不等待进程结束就显示下一个提示符，此时 `$LASTEXITCODE` / `%ERRORLEVEL%` 可能还是上一条命令的值；直接从管道、重定向、批处理或 `Command::output()` 等显式捕获输出的启动则会等待。**PowerShell 里只赋值而不接管道（`$r = ClaudeSwitch.exe providers --json`）既不等待也拿不到输出**；要等待并捕获，把输出接入管道：`$r = ClaudeSwitch.exe providers --json | Out-String`、`$providers = ClaudeSwitch.exe providers --json | ConvertFrom-Json`、`ClaudeSwitch.exe providers --json | Out-Host`，或用 `Start-Process -Wait -PassThru -RedirectStandardOutput <文件>` / .NET `Process` API（`RedirectStandardOutput = $true` 后 `ReadToEnd()` + `WaitForExit()`，退出码取 `ExitCode`）。cmd 在批处理里直接调用、用 `for /f` 捕获，或 `start /wait "" ClaudeSwitch.exe ...`。Linux 的 `ClaudeSwitch` 是普通控制台程序，没有此限制。
 
 ## 最短流程
 
 ```powershell
 # 1. 新增供应商（Key 从文件读取；也可用 --key-stdin、--key-file - 或管道 stdin）
-ClaudeSwitchCli.exe add --name Work --base-url https://api.example.com/anthropic --auth bearer `
+ClaudeSwitch.exe add --name Work --base-url https://api.example.com/anthropic --auth bearer `
   --models "claude-opus-5-5,claude-sonnet-5-5" --default-model claude-opus-5-5 --key-file .\key.txt --json
 
 # 2. 在线拉取模型列表 / 检测 Key（都不打印 Key）
-ClaudeSwitchCli.exe models --provider 2 --json
-ClaudeSwitchCli.exe check --provider 2 --json
+ClaudeSwitch.exe models --provider 2 --json
+ClaudeSwitch.exe check --provider 2 --json
 
 # 3. 编辑 / 删除供应商
-ClaudeSwitchCli.exe edit --provider 2 --name "Work" --models "claude-opus-5-5,claude-sonnet-5-5" --json
-ClaudeSwitchCli.exe remove --provider 2 --json
+ClaudeSwitch.exe edit --provider 2 --name "Work" --models "claude-opus-5-5,claude-sonnet-5-5" --json
+ClaudeSwitch.exe remove --provider 2 --json
 
 # 4. 看已有供应商、模型及实际磁盘上的当前配置
-ClaudeSwitchCli.exe providers --json
+ClaudeSwitch.exe providers --json
 
 # 5. 应用（provider 用数字 ID，model 精确取自上一步的 models）
-ClaudeSwitchCli.exe apply --provider 2 --model claude-opus-5-5 --json
+ClaudeSwitch.exe apply --provider 2 --model claude-opus-5-5 --json
 
 # 需要时撤销上一次成功应用
-ClaudeSwitchCli.exe undo --json
+ClaudeSwitch.exe undo --json
 
 # 备份 / 迁移已保存的供应商（导出文件为明文 JSON，含 Key）
-ClaudeSwitchCli.exe export --out providers.json --json
-ClaudeSwitchCli.exe import --in providers.json --json
+ClaudeSwitch.exe export --out providers.json --json
+ClaudeSwitch.exe import --in providers.json --json
 ```
 
 ```bash
-# Linux 上是无 .exe 后缀的 ClaudeSwitchCli，用法相同
-ClaudeSwitchCli providers --json
-printf '%s\n' "$MY_KEY" | ClaudeSwitchCli add --name Work --base-url https://api.example.com/anthropic \
+# Linux 上是无 .exe 后缀的 ClaudeSwitch，用法相同
+ClaudeSwitch providers --json
+printf '%s\n' "$MY_KEY" | ClaudeSwitch add --name Work --base-url https://api.example.com/anthropic \
   --auth bearer --models "claude-opus-5-5,claude-sonnet-5-5" --key-stdin --json
-./ClaudeSwitchCli models --provider 1 --json
-./ClaudeSwitchCli check --provider 1 --json
-./ClaudeSwitchCli export --out providers.json --json
-./ClaudeSwitchCli import --in providers.json --json
+./ClaudeSwitch models --provider 1 --json
+./ClaudeSwitch check --provider 1 --json
+./ClaudeSwitch export --out providers.json --json
+./ClaudeSwitch import --in providers.json --json
 ```
 
-先关闭 GUI（Windows）。写入成功或已是目标配置退出码都是 `0`；`apply`/`undo` 直接写入，不检测 Claude Code 是否在运行。新写入的地址与 Key 会被运行中的会话采用；被删除的键、模型名变更以及新配置结构需新开 Claude Code 会话生效。
+先退出正在运行的 GUI（Windows；GUI 持有单写者锁时，同一 exe 的命令行入口会立即返回 `APP_BUSY`）。写入成功或已是目标配置退出码都是 `0`；`apply`/`undo` 直接写入，不检测 Claude Code 是否在运行。新写入的地址与 Key 会被运行中的会话采用；被删除的键、模型名变更以及新配置结构需新开 Claude Code 会话生效。
 
 ## 输出
 
@@ -79,9 +88,9 @@ printf '%s\n' "$MY_KEY" | ClaudeSwitchCli add --name Work --base-url https://api
 `tools` 与 GUI 的「工具」面板共用 `claude_switch::tools`。它只安装、检测和提示，不登录、不保存或读取 Claude 凭据，也不改写已有健康安装。唯一通道是官方默认 `latest`；没有 `--channel` 或镜像选项。
 
 ```powershell
-ClaudeSwitchCli.exe tools status claude-code --json    # 只读：版本、真实二进制路径、默认通道更新提示
-ClaudeSwitchCli.exe tools install claude-code --json   # 没装时委托官方原生安装；已安装时 no-op
-ClaudeSwitchCli.exe tools status claude-code           # 人读短输出（英文）
+ClaudeSwitch.exe tools status claude-code --json    # 只读：版本、真实二进制路径、默认通道更新提示
+ClaudeSwitch.exe tools install claude-code --json   # 没装时委托官方原生安装；已安装时 no-op
+ClaudeSwitch.exe tools status claude-code           # 人读短输出（英文）
 ```
 
 ### `tools status claude-code [--json]`
@@ -129,9 +138,9 @@ ClaudeSwitchCli.exe tools status claude-code           # 人读短输出（英�
 ## injector 契约（Claude 配置注入器）
 
 ```powershell
-ClaudeSwitchCli.exe injector status --json
-ClaudeSwitchCli.exe injector apply --hide-attribution --disable-auto-updater --json
-ClaudeSwitchCli.exe injector restore --json
+ClaudeSwitch.exe injector status --json
+ClaudeSwitch.exe injector apply --hide-attribution --disable-auto-updater --json
+ClaudeSwitch.exe injector restore --json
 ```
 
 `injector` 与 GUI「工具 → Claude 配置注入器」共用 `AppService::inspect_injector` / `update_injector`、加密的归属记录（`state.dat` 内的 `injector`）与 `pending` 写前日志，不另写一套 JSON 编辑或存储。与供应商 `apply` 一样直接读写，不检测 Claude Code 是否在运行；新开 Claude Code 会话后生效。CLI 只接受下表的封闭预设，没有任意键值、原始 JSON 输入或文件路径选项。
@@ -321,14 +330,14 @@ ClaudeSwitchCli.exe injector restore --json
 
 ## Linux 支持
 
-Linux 只构建控制台 CLI（GUI 与 Win32 剪贴板仍仅 Windows）：
+Linux 没有 GUI（原生界面与 Win32 剪贴板仍仅 Windows），同一个 `ClaudeSwitch` 可执行文件只提供控制台 CLI：
 
 ```bash
-cargo build --release --locked --bin ClaudeSwitchCli
-# 产物：target/release/ClaudeSwitchCli
+cargo build --release --locked
+# 产物：target/release/ClaudeSwitch
 ```
 
-或 `cargo build --release --locked`（同时生成一个在 Linux 上仅打印提示并退出的 ClaudeSwitch 占位可执行文件；不编译任何 Win32 GUI 代码）。`build.rs` 在非 Windows 上跳过 rc/图标嵌入。
+不编译任何 Win32 GUI 代码；`build.rs` 在非 Windows 上跳过 rc/图标嵌入。Linux 上不带参数运行 `ClaudeSwitch` 打印 CLI 帮助（Windows 上不带参数是启动 GUI）；其余命令、输出和退出码与 Windows 相同。
 
 - Claude 配置路径：`$HOME/.claude/settings.json`（对应 Windows 的 `%USERPROFILE%\.claude\settings.json`）；`HOME` 未设置时给出明确错误。
 - 本工具数据目录：`$XDG_DATA_HOME/claude-switch`（`XDG_DATA_HOME` 已设置且非空时），否则 `$HOME/.local/share/claude-switch`；对应 Windows 的 `%LOCALAPPDATA%\ClaudeSwitch`。
@@ -377,7 +386,7 @@ cargo build --release --locked --bin ClaudeSwitchCli
 失败形状：
 
 ```json
-{"ok":false,"schema":1,"command":"import","error":{"code":"INVALID_JSON","message":"Import file is not valid JSON or does not match schema 1 (line 1, column 2).","hint":"Use plain JSON produced by `ClaudeSwitchCli export` (schema 1).","retryable":false}}
+{"ok":false,"schema":1,"command":"import","error":{"code":"INVALID_JSON","message":"Import file is not valid JSON or does not match schema 1 (line 1, column 2).","hint":"Use plain JSON produced by `ClaudeSwitch export` (schema 1).","retryable":false}}
 ```
 
 参数解析/用法错误不会打开配置或供应商库；失败消息不回显任意未知参数，避免误传的 Key 出现在 stderr。`--help` 或 `--version` 同样不读写状态。

@@ -1,4 +1,9 @@
-//! 无界面控制入口：`ClaudeSwitchCli.exe`。
+//! 无界面命令行入口：`ClaudeSwitch.exe <command>`（同一个发布 exe；不再单独构建 `ClaudeSwitchCli.exe`）。
+//!
+//! 入口分派在 `main`：无参数或带登录自启标记 `--autostart` 启动 GUI，其余参数交给本模块。
+//! CLI 路径不初始化语言、窗口或托盘，也不提前取运行锁；各命令按原有规则自己取同一把锁。
+//! Windows 发布版 exe 是 GUI 子系统，[`run`] 在写出第一行之前按需接入父控制台（`crate::console`）；
+//! 从管道、重定向或 `Command::output()` 启动时沿用继承的标准句柄。
 //!
 //! 与 GUI 共用 `AppService`（同一加密供应商库、同一 Claude 配置、同一写前日志、崩溃恢复与撤销历史），
 //! 并共用 GUI 的单实例互斥体：同一 Windows 登录会话内 GUI 或另一条 CLI 命令占用时直接返回
@@ -158,7 +163,7 @@ impl CliFailure {
             exit: EXIT_USAGE,
             code: "USAGE",
             message: message.into(),
-            hint: "Run ClaudeSwitchCli --help.",
+            hint: "Run ClaudeSwitch --help.",
             retryable: false,
         }
     }
@@ -167,8 +172,8 @@ impl CliFailure {
         Self {
             exit: EXIT_BUSY,
             code: "APP_BUSY",
-            message: "ClaudeSwitch.exe or another ClaudeSwitchCli command is running.".into(),
-            hint: "Close the GUI and wait for other CLI commands to finish, then retry.",
+            message: "ClaudeSwitch.exe is already running as the GUI or another CLI command.".into(),
+            hint: "Close the GUI window or wait for the other CLI command to finish, then retry.",
             retryable: true,
         }
     }
@@ -323,7 +328,7 @@ impl CliFailure {
             exit: EXIT_USAGE,
             code: "INVALID_JSON",
             message: message.into(),
-            hint: "Use plain JSON produced by `ClaudeSwitchCli export` (schema 1).",
+            hint: "Use plain JSON produced by `ClaudeSwitch export` (schema 1).",
             retryable: false,
         }
     }
@@ -506,12 +511,38 @@ impl Rendered {
     }
 }
 
+/// 登录自启标记的字面量。`autostart::LAUNCH_FLAG` 只在 Windows 编译并写入注册表启动项，
+/// 这里保留同名常量供跨平台分派与测试核对。
+const GUI_AUTOSTART_FLAG: &str = "--autostart";
+
+/// `ClaudeSwitch` 可执行文件的参数是否应启动图形界面。
+///
+/// 无参数启动 GUI；带登录自启标记 `--autostart` 时仍走 GUI 自启路径（标记由 `autostart` 写入，
+/// 未知/额外参数不会把它误派给 CLI）。其余任何参数——包括 `--help`、`--version` 和未知选项——
+/// 都交给命令行入口。`--test-mode` 由 `main` 在调用本函数之前单独门禁，不属于这里的分派范围。
+pub fn args_launch_gui<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut empty = true;
+    for arg in args {
+        empty = false;
+        if arg.as_ref() == std::ffi::OsStr::new(GUI_AUTOSTART_FLAG) {
+            return true;
+        }
+    }
+    empty
+}
+
 /// 进程入口：`main` 直接返回本函数的退出码。正常与错误均不 panic；参数文本不回显。
 pub fn run<I, T>(args: I) -> i32
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString>,
 {
+    #[cfg(windows)]
+    crate::console::attach_parent_console_if_needed();
     let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
     let mut backend = RealBackend::new();
     let out = execute_args(&args, &mut backend);
@@ -552,7 +583,7 @@ fn execute_args(args: &[OsString], backend: &mut dyn Backend) -> Rendered {
     let json = command.wants_json();
     let result = match &command {
         Command::Help => return Rendered::ok(format!("{}\n", help_text())),
-        Command::Version => return Rendered::ok(format!("ClaudeSwitchCli {}\n", env!("CARGO_PKG_VERSION"))),
+        Command::Version => return Rendered::ok(format!("ClaudeSwitch {}\n", env!("CARGO_PKG_VERSION"))),
         Command::Providers { .. } => command_providers(backend, json),
         Command::Add { fields, .. } => command_add(backend, fields, json),
         Command::Edit { provider, fields, .. } => command_edit(backend, *provider, fields, json),
@@ -1100,23 +1131,23 @@ fn compact_json<T: Serialize>(value: &T) -> String {
 
 fn help_text() -> String {
     format!(
-        "ClaudeSwitchCli {} - control Claude model config without the GUI\n\
+        "ClaudeSwitch {} - control Claude model config from the command line\n\
 \n\
 USAGE\n\
-  ClaudeSwitchCli providers [--json]\n\
-  ClaudeSwitchCli add --name <NAME> --base-url <URL> --auth <bearer|api_key> --models <LIST> [key] [--default-model <M>] [--models-url <URL>] [--json]\n\
-  ClaudeSwitchCli edit --provider <ID> [--name <N>] [--base-url <URL>] [--auth <bearer|api_key>] [--models <LIST>] [--default-model <M>] [--models-url <URL>] [key] [--json]\n\
-  ClaudeSwitchCli remove --provider <ID> [--json]\n\
-  ClaudeSwitchCli models --provider <ID> [--json]\n\
-  ClaudeSwitchCli check --provider <ID> [--model <MODEL>] [--json]\n\
-  ClaudeSwitchCli apply --provider <ID> --model <MODEL> [--json]\n\
-  ClaudeSwitchCli undo [--json]\n\
-  ClaudeSwitchCli export --out <FILE> [--force] [--json]\n\
-  ClaudeSwitchCli import --in <FILE> [--json]\n\
-  ClaudeSwitchCli tools <status|install> claude-code [--json]\n\
-  ClaudeSwitchCli injector status|restore [--json]\n\
-  ClaudeSwitchCli injector apply <presets> [--takeover] [--allow-bypass-permissions] [--json]\n\
-  ClaudeSwitchCli --version | --help\n\
+  ClaudeSwitch providers [--json]\n\
+  ClaudeSwitch add --name <NAME> --base-url <URL> --auth <bearer|api_key> --models <LIST> [key] [--default-model <M>] [--models-url <URL>] [--json]\n\
+  ClaudeSwitch edit --provider <ID> [--name <N>] [--base-url <URL>] [--auth <bearer|api_key>] [--models <LIST>] [--default-model <M>] [--models-url <URL>] [key] [--json]\n\
+  ClaudeSwitch remove --provider <ID> [--json]\n\
+  ClaudeSwitch models --provider <ID> [--json]\n\
+  ClaudeSwitch check --provider <ID> [--model <MODEL>] [--json]\n\
+  ClaudeSwitch apply --provider <ID> --model <MODEL> [--json]\n\
+  ClaudeSwitch undo [--json]\n\
+  ClaudeSwitch export --out <FILE> [--force] [--json]\n\
+  ClaudeSwitch import --in <FILE> [--json]\n\
+  ClaudeSwitch tools <status|install> claude-code [--json]\n\
+  ClaudeSwitch injector status|restore [--json]\n\
+  ClaudeSwitch injector apply <presets> [--takeover] [--allow-bypass-permissions] [--json]\n\
+  ClaudeSwitch --version | --help\n\
 COMMANDS\n\
   providers  List saved providers/models; current=yes marks the on-disk config.\n\
   add/edit/remove  Manage saved providers under the single-writer lock; never touch Claude config.\n\
@@ -1130,6 +1161,7 @@ COMMANDS\n\
   injector   Inspect, apply, or restore reversible Claude settings presets (apply flags: --disable-artifact, --default-mode <MODE>, --disable-nonessential-traffic, --hide-attribution, --disable-auto-updater).\n\
 \n\
 CONTRACT\n\
+  Windows: no arguments opens the GUI; any command or option here runs the CLI without a window.\n\
   Key flags for add/edit: --key-file <FILE> (or -), --key-stdin, or piped stdin; --key <KEY> exists but lands in history/ps.\n\
   Close the GUI before commands that write state. apply/undo write Claude config directly (no running-session check); start a new session after applying.\n\
   --json prints one compact object on stdout, including errors. Keys are never printed.\n\
@@ -2493,7 +2525,7 @@ fn write_export_atomic(path: &Path, bytes: &[u8], force: bool) -> Result<(), Cli
 
 fn human_providers(dto: &ProvidersDto) -> String {
     if dto.providers.is_empty() {
-        return "No saved providers. Add one with `ClaudeSwitchCli add` or in ClaudeSwitch.exe.\n".to_string();
+        return "No saved providers. Add one with `ClaudeSwitch add` or in the ClaudeSwitch GUI.\n".to_string();
     }
     let rows: Vec<(String, String, &str, String)> = dto
         .providers
@@ -2713,6 +2745,30 @@ mod tests {
     }
 
     #[test]
+    fn gui_launch_args_are_distinct_from_cli_arguments() {
+        assert!(args_launch_gui(Vec::<&str>::new()), "no arguments starts the GUI");
+        assert!(args_launch_gui(["ClaudeSwitch.exe", "--autostart"]), "sign-in launch stays GUI");
+        assert!(args_launch_gui(["ClaudeSwitch.exe", "--autostart", "--unexpected"]), "autostart marker is never hijacked by CLI parsing");
+        for cli_args in [
+            vec!["--help"],
+            vec!["-h"],
+            vec!["help"],
+            vec!["--version"],
+            vec!["version"],
+            vec!["providers", "--json"],
+            vec!["tools", "status", "claude-code"],
+            vec!["injector", "status"],
+            vec!["--unknown-option"],
+            vec!["--autostart=1"],
+            vec!["AUTOSTART"],
+        ] {
+            assert!(!args_launch_gui(&cli_args), "{cli_args:?} must be handled by the CLI");
+        }
+        #[cfg(windows)]
+        assert_eq!(GUI_AUTOSTART_FLAG, crate::autostart::LAUNCH_FLAG);
+    }
+
+    #[test]
     fn help_version_and_usage_are_short_and_never_open_state() {
         let mut backend = UnusedBackend;
         let help = execute_args(&[], &mut backend);
@@ -2736,7 +2792,7 @@ mod tests {
         }
         let version = execute_args(&os_args(&["--version"]), &mut backend);
         assert_eq!(version.exit, 0);
-        assert_eq!(version.stdout.trim(), format!("ClaudeSwitchCli {}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(version.stdout.trim(), format!("ClaudeSwitch {}", env!("CARGO_PKG_VERSION")));
 
         let bad = execute_args(&os_args(&["apply", "--provider", "not-a-number", "--model", "m", "--json"]), &mut backend);
         assert_eq!(bad.exit, EXIT_USAGE);
@@ -2990,7 +3046,7 @@ mod tests {
 
         let empty = CliEnv::new("empty");
         let listed = invoke(&empty, &["providers"]);
-        assert_eq!(listed.stdout.trim(), "No saved providers. Add one with `ClaudeSwitchCli add` or in ClaudeSwitch.exe.");
+        assert_eq!(listed.stdout.trim(), "No saved providers. Add one with `ClaudeSwitch add` or in the ClaudeSwitch GUI.");
     }
 
     struct VaultOnlyBackend {

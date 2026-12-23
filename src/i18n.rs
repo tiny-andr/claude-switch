@@ -321,7 +321,7 @@ pub const TABLE_EN: &[(&str, &str)] = &[
     ("app.title", "Claude Model Switcher"),
     (
         "start.already_running",
-        "Another ClaudeSwitch window or ClaudeSwitchCli command is already running. Please wait for it to finish and try again.",
+        "Another ClaudeSwitch window or command-line task is already running. Please wait for it to finish and try again.",
     ),
     (
         "err.lock_failed",
@@ -1005,7 +1005,7 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
     ("app.title", "Claude 模型切换器"),
     (
         "start.already_running",
-        "另一个 ClaudeSwitch 窗口或 ClaudeSwitchCli 命令正在运行，请等待其完成后重试。",
+        "另一个 ClaudeSwitch 窗口或命令行命令正在运行，请等待其完成后重试。",
     ),
     (
         "err.lock_failed",

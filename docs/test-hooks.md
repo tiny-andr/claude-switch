@@ -33,7 +33,7 @@ Remove-Item Env:CARGO_TARGET_DIR
 
 | 项 | 契约 |
 |---|---|
-| 参数 | 只允许 `ClaudeSwitch.exe --test-mode`；带任何其它参数按用法错误退出 `2`。无 `--test-mode` 时走原生产路径（忽略未知参数的行为不变）。 |
+| 参数 | 只允许 `ClaudeSwitch.exe --test-mode`；带任何其它参数按用法错误退出 `2`。`--test-mode` 门禁优先于生产入口分派。无 `--test-mode` 时：无参数或带登录自启标记 `--autostart` 启动 GUI，其余任何参数交给同一个 exe 的命令行入口（`ClaudeSwitch.exe <command>`，见 `docs/cli.md`），不再由 GUI 静默忽略未知参数。 |
 | `CLAUDE_SWITCH_TEST_ROOT` | 必填。已存在目录的绝对路径；拒绝含 `..` 的路径；规范化后不得是盘符根（`C:\`）。所有数据限定其下。 |
 | `CLAUDE_SWITCH_TEST_TOKEN` | 必填。32–128 位，仅 `[A-Za-z0-9_-]`；只从环境变量读取，不写文件/日志/响应。 |
 | `CLAUDE_SWITCH_TEST_PORT` | 可选。缺省或 `0` 由系统分配；否则十进制 `1024..=65535`。始终只绑定 `127.0.0.1`。 |

@@ -1,7 +1,7 @@
 //! Model-config transfer (export and import) shared by the desktop Tools page and the CLI
 //! schema validator.
 //!
-//! The payload is the same visible-provider document that `ClaudeSwitchCli export` writes
+//! The payload is the same visible-provider document that `ClaudeSwitch export` writes
 //! (schema 1). The GUI packages that document as a single `providers.json` entry inside a
 //! ZIP archive. A non-empty password selects WinZip AES-256; an empty password produces a
 //! normal, unencrypted ZIP. The archive is built in memory, written to a sibling temporary
@@ -33,7 +33,7 @@ use crate::model::{
 };
 
 pub const EXPORT_SCHEMA: u32 = 1;
-/// Entry name inside the archive. Extract it and pass the file to `ClaudeSwitchCli import`.
+/// Entry name inside the archive. Extract it and pass the file to `ClaudeSwitch import`.
 pub const ARCHIVE_ENTRY: &str = "providers.json";
 /// Generated archive names always look like `ClaudeSwitch-export-20261222-013045.zip`.
 /// The stamp is local wall-clock time with one-second resolution (`YYYYMMDD-HHMMSS`).

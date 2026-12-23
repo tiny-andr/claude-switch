@@ -16,10 +16,6 @@ test-hooks = []
 name = "ClaudeSwitch"
 path = "src/main.rs"
 
-[[bin]]
-name = "ClaudeSwitchCli"
-path = "src/bin/ClaudeSwitchCli.rs"
-
 [dependencies]
 base64 = "0.22"
 # GUI model-config export: single-entry ZIP writer with WinZip AES-256 and raw DEFLATE.
@@ -44,6 +40,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_Environment",
     "Win32_System_Diagnostics_ToolHelp",

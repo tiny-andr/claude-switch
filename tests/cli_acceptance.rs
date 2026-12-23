@@ -1,5 +1,6 @@
-//! Real `ClaudeSwitchCli.exe` process tests. Every child runs against a synthetic profile and vault
-//! under the system temp directory; the real Claude config/vault are never opened by this test.
+//! Real `ClaudeSwitch.exe <command>` process tests: the shipped GUI executable is also the console
+//! front end. Every child runs against a synthetic profile and vault under the system temp directory;
+//! the real Claude config/vault are never opened by this test.
 
 use std::env;
 use std::fs;
@@ -57,7 +58,7 @@ impl Sandbox {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_ClaudeSwitchCli"))
+        Command::new(env!("CARGO_BIN_EXE_ClaudeSwitch"))
             .args(args)
             .env("USERPROFILE", &self.home)
             .env("HOME", &self.home)
@@ -66,7 +67,7 @@ impl Sandbox {
             .env("APPDATA", self.dir.join("appdata"))
             .env_remove("CLAUDE_CONFIG_DIR")
             .output()
-            .expect("spawn ClaudeSwitchCli")
+            .expect("spawn ClaudeSwitch")
     }
 }
 
@@ -83,6 +84,53 @@ fn stdout_json(output: &Output) -> Value {
 
 fn exit_code(output: &Output) -> i32 {
     output.status.code().expect("console process has an exit code")
+}
+
+#[test]
+fn main_exe_serves_help_version_and_usage_errors_without_the_removed_side_cli() {
+    let sandbox = Sandbox::new();
+    let settings_before = fs::read(&sandbox.settings).unwrap();
+
+    // `--version` / `--help` go through the main executable itself, open no state and name no removed binary.
+    let version = sandbox.run(&["--version"]);
+    assert_eq!(exit_code(&version), 0, "stderr={}", String::from_utf8_lossy(&version.stderr));
+    assert!(version.stderr.is_empty());
+    let version_text = String::from_utf8(version.stdout).unwrap();
+    assert_eq!(version_text.trim(), format!("ClaudeSwitch {}", env!("CARGO_PKG_VERSION")));
+
+    let help = sandbox.run(&["--help"]);
+    assert_eq!(exit_code(&help), 0, "stderr={}", String::from_utf8_lossy(&help.stderr));
+    assert!(help.stderr.is_empty());
+    let help_text = String::from_utf8(help.stdout).unwrap();
+    assert!(help_text.starts_with(&format!("ClaudeSwitch {}", env!("CARGO_PKG_VERSION"))));
+    assert!(help_text.contains("ClaudeSwitch providers [--json]"));
+    assert!(help_text.contains("ClaudeSwitch injector apply <presets>"));
+    assert!(help_text.contains("any command or option here runs the CLI without a window"));
+    assert!(!help_text.contains("ClaudeSwitchCli"), "retired CLI binary name must not return in help output");
+
+    let word_version = sandbox.run(&["version"]);
+    assert_eq!(exit_code(&word_version), 0);
+    assert_eq!(String::from_utf8(word_version.stdout).unwrap(), version_text);
+
+    // An unknown option is a CLI usage error, never a silent GUI launch.
+    let unknown = sandbox.run(&["--definitely-not-a-command", "--json"]);
+    assert_eq!(exit_code(&unknown), 2);
+    assert!(unknown.stderr.is_empty());
+    let value = stdout_json(&unknown);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["schema"], 1);
+    assert_eq!(value["error"]["code"], "USAGE");
+    assert_eq!(value["error"]["retryable"], false);
+
+    let unknown_human = sandbox.run(&["--definitely-not-a-command"]);
+    assert_eq!(exit_code(&unknown_human), 2);
+    assert!(unknown_human.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&unknown_human.stderr).starts_with("error[USAGE]:"));
+    assert!(!String::from_utf8_lossy(&unknown_human.stderr).contains("--definitely-not-a-command"));
+
+    // Help/version/usage failures never touch settings or create a vault without being asked to.
+    assert_eq!(fs::read(&sandbox.settings).unwrap(), settings_before);
+    assert!(!sandbox.vault().exists());
 }
 
 #[test]
@@ -334,7 +382,7 @@ impl Sandbox {
     fn run_with_stdin(&self, args: &[&str], input: &str) -> Output {
         use std::io::Write as _;
         use std::process::Stdio;
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ClaudeSwitchCli"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ClaudeSwitch"))
             .args(args)
             .env("USERPROFILE", &self.home)
             .env("HOME", &self.home)
@@ -346,7 +394,7 @@ impl Sandbox {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn ClaudeSwitchCli");
+            .expect("spawn ClaudeSwitch");
         child
             .stdin
             .as_mut()
@@ -354,7 +402,7 @@ impl Sandbox {
             .write_all(input.as_bytes())
             .expect("write stdin");
         drop(child.stdin.take());
-        child.wait_with_output().expect("wait for ClaudeSwitchCli")
+        child.wait_with_output().expect("wait for ClaudeSwitch")
     }
 }
 

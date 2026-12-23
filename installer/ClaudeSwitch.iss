@@ -70,9 +70,14 @@ chinesesimplified.RunningAppBlocked=ClaudeSwitch 仍在运行。请右键单击�
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
+; One executable serves both the GUI and the console control surface (ClaudeSwitch.exe <command>).
 Source: "..\target\release\ClaudeSwitch.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\ClaudeSwitchCli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+
+[InstallDelete]
+; Upgrades from builds that shipped a separate console binary drop that stale copy, so scripts
+; cannot keep launching an outdated ClaudeSwitchCli.exe next to the merged executable.
+Type: files; Name: "{app}\ClaudeSwitchCli.exe"
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"

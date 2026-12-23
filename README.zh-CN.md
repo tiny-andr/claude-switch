@@ -4,7 +4,7 @@
 
 管理 Claude Code 的模型供应商配置：保存多套 Anthropic 兼容端点（Base URL、API Key、模型列表），需要时一键切换到其中一套。
 
-提供两个入口：Windows 原生图形界面，以及 Windows 和 Linux 上都能运行的控制台 CLI（适合脚本和 agent）。
+提供两个入口：Windows 原生图形界面，以及适合脚本和 agent、在 Windows 和 Linux 上都能运行的控制台 CLI。Windows 上 CLI 就是同一个 `ClaudeSwitch.exe`，不再单独构建 CLI 可执行文件。
 
 ## 功能
 
@@ -32,7 +32,7 @@
 
 ## 安装
 
-Windows 安装包：下载 Release 里的 `ClaudeSwitch-v*-win-x64.exe`（标准 Inno Setup 安装器），双击按向导为当前用户安装，不需要管理员权限。默认装到 `%LOCALAPPDATA%\Programs\ClaudeSwitch`，包含 `ClaudeSwitch.exe`、`ClaudeSwitchCli.exe`、英文 `README.md` 和卸载程序；创建开始菜单快捷方式，桌面快捷方式可选，并在 Windows「已安装的应用」登记名称、版本和卸载入口。安装后可直接启动；没有后台服务，窗口关闭后会留在托盘，需要退出时用托盘图标右键菜单里的「退出」，卸载时也会先请运行中的程序优雅退出。覆盖安装会原地升级并保留 `%LOCALAPPDATA%\ClaudeSwitch` 下的供应商库、界面偏好、代理和更新缓存；卸载默认保留这些用户数据，只移除程序、快捷方式和本工具自己的登录自启登记。不需要另装 Visual C++ 运行库：Windows 的两个 exe 都静态链接 C 运行库（`.cargo/config.toml`）。
+Windows 安装包：下载 Release 里的 `ClaudeSwitch-v*-win-x64.exe`（标准 Inno Setup 安装器），双击按向导为当前用户安装，不需要管理员权限。默认装到 `%LOCALAPPDATA%\Programs\ClaudeSwitch`，包含唯一的 `ClaudeSwitch.exe`（同一程序既是图形界面也是命令行入口）、英文 `README.md` 和卸载程序；创建开始菜单快捷方式，桌面快捷方式可选，并在 Windows「已安装的应用」登记名称、版本和卸载入口。安装后可直接启动；没有后台服务，窗口关闭后会留在托盘，需要退出时用托盘图标右键菜单里的「退出」，卸载时也会先请运行中的程序优雅退出。覆盖安装会原地升级并保留 `%LOCALAPPDATA%\ClaudeSwitch` 下的供应商库、界面偏好、代理和更新缓存；卸载默认保留这些用户数据，只移除程序、快捷方式和本工具自己的登录自启登记。不再提供单独的 CLI 可执行文件；从旧版覆盖安装时会删除安装目录里遗留的独立 CLI 副本。不需要另装 Visual C++ 运行库：Windows 的 exe 静态链接 C 运行库（`.cargo/config.toml`）。
 
 从源码构建（Rust 1.85+，edition 2024）：
 
@@ -40,7 +40,7 @@ Windows 安装包：下载 Release 里的 `ClaudeSwitch-v*-win-x64.exe`（标准
 cargo build --release --locked
 ```
 
-Windows 生成 `target/release/ClaudeSwitch.exe` 和 `ClaudeSwitchCli.exe`；Linux 只生成 `ClaudeSwitchCli`。
+Windows 只生成 `target/release/ClaudeSwitch.exe`；Linux 只生成 `ClaudeSwitch`。同一个可执行文件同时提供图形界面和命令行。
 
 ## 图形界面怎么用
 
@@ -51,7 +51,7 @@ Windows 生成 `target/release/ClaudeSwitch.exe` 和 `ClaudeSwitchCli.exe`；Lin
 5. 在「工具」左侧的工具栏点选 **Claude 配置注入器**。只提供五项固定预设，没有自由输入框：`env.CLAUDE_CODE_DISABLE_ARTIFACT`（禁用 Artifacts → 只写 `"1"`）；`permissions.defaultMode`（`"default"`、`"acceptEdits"`、`"plan"`、`"auto"`、`"dontAsk"`，或经单独明确确认的 `"bypassPermissions"`，界面标为 `"bypassPermissions" · 全部权限（高风险）`）；`env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`（禁用非必要流量 → 只写 `"1"`）；顶层 `attribution` 对象 `{"commit":"","pr":"","sessionUrl":false}`（隐藏 AI 署名：commit 与 PR 署名行留空、不带会话链接）；以及 `env.DISABLE_AUTOUPDATER`（禁用 Claude Code 自动升级 → 只写 `"1"`）。每行都显示准确的 JSON 位置和磁盘上的实时状态，字符串预设的下拉选项在友好名称旁同时标出实际写入的原始字符串；`attribution` 是唯一固定对象预设，接管时整体替换顶层值、不合并成员，恢复时还原完整的旧对象。新字段或未托管字段默认都是「不注入」：本工具不会替你预选 `bypassPermissions`，甚至不会擅自替你显式写入某个权限模式；需要写 `"default"`（标准确认）或其他档位时由你明确选择。三个环境变量禁用预设都故意不提供 `true/false` 或 `"0"` 档：前两个 Claude Code 功能开关只要非空（包括 `"0"`、`"false"`）就仍然生效，自动升级预设同样只写 `"1"`；只有移除变量才恢复默认行为。旧的 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 预设不再显示或写入；文件中已有的值原样保留。旧版本留下的托管记录仍计入已托管，**全部恢复**会按记录把该键还原为注入前的原值（原先缺失则删除）并释放归属；其他更新不会改动它。这里只改用户级设置；项目/本地/托管设置、命令行参数或网关限额可能优先，应用后请新开 Claude Code 会话。
 6. **应用更改**与**全部恢复**放在注入器卡片内部、五项字段正下方，只作用于本工具托管的注入项，不管安装器或其他工具。只要你明确暂存了可执行的选择，**应用更改**就可用，哪怕只选了一项，哪怕该字段尚未托管而文件里已经是同一个值。显式选择已有同值是「接管」：本工具记录归属，但因为无需改值，不会改写 `settings.json`，原文件字节保持不变。**原始值 / 注入前的值**指本工具第一次接管该字段时，`settings.json` 里的当前值，包括你手动改过的值；如果当时没有这个键，就记住「未设置」。它不是 Claude 出厂默认或内置默认。以后更换预设保留这份首次快照。文件里已有不同值时绝不静默替换：接管替换需要确认；显式接管或写入 `bypassPermissions`（哪怕文件原本就是该值）还要经过单独的高风险确认，明确提示它会跳过大部分权限确认和安全检查。把某一项选成「恢复注入前的值」再应用即可只还原该项；「全部恢复」还原所有托管字段（原值不存在就删除；若容器是工具新建的且已空，也一并移除）。接管后从未改值的字段，恢复只解除托管，不再改写文件。需要改文件的更新或恢复会先把磁盘现值与上次注入值比对，若被外部修改则整笔拒绝，不覆盖也不部分恢复；实际写字节直接进行，不检测 Claude Code 是否在运行，仍经过写前 pending 日志和原子替换；仅记录归属或解除归属则不写文件，只更新加密库中的元数据。删除的键与修改的模型名在新开的 Claude Code 会话中生效。只按字节修改所选字段，其余设置原样保留。状态行对可识别的预设也同时显示友好名称和原始串，例如 `"bypassPermissions" · 全部权限（高风险）`；较长的状态说明在行内放不下时，鼠标悬停可查看完整悬浮提示。**查看 settings.json** 会在工具页上方打开独立的只读预览。完整 UTF-8 原文显示在自绘外框内的原生只读多行编辑控件中，鼠标拖选、Ctrl+A 全选、Ctrl+C 复制所选、光标移动、键盘翻页和滚轮滚动都由 Windows 原生文本控件处理，不再用自绘段落逐帧重排整份文件。蓝色高亮是真实文本选区；Ctrl+C 只复制你选中的部分，不再误复制整份文件。界面绘制的按钮仍只有「复制全部」和右上角 ×，Esc 也可关闭。预览明确不做打码，可能显示 API Key、Token 等敏感信息，但不能编辑、保存或调用外部编辑器；文本选择是只读操作，不写入文件。**复制全部**始终把内存中未经改动的完整原文逐字节写入剪贴板，保留原始换行。仅用于显示时，孤立的 CR/LF 会规范成 Windows EDIT 所需的 CRLF，使每一行都正确显示；若原文含 NUL 则显示为 `␀`，避免原生字符串被提前截断；鼠标选中复制得到的是屏幕上显示的文字。关闭时先清空并隐藏原生控件，再释放内存中的原文副本并回到注入器；内容不会写入日志或本地库。
 
-7. 在工具左侧栏点选 **模型配置导入导出**；它仍是第三张工具卡，右上角的 **导出 | 导入** 分段按钮用来切换方向（再次打开工具始终从导出开始）。导出把供应商库保存为 ZIP 压缩包。导出路径默认在用户「文档」文件夹（`%USERPROFILE%\Documents`）下，由进入导出视图时的本地时钟自动生成文件名：`ClaudeSwitch-export-YYYYMMDD-HHMMSS.zip`，例如 `ClaudeSwitch-export-20261222-013045.zip`（日期 `YYYYMMDD` 与 24 小时制 `HHMMSS` 之间用 `-`，精确到秒）。可以直接输入或粘贴路径，也可以点 **浏览…** 在 Windows 标准保存对话框里选择目录和文件名（只列 ZIP 类型，没写 `.zip` 会自动补上）。只有自动生成的名称使用时间戳规则：你自己输入或在保存对话框里选定的文件名保持原样；若只填一个目录（或以路径分隔符结尾），会在该目录生成带时间戳的文件名。使用未改动的默认建议成功导出后，默认建议会自动轮换到新的秒级时间戳，即使同一秒内连续导出也不会立即指向刚写出的归档；结果消息始终显示刚刚实际写入的文件名。全程支持 Windows Unicode 路径，中文目录、中文文件名和中文密码都可正常使用。**ZIP 密码**是可选的，输入时以圆点遮蔽：留空得到普通的未加密 ZIP；填入非空密码则用 WinZip AES-256 加密压缩包。密码只在这个打开的导出视图里留在 GUI 内存，离开或关闭即清除，绝不写入偏好设置、供应商库、压缩包、日志或错误消息，忘记后无法找回。点 **导出** 会把所有已保存的供应商（名称、Base URL、认证方式、API Key、模型、默认模型和可选的独立模型列表地址）写成压缩包里唯一的 `providers.json`（schema 1），数据形状与 `ClaudeSwitchCli export` 相同；不包含内部 ID、切换历史、Claude 的 `settings.json`、本应用的代理偏好或界面设置。未加密归档里的 API Key 是明文，结果区会用琥珀色提醒；加密成功才显示绿色。目标文件已存在时，第一次点击只弹出确认并把按钮变成红色的 **覆盖并导出**，必须再点一次才会覆盖，期间修改任一字段都会撤回确认。导出进行中字段全部锁定。归档先写入同目录临时文件、同步后再原子改名到位。结果消息只显示归档文件名，并且会完整折行，不会再在末尾出现省略号。切到 **导入** 后，「导入文件」可直接输入或粘贴，也可点 **浏览…** 在 Windows 原生打开对话框里选择本工具导出的 ZIP（加密或普通）或 `ClaudeSwitchCli export` 写出的明文 `providers.json`；中文路径、中文文件名和中文密码都可正常使用。选文件只回填路径，不会自动导入，要明确点 **导入**。加密 ZIP 的密码填在 **ZIP 密码**（同样以圆点遮蔽）；普通 ZIP 或明文 JSON 即使输入框里残留密码也会被识别为未加密来源，导入成功消息保持琥珀色提醒，只有真正解密成功的加密 ZIP 才显示绿色。导入在后台有界读取（文件与解密后的 JSON 各不超过 16 MiB），先在内存里完整解密、解析并校验每一项，再把全部条目合并到供应商库副本，成功后只写一次加密库；密码错误或任何一项无效都不会部分写入，也不会改写原库。合并规则与 CLI 导入相同：新供应商追加到库中；名称、Base URL、认证方式和 Key 完全相同的条目跳过，所以重复导入同一文件不会产生重复项；同名同地址但凭据不同的条目自动改名为 `名称 (2)`、`名称 (3)`… 保留，不弹覆盖确认。结果区显示已导入、跳过和改名的数量。导入只追加本工具的供应商库：不写 Claude 的 `settings.json`，不改切换历史，不联网，也不删除或修改来源归档。导出和导入各自保留独立的草稿与密码，切换方向不会串用；任一后台导出或导入进行中都会锁定整个区域。离开第三张工具卡或关闭工具会清零两边的草稿、密码与结果，下次打开回到导出。
+7. 在工具左侧栏点选 **模型配置导入导出**；它仍是第三张工具卡，右上角的 **导出 | 导入** 分段按钮用来切换方向（再次打开工具始终从导出开始）。导出把供应商库保存为 ZIP 压缩包。导出路径默认在用户「文档」文件夹（`%USERPROFILE%\Documents`）下，由进入导出视图时的本地时钟自动生成文件名：`ClaudeSwitch-export-YYYYMMDD-HHMMSS.zip`，例如 `ClaudeSwitch-export-20261222-013045.zip`（日期 `YYYYMMDD` 与 24 小时制 `HHMMSS` 之间用 `-`，精确到秒）。可以直接输入或粘贴路径，也可以点 **浏览…** 在 Windows 标准保存对话框里选择目录和文件名（只列 ZIP 类型，没写 `.zip` 会自动补上）。只有自动生成的名称使用时间戳规则：你自己输入或在保存对话框里选定的文件名保持原样；若只填一个目录（或以路径分隔符结尾），会在该目录生成带时间戳的文件名。使用未改动的默认建议成功导出后，默认建议会自动轮换到新的秒级时间戳，即使同一秒内连续导出也不会立即指向刚写出的归档；结果消息始终显示刚刚实际写入的文件名。全程支持 Windows Unicode 路径，中文目录、中文文件名和中文密码都可正常使用。**ZIP 密码**是可选的，输入时以圆点遮蔽：留空得到普通的未加密 ZIP；填入非空密码则用 WinZip AES-256 加密压缩包。密码只在这个打开的导出视图里留在 GUI 内存，离开或关闭即清除，绝不写入偏好设置、供应商库、压缩包、日志或错误消息，忘记后无法找回。点 **导出** 会把所有已保存的供应商（名称、Base URL、认证方式、API Key、模型、默认模型和可选的独立模型列表地址）写成压缩包里唯一的 `providers.json`（schema 1），数据形状与 `ClaudeSwitch export` 相同；不包含内部 ID、切换历史、Claude 的 `settings.json`、本应用的代理偏好或界面设置。未加密归档里的 API Key 是明文，结果区会用琥珀色提醒；加密成功才显示绿色。目标文件已存在时，第一次点击只弹出确认并把按钮变成红色的 **覆盖并导出**，必须再点一次才会覆盖，期间修改任一字段都会撤回确认。导出进行中字段全部锁定。归档先写入同目录临时文件、同步后再原子改名到位。结果消息只显示归档文件名，并且会完整折行，不会再在末尾出现省略号。切到 **导入** 后，「导入文件」可直接输入或粘贴，也可点 **浏览…** 在 Windows 原生打开对话框里选择本工具导出的 ZIP（加密或普通）或 `ClaudeSwitch export` 写出的明文 `providers.json`；中文路径、中文文件名和中文密码都可正常使用。选文件只回填路径，不会自动导入，要明确点 **导入**。加密 ZIP 的密码填在 **ZIP 密码**（同样以圆点遮蔽）；普通 ZIP 或明文 JSON 即使输入框里残留密码也会被识别为未加密来源，导入成功消息保持琥珀色提醒，只有真正解密成功的加密 ZIP 才显示绿色。导入在后台有界读取（文件与解密后的 JSON 各不超过 16 MiB），先在内存里完整解密、解析并校验每一项，再把全部条目合并到供应商库副本，成功后只写一次加密库；密码错误或任何一项无效都不会部分写入，也不会改写原库。合并规则与 CLI 导入相同：新供应商追加到库中；名称、Base URL、认证方式和 Key 完全相同的条目跳过，所以重复导入同一文件不会产生重复项；同名同地址但凭据不同的条目自动改名为 `名称 (2)`、`名称 (3)`… 保留，不弹覆盖确认。结果区显示已导入、跳过和改名的数量。导入只追加本工具的供应商库：不写 Claude 的 `settings.json`，不改切换历史，不联网，也不删除或修改来源归档。导出和导入各自保留独立的草稿与密码，切换方向不会串用；任一后台导出或导入进行中都会锁定整个区域。离开第三张工具卡或关闭工具会清零两边的草稿、密码与结果，下次打开回到导出。
 8. 在「供应商与模型」中新增或编辑供应商：填 Base URL、认证方式、Key，拉取模型列表或手填模型 ID，再保存。保存只写本工具自己的库，不动 Claude 配置。拉取成功后，响应中每个模型的已核实上下文窗口与最大输出上限（若供应商提供）会随保存写入供应商库，供应用时注入；通栏的模型区变成带搜索框的结构化目录：分组标题可折叠/展开，每个模型前有复选框，列表可真实纵向滚动（鼠标滚轮或 Page Up/Page Down/Home/End）。增删勾选会同步到真正保存的模型列表。「取消全选」位于「拉取模型列表」和「改为文本编辑」之间：一次清空所有已勾选模型（包括被当前搜索隐藏的以及手动添加后勾选的条目），但保留全部已拉取行，之后仍可逐项重新勾选；一项未选时按钮留在原位并禁用。点「改为文本编辑」可切回无损的多行文本框；在文本里手改后点「返回列表」，已知 ID 按原顺序还原为勾选行，拉取列表里没有的自定义 ID 也会保留并显示为已勾选（无法归类的归入「其他模型」）。重新拉取会用新结果替换目录。拉取成功只报告拉取结果，不再追加“点击保存后才写入供应商库”的提醒；页脚常驻说明已交代保存只写本工具供应商库、不改 Claude 配置。
 9. 在模型列表里保持单选：用鼠标右键点某一行会先选中它，并弹出只有一个动作的菜单「测试所选模型」。底部操作台不再有「测试所选 Key」按钮，也不提供多选批量测试。
 10. 点菜单后立即弹出检测弹窗：先显示进行中，完成后显示 HTTP 状态、耗时以及「响应正文（原始）」——按上游返回原样展示，只按面板宽度折行，长内容可滚动，不改写、不美化成友好诊断。若根本没连上服务器（无 HTTP 响应），原样区改为显示传输诊断。返回合法 HTTP 200 且 `stop_reason` 为 `max_tokens` 的 message 仍然算 Key/模型可用；检测超时仍为 15 秒。进行中可按 Esc 或「取消」中止，完成后点「关闭」或按 Esc 返回。
@@ -77,40 +77,44 @@ Windows 生成 `target/release/ClaudeSwitch.exe` 和 `ClaudeSwitchCli.exe`；Lin
 
 开关开启时，ClaudeSwitch 自己的每个在线动作都走选中的代理：Key 检测、模型列表拉取、更新检查（含其 GitHub 请求）、「工具」面板的 `latest` 版本元数据查询以及代理测试本身；本地地址也不绕过。不会回退到环境变量或 Windows 系统代理。开关关闭时，代理卡片收起为只剩标题和开关：协议选择、地址/端口、用户名/密码、测试按钮及旧测试结果全部隐藏，下方的更新检查与弹窗底部也随之上移。再次开启会原样恢复已保存的字段，此时 ClaudeSwitch 直接连接并忽略这些残留值。有一个例外：官方 Claude Code 安装器。只有你明确点击安装或修复时才会启动的 Anthropic PowerShell 安装进程，由它自己按其网络设置下载安装脚本和 Claude Code，不走 ClaudeSwitch 的应用内代理，也拿不到这里保存的代理凭据。这套设置只属于 ClaudeSwitch：它不配置 Claude Code，不往 `settings.json` 写代理环境变量，也不改变 Claude Code 自身的网络流量。密码随其余代理配置一起保存在受保护的 `proxy.dat`，不进 `prefs.json`，不会出现在日志、测试结果或错误消息中。
 
-**升级检查与安装。** 每次启动应用时，只要未关闭「启动时检查更新」，就会在后台匿名 HTTPS GET 固定静态清单 `https://github.com/tiny-andr/claude-switch/releases/latest/download/latest.json`（不发送 API Key、令牌、Cookie 或供应商凭据）。清单版本比当前新、包含当前平台可安装资产且未被用户按精确版本跳过时，只弹出一次新版本提示；离线、超时、传输或代理错误保持静默。打开设置可看到提供的版本、下载大小和版本说明。手动点「检查更新」或托盘菜单里的「检查更新」始终有效，即使关闭了启动检查或跳过过该版本；设置里手动查到已跳过版本时会标明，并可点「恢复提示」。第一次点击不会下载；只有第二次明确点「下载并升级」才开始。按钮内显示下载进度，关闭设置会取消下载并丢弃半成品。从 1.2.0 起发布物只有按当前用户安装的 Inno Setup 安装器 `ClaudeSwitch-v<版本>-win-x64.exe`，自升级也只下载这个安装器：以 64 KiB 缓冲流式写入 `%LOCALAPPDATA%\ClaudeSwitch\updates\v<版本>\`，文件名只接受清单里不含路径、盘符或空白的 `.exe` 名称，并且必须先与清单声明的精确字节数和 SHA-256 完全一致；大小或摘要不符、网络失败、取消都会删除整个暂存目录，未校验的字节绝不会被执行。缺少或非法摘要、大小、平台或 URL，或资产仍是旧 `.zip` 时，只提示发现新版本，不允许自动安装。校验通过后以 `/SILENT /NORESTART /WAITPID=<当前进程> /RELAUNCH=1` 启动安装器；当前程序随即取消尚未完成的更新网络任务，等待正在进行的配置应用、Claude Code 安装或导入导出收尾，移除托盘图标并正常退出，而不是强杀进程。安装器等旧进程彻底退出、释放可执行文件和单实例锁后，原地覆盖 `%LOCALAPPDATA%\Programs\ClaudeSwitch` 中的 `ClaudeSwitch.exe` 与 `ClaudeSwitchCli.exe`，再自动启动新版；安装失败时不会启动新版，由安装器报告原因。升级只动程序文件，不碰 `%LOCALAPPDATA%\ClaudeSwitch` 下的供应商库、`prefs.json`、`proxy.dat`、更新暂存，也不碰 Claude 设置、历史或开机自启；下次启动会清理遗留的更新暂存目录。手动运行新版安装器覆盖安装或从「已安装的应用」卸载时，安装器会请托盘中的新版程序优雅退出并等待；旧 1.1.x 便携版不认识这个退出请求，需要先从托盘退出再安装。旧 1.1.x 的 zip 自升级不理解安装器清单，需要手动运行一次 `ClaudeSwitch-v<版本>-win-x64.exe`；从 1.2.0 起的新版本都沿用以校验安装器为唯一载体的自升级。检查不会静默下载，只有用户确认的升级才会退出并重启应用。
+**升级检查与安装。** 每次启动应用时，只要未关闭「启动时检查更新」，就会在后台匿名 HTTPS GET 固定静态清单 `https://github.com/tiny-andr/claude-switch/releases/latest/download/latest.json`（不发送 API Key、令牌、Cookie 或供应商凭据）。清单版本比当前新、包含当前平台可安装资产且未被用户按精确版本跳过时，只弹出一次新版本提示；离线、超时、传输或代理错误保持静默。打开设置可看到提供的版本、下载大小和版本说明。手动点「检查更新」或托盘菜单里的「检查更新」始终有效，即使关闭了启动检查或跳过过该版本；设置里手动查到已跳过版本时会标明，并可点「恢复提示」。第一次点击不会下载；只有第二次明确点「下载并升级」才开始。按钮内显示下载进度，关闭设置会取消下载并丢弃半成品。从 1.2.0 起发布物只有按当前用户安装的 Inno Setup 安装器 `ClaudeSwitch-v<版本>-win-x64.exe`，自升级也只下载这个安装器：以 64 KiB 缓冲流式写入 `%LOCALAPPDATA%\ClaudeSwitch\updates\v<版本>\`，文件名只接受清单里不含路径、盘符或空白的 `.exe` 名称，并且必须先与清单声明的精确字节数和 SHA-256 完全一致；大小或摘要不符、网络失败、取消都会删除整个暂存目录，未校验的字节绝不会被执行。缺少或非法摘要、大小、平台或 URL，或资产仍是旧 `.zip` 时，只提示发现新版本，不允许自动安装。校验通过后以 `/SILENT /NORESTART /WAITPID=<当前进程> /RELAUNCH=1` 启动安装器；当前程序随即取消尚未完成的更新网络任务，等待正在进行的配置应用、Claude Code 安装或导入导出收尾，移除托盘图标并正常退出，而不是强杀进程。安装器等旧进程彻底退出、释放可执行文件和单实例锁后，原地覆盖 `%LOCALAPPDATA%\Programs\ClaudeSwitch` 中的 `ClaudeSwitch.exe`，删除旧版遗留的独立 CLI 副本，再自动启动新版；安装失败时不会启动新版，由安装器报告原因。升级只动程序文件，不碰 `%LOCALAPPDATA%\ClaudeSwitch` 下的供应商库、`prefs.json`、`proxy.dat`、更新暂存，也不碰 Claude 设置、历史或开机自启；下次启动会清理遗留的更新暂存目录。手动运行新版安装器覆盖安装或从「已安装的应用」卸载时，安装器会请托盘中的新版程序优雅退出并等待；旧 1.1.x 便携版不认识这个退出请求，需要先从托盘退出再安装。旧 1.1.x 的 zip 自升级不理解安装器清单，需要手动运行一次 `ClaudeSwitch-v<版本>-win-x64.exe`；从 1.2.0 起的新版本都沿用以校验安装器为唯一载体的自升级。检查不会静默下载，只有用户确认的升级才会退出并重启应用。
 
 ## 命令行怎么用
+
+Windows 上命令行入口就是同一个 `ClaudeSwitch.exe`，不再单独构建或安装独立的 CLI 可执行文件。不带参数（或带登录自启标记 `--autostart`）启动 GUI；带任意子命令或选项——`providers`、`tools status`、`injector apply`、`--help`、`--version`——只走无窗口的命令行入口，未知选项按 CLI 用法错误处理。GUI 正在运行时执行 CLI 命令仍立即返回 `APP_BUSY`（退出码 3）。Linux 上唯一的可执行文件是控制台程序 `ClaudeSwitch`：不带参数打印 CLI 帮助，所有参数都归 CLI。下面示例写的是 Windows 名称，Linux 上去掉 `.exe`。
+
+Windows 发布版是 GUI 子系统程序。从管道、重定向、批处理脚本或捕获 stdout/stderr 的 agent 启动时，它直接使用继承的句柄，由调用方等待退出码；在 cmd / PowerShell 提示符里直接键入时自动附着到父控制台输出，不弹新窗口。交互式 cmd / PowerShell 可能在 GUI 子系统进程结束前就显示下一个提示符，而且 PowerShell 里只赋值不接管道（`$r = ClaudeSwitch.exe providers --json`）既不等待也拿不到输出。要在 PowerShell 等待并捕获，把输出接入管道：`$r = ClaudeSwitch.exe providers --json | Out-String`、`$providers = ClaudeSwitch.exe providers --json | ConvertFrom-Json`、`... | Out-Host`，或用 `Start-Process -Wait -PassThru` 重定向标准输出 / .NET `Process` API。cmd 在批处理中调用、用 `for /f` 捕获，或用 `start /wait "" ClaudeSwitch.exe ...`。细节和错误码见 [docs/cli.md](docs/cli.md)。
 
 所有命令都支持 `--json`（stdout 输出单个 JSON 对象，给程序读）；默认输出给人看的短文本。任何输出都不含 Key。
 
 ```bash
 # 查看已有供应商（id 从这里来）
-ClaudeSwitchCli providers --json
+ClaudeSwitch.exe providers --json
 
 # 新增：key 从文件或 stdin 读，避免出现在进程参数里
-ClaudeSwitchCli add --name Work --base-url https://api.example.com/anthropic --auth bearer \
+ClaudeSwitch.exe add --name Work --base-url https://api.example.com/anthropic --auth bearer \
   --models "claude-opus-5-5,claude-sonnet-5-5" --default-model claude-opus-5-5 \
   --key-file key.txt --json
 
-ClaudeSwitchCli models --provider 1 --json          # 拉取模型列表
-ClaudeSwitchCli check --provider 1 --json           # 验证 Key
-ClaudeSwitchCli edit --provider 1 --name Work2 --json
-ClaudeSwitchCli remove --provider 1 --json
+ClaudeSwitch.exe models --provider 1 --json          # 拉取模型列表
+ClaudeSwitch.exe check --provider 1 --json           # 验证 Key
+ClaudeSwitch.exe edit --provider 1 --name Work2 --json
+ClaudeSwitch.exe remove --provider 1 --json
 
-ClaudeSwitchCli apply --provider 2 --model claude-opus-5-5 --json
-ClaudeSwitchCli undo --json
+ClaudeSwitch.exe apply --provider 2 --model claude-opus-5-5 --json
+ClaudeSwitch.exe undo --json
 
-ClaudeSwitchCli export --out providers.json --json  # 明文，含 Key
-ClaudeSwitchCli import --in providers.json --json
+ClaudeSwitch.exe export --out providers.json --json  # 明文，含 Key
+ClaudeSwitch.exe import --in providers.json --json
 
 # Windows：与 GUI「工具」共用后端；status 只提示更新，install 对已有健康安装是 no-op
-ClaudeSwitchCli tools status claude-code --json
-ClaudeSwitchCli tools install claude-code --json
+ClaudeSwitch.exe tools status claude-code --json
+ClaudeSwitch.exe tools install claude-code --json
 
 # Windows / Linux：Claude 配置注入器，与 GUI 共用封闭预设、归属记录与恢复规则
-ClaudeSwitchCli injector status --json
-ClaudeSwitchCli injector apply --hide-attribution --disable-auto-updater --json
-ClaudeSwitchCli injector restore --json
+ClaudeSwitch.exe injector status --json
+ClaudeSwitch.exe injector apply --hide-attribution --disable-auto-updater --json
+ClaudeSwitch.exe injector restore --json
 ```
 
 `injector apply` 声明完整目标状态：列出的预设生效，未列出的已托管预设还原，未托管的外部值不碰；重复执行幂等。替换已有的不同值需 `--takeover`，写入或接管 `bypassPermissions` 必须单独加 `--allow-bypass-permissions`；拒绝时不回显外部值。`status --json` 只回显允许的预设值或 `null`，不转储配置原文；细节见 [docs/cli.md](docs/cli.md)。
@@ -132,7 +136,7 @@ Key 可以用 `--key-file <FILE>`（填 `-` 表示 stdin）、`--key-stdin` 或�
 | `%USERPROFILE%\.local\bin\claude.exe`、`%USERPROFILE%\.local\share\claude\` | 仅当你主动点「安装 Claude Code」或运行 `tools install` 且没有健康安装时，由 Anthropic 官方安装程序下载、校验并管理这些 Claude Code 文件。ClaudeSwitch 自己只在检测时用 `--version` 运行真实二进制，不写凭据，也不登录或执行更新 |
 | 注册表 `HKCU\Environment\Path` | 仅当已安装的官方原生版可运行、但当前用户 PATH 缺少其目录时，在末尾补 `%USERPROFILE%\.local\bin`；保留原值类型（`REG_EXPAND_SZ` 中已有变量不被展开覆盖），不碰系统 PATH，不重复追加 |
 
-供应商库：Windows 上 `state.dat` 用当前用户的 DPAPI 加密，注入器的归属与原值记录共用这份加密库，绝不写进 `settings.json`。代理偏好采用同一安全边界：Windows 上整份 `proxy.dat`（包括可选用户名、密码）用 CurrentUser DPAPI 加密，使用与供应商库不同的附加熵，并以原子替换写入。Linux 没有 DPAPI，`state.dat`、`proxy.dat` 与导出文件都是明文（权限 0600；GUI 注入器仅 Windows 提供）。`proxy.dat` 不会进入导出文件。GUI 首次启动会按默认值创建它；`ClaudeSwitchCli models` 与 `check` 只读地沿用已保存的 `proxy.dat`。若该文件不存在（例如从未运行过 GUI 的独立 CLI 环境），CLI 保持原有行为：Windows 走 WinHTTP 系统代理，其他平台走环境代理。`proxy.dat` 损坏或不可读时，这两个 CLI 在线命令返回 `STATE_ERROR`，不会静默改为直连。
+供应商库：Windows 上 `state.dat` 用当前用户的 DPAPI 加密，注入器的归属与原值记录共用这份加密库，绝不写进 `settings.json`。代理偏好采用同一安全边界：Windows 上整份 `proxy.dat`（包括可选用户名、密码）用 CurrentUser DPAPI 加密，使用与供应商库不同的附加熵，并以原子替换写入。Linux 没有 DPAPI，`state.dat`、`proxy.dat` 与导出文件都是明文（权限 0600；GUI 注入器仅 Windows 提供）。`proxy.dat` 不会进入导出文件。GUI 首次启动会按默认值创建它；`ClaudeSwitch.exe models` 与 `check` 只读地沿用已保存的 `proxy.dat`。若该文件不存在（例如只从命令行使用、从未运行过 GUI 的新数据目录），CLI 保持原有行为：Windows 走 WinHTTP 系统代理，其他平台走环境代理。`proxy.dat` 损坏或不可读时，这两个 CLI 在线命令返回 `STATE_ERROR`，不会静默改为直连。
 
 ## 安全边界
 

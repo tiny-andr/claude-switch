@@ -1,5 +1,7 @@
 #[cfg(windows)]
 pub mod autostart;
+#[cfg(windows)]
+pub mod console;
 pub mod cli;
 pub mod export;
 pub mod i18n;

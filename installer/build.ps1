@@ -1,7 +1,7 @@
 #requires -Version 7
 <#
 .SYNOPSIS
-Build the release executables and the per-user Windows installer.
+Build the release executable and the per-user Windows installer.
 
 .DESCRIPTION
 Runs `cargo build --release --locked`, then compiles installer\ClaudeSwitch.iss with

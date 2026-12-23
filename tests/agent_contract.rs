@@ -97,7 +97,7 @@ fn release_version_is_consistent_across_all_metadata_sources() {
 }
 
 #[test]
-fn installer_packages_both_release_binaries_and_readme_for_the_current_user() {
+fn installer_packages_the_single_release_binary_and_readme_for_the_current_user() {
     let iss = repo_file("installer/ClaudeSwitch.iss");
     for required in [
         "DefaultDirName={localappdata}\\Programs\\{#AppName}",
@@ -112,7 +112,7 @@ fn installer_packages_both_release_binaries_and_readme_for_the_current_user() {
         assert!(iss.contains(required), "installer lost required setup directive: {required}");
     }
 
-    let files = between(&iss, "[Files]", "[Icons]");
+    let files = between(&iss, "[Files]", "[InstallDelete]");
     let sources: Vec<&str> = files
         .lines()
         .map(str::trim)
@@ -122,10 +122,9 @@ fn installer_packages_both_release_binaries_and_readme_for_the_current_user() {
         sources,
         vec![
             "Source: \"..\\target\\release\\ClaudeSwitch.exe\"; DestDir: \"{app}\"; Flags: ignoreversion",
-            "Source: \"..\\target\\release\\ClaudeSwitchCli.exe\"; DestDir: \"{app}\"; Flags: ignoreversion",
             "Source: \"..\\README.md\"; DestDir: \"{app}\"; Flags: ignoreversion",
         ],
-        "installer [Files] must contain exactly both release exes and the English README"
+        "installer [Files] must contain exactly the single merged release exe and the English README"
     );
     for forbidden in [".pdb", "research", "tmp\\", ".zip", "src\\"] {
         assert!(
@@ -133,6 +132,12 @@ fn installer_packages_both_release_binaries_and_readme_for_the_current_user() {
             "installer [Files] must not package {forbidden:?}"
         );
     }
+
+    let install_delete = between(&iss, "[InstallDelete]", "[Icons]");
+    assert!(
+        install_delete.contains("Type: files; Name: \"{app}\\ClaudeSwitchCli.exe\""),
+        "installer must remove the retired side-by-side CLI left behind by older installs"
+    );
 
     let icons = between(&iss, "[Icons]", "[Run]");
     let start_menu = icons
@@ -219,6 +224,24 @@ fn test_hooks_feature_is_opt_in_and_empty() {
         "unexpected Cargo feature added; review test-hook isolation before changing this contract"
     );
     assert!(repo_file("Cargo.toml").contains("test-hooks = []"));
+}
+
+#[test]
+fn separate_cli_binary_target_is_retired_and_user_docs_point_at_the_main_exe() {
+    let cargo = repo_file("Cargo.toml");
+    assert_eq!(cargo.matches("[[bin]]").count(), 1, "only the ClaudeSwitch executable target may be built");
+    assert!(!cargo.contains("ClaudeSwitchCli"), "Cargo.toml must not define or mention the retired CLI binary target");
+    assert!(
+        !repo_root().join("src/bin/ClaudeSwitchCli.rs").exists(),
+        "the separate CLI entrypoint must stay deleted; CLI behavior lives in the library and is dispatched by src/main.rs"
+    );
+    let main = repo_file("src/main.rs");
+    assert!(main.contains("claude_switch::cli::run(args)"), "main exe must hand CLI arguments to the shared console entry");
+    assert!(main.contains("claude_switch::cli::args_launch_gui(&args)"), "main exe must keep GUI launch detection in the testable CLI module");
+    for doc in ["README.md", "README.zh-CN.md", "docs/cli.md"] {
+        let text = repo_file(doc);
+        assert!(!text.contains("ClaudeSwitchCli"), "{doc} still tells users to run or install the retired ClaudeSwitchCli binary");
+    }
 }
 
 #[test]

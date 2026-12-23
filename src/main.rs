@@ -13,6 +13,7 @@ use claude_switch::instance;
 #[cfg(windows)]
 fn main() {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    // 测试钩子门禁优先于一切生产入口：feature 关闭或参数非法时直接退出 2。
     if args.iter().any(|arg| arg == "--test-mode") {
         #[cfg(feature = "test-hooks")]
         {
@@ -25,6 +26,16 @@ fn main() {
             std::process::exit(2);
         }
     }
+    // 同一个 exe 两个入口：无参数（或登录自启标记）启动原生 GUI，其余参数全部交给无界面 CLI。
+    // CLI 必须在初始化语言、取运行锁和创建任何窗口之前分派；它自己按命令需要取同一把锁。
+    if !claude_switch::cli::args_launch_gui(&args) {
+        std::process::exit(claude_switch::cli::run(args));
+    }
+    run_gui();
+}
+
+#[cfg(windows)]
+fn run_gui() {
     // 语言必须在任何首帧/错误弹窗之前确定（prefs.json → 系统 UI 语言）。
     let _ = i18n::init_default_language();
     // 锁必须覆盖整个 UI 生命周期，且在其他初始化之前获取。
@@ -78,6 +89,6 @@ fn show_message(text: &str, caption: &str, flags: u32) {
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("ClaudeSwitch GUI is Windows-only; use ClaudeSwitchCli on this platform.");
-    std::process::exit(1);
+    // 非 Windows 没有 GUI：同一个 `ClaudeSwitch` 可执行文件只提供无界面控制入口。
+    std::process::exit(claude_switch::cli::run(std::env::args_os().skip(1)));
 }
