@@ -136,44 +136,34 @@ fn real_console_process_contract_providers_errors_and_single_writer_lock() {
     assert!(nothing.stderr.is_empty());
     assert_eq!(stdout_json(&nothing)["error"]["code"], "NOTHING_TO_UNDO");
 
-    // Actual apply path through the production guard. On an idle machine this writes only the
-    // sandbox settings and can be undone; on a busy/unknown machine it must be a clean retryable
-    // CLAUDE_BUSY with zero config change. Both are valid, structured outcomes.
+    // Actual apply path through the production code: writes the sandbox settings directly
+    // without checking for running Claude processes, and undo restores the original bytes.
     let before = fs::read(&sandbox.settings).unwrap();
     let applied = sandbox.run(&["apply", "--provider", &bad_id, "--model", MODEL, "--json"]);
-    let code = exit_code(&applied);
-    eprintln!("production-guard apply outcome: exit={code}");
+    assert_eq!(exit_code(&applied), 0, "stderr={}", String::from_utf8_lossy(&applied.stderr));
+    assert!(applied.stderr.is_empty());
     let value = stdout_json(&applied);
-    if code == 0 {
-        assert_eq!(value["ok"], true);
-        assert_eq!(value["provider_id"], id);
-        assert_eq!(value["model"], MODEL);
-        assert_eq!(value["next_action"], "start_new_session");
-        assert_eq!(value["key_trust"], "approved");
-        let disk: Value = serde_json::from_slice(&fs::read(&sandbox.settings).unwrap()).unwrap();
-        assert_eq!(disk["env"]["ANTHROPIC_MODEL"], MODEL);
-        assert_eq!(disk["env"]["ANTHROPIC_BASE_URL"], "https://new.integration.test");
-        let suffix = claude_switch::settings::key_trust_suffix(KEY).unwrap();
-        let trust_path = sandbox.home.join(".claude.json");
-        let trust: Value = serde_json::from_slice(&fs::read(&trust_path).unwrap()).unwrap();
-        assert_eq!(
-            trust["customApiKeyResponses"]["approved"],
-            serde_json::json!([suffix])
-        );
-        let trust_before_undo = fs::read(&trust_path).unwrap();
-        let undo = sandbox.run(&["undo", "--json"]);
-        assert_eq!(exit_code(&undo), 0, "stderr={}", String::from_utf8_lossy(&undo.stderr));
-        assert_eq!(stdout_json(&undo)["undone_model"], MODEL);
-        assert_eq!(fs::read(&sandbox.settings).unwrap(), before);
-        assert_eq!(fs::read(&trust_path).unwrap(), trust_before_undo, "undo must not touch trust file");
-    } else {
-        assert_eq!(code, 3, "unexpected apply result: {value}");
-        assert_eq!(value["ok"], false);
-        assert_eq!(value["error"]["code"], "CLAUDE_BUSY");
-        assert_eq!(value["error"]["retryable"], true);
-        assert!(applied.stderr.is_empty());
-        assert_eq!(fs::read(&sandbox.settings).unwrap(), before);
-    }
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["provider_id"], id);
+    assert_eq!(value["model"], MODEL);
+    assert_eq!(value["next_action"], "start_new_session");
+    assert_eq!(value["key_trust"], "approved");
+    let disk: Value = serde_json::from_slice(&fs::read(&sandbox.settings).unwrap()).unwrap();
+    assert_eq!(disk["env"]["ANTHROPIC_MODEL"], MODEL);
+    assert_eq!(disk["env"]["ANTHROPIC_BASE_URL"], "https://new.integration.test");
+    let suffix = claude_switch::settings::key_trust_suffix(KEY).unwrap();
+    let trust_path = sandbox.home.join(".claude.json");
+    let trust: Value = serde_json::from_slice(&fs::read(&trust_path).unwrap()).unwrap();
+    assert_eq!(
+        trust["customApiKeyResponses"]["approved"],
+        serde_json::json!([suffix])
+    );
+    let trust_before_undo = fs::read(&trust_path).unwrap();
+    let undo = sandbox.run(&["undo", "--json"]);
+    assert_eq!(exit_code(&undo), 0, "stderr={}", String::from_utf8_lossy(&undo.stderr));
+    assert_eq!(stdout_json(&undo)["undone_model"], MODEL);
+    assert_eq!(fs::read(&sandbox.settings).unwrap(), before);
+    assert_eq!(fs::read(&trust_path).unwrap(), trust_before_undo, "undo must not touch trust file");
 
     // Same single-writer lock as the GUI: while held, a real CLI command must refuse immediately.
     // If the developer already has the GUI open, that condition is already satisfied externally.
@@ -763,4 +753,97 @@ fn real_console_cli_models_and_check_work_against_loopback_mock() {
     assert_eq!(value["error"]["code"], "NETWORK_ERROR");
     assert_eq!(value["error"]["retryable"], true);
     assert!(!String::from_utf8_lossy(&models.stdout).contains(KEY));
+}
+
+#[test]
+fn real_console_injector_applies_new_presets_enforces_confirmation_and_restores() {
+    let sandbox = Sandbox::new();
+    let original = fs::read(&sandbox.settings).unwrap();
+
+    let status = sandbox.run(&["injector", "status", "--json"]);
+    assert_eq!(exit_code(&status), 0, "stderr={}", String::from_utf8_lossy(&status.stderr));
+    assert!(status.stderr.is_empty());
+    let value = stdout_json(&status);
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["schema"], 1);
+    assert_eq!(value["command"], "injector.status");
+    assert_eq!(value["pending"], false);
+    let fields = value["fields"].as_array().unwrap();
+    assert_eq!(fields.len(), 5);
+    assert!(fields.iter().all(|field| field["state"] == "absent" && field["value"].is_null() && field["owned"] == false));
+
+    let applied = sandbox.run(&["injector", "apply", "--hide-attribution", "--disable-auto-updater", "--json"]);
+    assert_eq!(exit_code(&applied), 0, "stderr={}", String::from_utf8_lossy(&applied.stderr));
+    assert!(applied.stderr.is_empty());
+    let value = stdout_json(&applied);
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["command"], "injector.apply");
+    assert_eq!(value["changed_fields"], serde_json::json!(["hide_attribution", "disable_auto_updater"]));
+    assert_eq!(value["next_action"], "start_new_session");
+    let disk: Value = serde_json::from_slice(&fs::read(&sandbox.settings).unwrap()).unwrap();
+    assert_eq!(disk["attribution"], serde_json::json!({"commit": "", "pr": "", "sessionUrl": false}));
+    assert_eq!(disk["env"]["DISABLE_AUTOUPDATER"], "1");
+    assert_eq!(disk["env"]["ANTHROPIC_BASE_URL"], "https://old.integration.test");
+    assert_eq!(disk["env"]["ANTHROPIC_MODEL"], "old-integration-model");
+    let after_apply = fs::read(&sandbox.settings).unwrap();
+
+    let repeated = sandbox.run(&["injector", "apply", "--hide-attribution", "--disable-auto-updater", "--json"]);
+    assert_eq!(exit_code(&repeated), 0);
+    assert_eq!(stdout_json(&repeated)["changed_fields"], serde_json::json!([]));
+    assert_eq!(stdout_json(&repeated)["next_action"], "none");
+    assert_eq!(fs::read(&sandbox.settings).unwrap(), after_apply, "repeat apply is idempotent");
+
+    let status = sandbox.run(&["injector", "status", "--json"]);
+    let value = stdout_json(&status);
+    let fields = value["fields"].as_array().unwrap();
+    assert!(fields[..3].iter().all(|field| field["state"] == "absent" && !field["owned"].as_bool().unwrap()));
+    assert_eq!(fields[3]["id"], "hide_attribution");
+    assert_eq!(fields[3]["value"], r#"{"commit":"","pr":"","sessionUrl":false}"#);
+    assert_eq!(fields[3]["owned"], true);
+    assert_eq!(fields[3]["applied"], true);
+    assert_eq!(fields[4]["id"], "disable_auto_updater");
+    assert_eq!(fields[4]["path"], "env.DISABLE_AUTOUPDATER");
+    assert_eq!(fields[4]["value"], "1");
+    assert_eq!(fields[4]["owned"], true);
+    assert_eq!(fields[4]["applied"], true);
+
+    let human = sandbox.run(&["injector", "status"]);
+    assert_eq!(exit_code(&human), 0);
+    assert!(human.stderr.is_empty());
+    let text = String::from_utf8(human.stdout).unwrap();
+    assert!(text.contains("hide_attribution") && text.contains("disable_auto_updater") && text.contains("APPLIED"));
+    assert!(!text.contains("ANTHROPIC_BASE_URL") && !text.contains("old-integration-model"), "status never dumps unrelated settings");
+
+    let restored = sandbox.run(&["injector", "restore", "--json"]);
+    assert_eq!(exit_code(&restored), 0, "stderr={}", String::from_utf8_lossy(&restored.stderr));
+    let value = stdout_json(&restored);
+    assert_eq!(value["command"], "injector.restore");
+    assert_eq!(value["changed_fields"], serde_json::json!(["hide_attribution", "disable_auto_updater"]));
+    assert_eq!(fs::read(&sandbox.settings).unwrap(), original, "restore returns exact original bytes");
+
+    // A risky adoption and a takeover refusal are both handled by the real executable.
+    fs::write(&sandbox.settings, "{\r\n  \"permissions\": {\"defaultMode\": \"bypassPermissions\"}\r\n}\r\n").unwrap();
+    let risky_before = fs::read(&sandbox.settings).unwrap();
+    let refused = sandbox.run(&["injector", "apply", "--default-mode", "bypassPermissions", "--json"]);
+    assert_eq!(exit_code(&refused), 4);
+    assert!(refused.stderr.is_empty());
+    assert_eq!(stdout_json(&refused)["error"]["code"], "CONFIRM_REQUIRED");
+    assert_eq!(fs::read(&sandbox.settings).unwrap(), risky_before);
+    let adopted = sandbox.run(&["injector", "apply", "--default-mode", "bypassPermissions", "--allow-bypass-permissions", "--json"]);
+    assert_eq!(exit_code(&adopted), 0, "stderr={}", String::from_utf8_lossy(&adopted.stderr));
+    assert_eq!(stdout_json(&adopted)["changed_fields"], serde_json::json!([]));
+    assert_eq!(fs::read(&sandbox.settings).unwrap(), risky_before);
+    let released = sandbox.run(&["injector", "restore", "--json"]);
+    assert_eq!(exit_code(&released), 0);
+    assert_eq!(fs::read(&sandbox.settings).unwrap(), risky_before);
+
+    let external = "{\r\n  \"attribution\": {\"commit\": \"external-cli-marker\", \"pr\": \"\", \"sessionUrl\": true},\r\n  \"theme\": \"light\"\r\n}\r\n";
+    fs::write(&sandbox.settings, external).unwrap();
+    let refused = sandbox.run(&["injector", "apply", "--hide-attribution", "--json"]);
+    assert_eq!(exit_code(&refused), 4);
+    assert!(refused.stderr.is_empty());
+    let value = stdout_json(&refused);
+    assert_eq!(value["error"]["code"], "CONFIRM_REQUIRED");
+    assert!(!String::from_utf8_lossy(&refused.stdout).contains("external-cli-marker"), "external config values never reach CLI output");
+    assert_eq!(fs::read_to_string(&sandbox.settings).unwrap(), external);
 }

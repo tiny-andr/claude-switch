@@ -237,7 +237,7 @@ fn tone_text(tone: Tone) -> u32 {
     }
 }
 
-/// Workspace for the settings injector: four closed dropdown rows followed by a scope /
+/// Workspace for the settings injector: five closed dropdown rows followed by a scope /
 /// warning / result line. The dropdown list paints last so it can float above neighbouring
 /// rows; its geometry comes from the same `InjectorGeometry` used for hit testing.
 fn paint_injector(c: &mut Canvas, vm: &ToolsVm, g: &ToolsGeometry, ig: &InjectorGeometry, inj: &InjectorVm, card_bg: u32) {
@@ -883,23 +883,38 @@ mod tests {
 
     fn sample_injector_vm(open_row: Option<usize>) -> InjectorVm {
         use claude_switch::inject::{InjectorField as F, InjectorOwnership, InjectorValue};
-        let owned = InjectorOwnership { field: F::AutoCompactWindow, written: "400000".into(), original: Some("200000".into()) };
+        let owned = InjectorOwnership { field: F::DisableArtifact, written: "1".into(), original: None };
         let mut rows = Vec::new();
         for field in F::ALL {
-            let is_owned = field == F::AutoCompactWindow;
+            let is_owned = field == F::DisableArtifact;
+            let title = match field {
+                F::DisableArtifact => "inject.field.artifact",
+                F::DefaultMode => "inject.field.mode",
+                F::DisableNonessentialTraffic => "inject.field.traffic",
+                F::HideAttribution => "inject.field.attribution",
+                F::DisableAutoUpdater => "inject.field.autoupdater",
+                F::AutoCompactWindow => "inject.field.compact",
+            };
+            let (observed, staged) = if is_owned {
+                (InjectorValue::Text("1".into()), Some("1".into()))
+            } else if field == F::DisableNonessentialTraffic {
+                (InjectorValue::Text("0".into()), Some("0".into()))
+            } else if field == F::HideAttribution {
+                let hidden = claude_switch::inject::HIDDEN_ATTRIBUTION_JSON;
+                (InjectorValue::Object(hidden.into()), Some(hidden.into()))
+            } else if field == F::DisableAutoUpdater {
+                (InjectorValue::Text("0".into()), None)
+            } else {
+                (InjectorValue::Text("default".into()), None)
+            };
             rows.push(InjectorRowVm {
                 field,
-                title: t(match field {
-                    F::AutoCompactWindow => "inject.field.compact",
-                    F::DisableArtifact => "inject.field.artifact",
-                    F::DefaultMode => "inject.field.mode",
-                    F::DisableNonessentialTraffic => "inject.field.traffic",
-                }).into(),
-                raw_path: field.env_key().map(|k| format!("env.{k}")).unwrap_or_else(|| "permissions.defaultMode".into()),
-                observed: InjectorValue::Text(if is_owned { "400000".into() } else if field == F::DisableNonessentialTraffic { "0".into() } else { "default".into() }),
+                title: t(title).into(),
+                raw_path: field.json_path().into(),
+                observed,
                 owned: is_owned.then(|| owned.clone()),
-                staged: if is_owned { Some("400000".into()) } else if field == F::DisableNonessentialTraffic { Some("1".into()) } else { None },
-                status: if is_owned { tf("inject.status.injected_before", &[("value", "\"200000\"")]) } else { tf("inject.status.external", &[("value", "\"on disk\"")]) },
+                staged,
+                status: if is_owned { t("inject.status.injected_absent").into() } else { tf("inject.status.external", &[("value", "\"on disk\"")]) },
                 tone: if is_owned { Tone::Success } else { Tone::Info },
             });
         }
@@ -933,12 +948,12 @@ mod tests {
         use claude_switch::i18n::Lang;
         for lang in [Lang::En, Lang::ZhCn] {
             i18n::with_lang(lang, || {
-                for open in [None, Some(0), Some(1), Some(2), Some(3)] {
+                for open in [None, Some(0), Some(1), Some(2), Some(3), Some(4)] {
                     let inj = sample_injector_vm(open);
                     let mut vm = sample_injector_tools(inj.clone());
                     if let Some(row) = open {
-                        vm.focus = Some(if row == 2 { 2 } else { 0 });
-                        vm.hover = Some(Hit::ToolsInjectOption(row, if row == 2 { 2 } else { 0 }));
+                        vm.focus = Some(row);
+                        vm.hover = Some(Hit::ToolsInjectOption(row, if row == 1 { 2 } else { 0 }));
                     } else {
                         vm.hover = Some(Hit::ToolsInjectOpen(2));
                         vm.pressed = Some(Hit::ToolsInjectApply);
@@ -947,14 +962,14 @@ mod tests {
                     for (w, h, scale) in [(1000.0f32, 720.0f32, 1.0f32), (1252.0, 920.0, 1.5)] {
                         let g = tools_layout(w, h, &vm);
                         let ig = g.injector.as_ref().expect("injector geometry");
-                        assert_eq!(ig.rows.len(), 4);
+                        assert_eq!(ig.rows.len(), 5);
                         for (i, rg) in ig.rows.iter().enumerate() {
                             assert!(rg.row.x >= g.card.x && rg.row.right() <= g.card.right() && rg.row.y >= g.divider_y && rg.row.bottom() <= g.card.bottom(), "{lang:?} {open:?}: row {i} inside card");
                             assert!(rg.select.x >= rg.row.x && rg.select.right() <= rg.row.right() && rg.select.y >= rg.row.y && rg.select.bottom() <= rg.row.bottom());
                             assert!(rg.title.right() <= rg.select.x && rg.raw_path.right() <= rg.select.x);
                         }
                         let hr = ig.hint.unwrap();
-                        assert!(hr.y > ig.rows[3].row.bottom() && hr.bottom() <= g.card.bottom() + 0.01, "{lang:?} {open:?}: hint clears rows and stays in card");
+                        assert!(hr.y > ig.rows[4].row.bottom() && hr.bottom() <= g.card.bottom() + 0.01, "{lang:?} {open:?}: hint clears rows and stays in card");
                         assert!(ig.viewer_btn.is_some() && ig.restore_btn.is_some() && ig.apply_btn.is_some());
                         // Injector actions are part of this card only, below its explanation and
                         // well clear of the dropdown lists. No installer-style outer footer exists.
@@ -982,7 +997,8 @@ mod tests {
                             let targets = g.focus_targets(&vm);
                             assert_eq!(targets.iter().map(|t| t.0).collect::<Vec<_>>(), vec![
                                 Hit::ToolsItem(0), Hit::ToolsItem(1),
-                                Hit::ToolsInjectOpen(0), Hit::ToolsInjectOpen(1), Hit::ToolsInjectOpen(2), Hit::ToolsInjectOpen(3),
+                                Hit::ToolsInjectOpen(0), Hit::ToolsInjectOpen(1), Hit::ToolsInjectOpen(2),
+                                Hit::ToolsInjectOpen(3), Hit::ToolsInjectOpen(4),
                                 Hit::ToolsInjectApply, Hit::ToolsInjectRestoreAll, Hit::ToolsInjectViewer,
                             ]);
                             for (hit, r) in &targets {
@@ -994,12 +1010,13 @@ mod tests {
                         paint_tools(&mut c, &vm, &g, w, h);
                     }
                 }
-                // Every friendly label carries its exact raw JSON string.
-                for raw in ["200000", "400000", "600000", "800000", "1000000"] {
-                    assert!(injector_value_label(claude_switch::inject::InjectorField::AutoCompactWindow, raw).contains(&format!("\"{raw}\"")));
-                }
+                // Every friendly label carries its exact raw JSON string. The retired
+                // compact-window field has no friendly label: any leftover value shows raw.
+                assert_eq!(injector_value_label(claude_switch::inject::InjectorField::AutoCompactWindow, "400000"), "400000");
                 assert!(injector_value_label(claude_switch::inject::InjectorField::DisableArtifact, "1").contains("\"1\""));
                 assert!(injector_value_label(claude_switch::inject::InjectorField::DisableNonessentialTraffic, "1").contains("\"1\""));
+                assert!(injector_value_label(claude_switch::inject::InjectorField::DisableAutoUpdater, "1").contains("\"1\""));
+                assert!(injector_value_label(claude_switch::inject::InjectorField::HideAttribution, claude_switch::inject::HIDDEN_ATTRIBUTION_JSON).contains("AI"));
                 for raw in ["default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"] {
                     assert!(injector_value_label(claude_switch::inject::InjectorField::DefaultMode, raw).contains(&format!("\"{raw}\"")));
                 }
@@ -1060,16 +1077,16 @@ mod tests {
                 let mut inj = sample_injector_vm(None);
                 let field = F::DefaultMode;
                 let verbose = tf("inject.status.external", &[("value", &injector_value_label(field, "bypassPermissions"))]);
-                inj.rows[2].status = verbose.clone();
-                inj.rows[2].tone = Tone::Info;
+                inj.rows[1].status = verbose.clone();
+                inj.rows[1].tone = Tone::Info;
                 let mut vm = sample_injector_tools(inj);
                 vm.focus = Some(0);
                 let (w, h) = (1000.0f32, 720.0f32);
                 let g = tools_layout(w, h, &vm);
                 let ig = g.injector.as_ref().unwrap();
-                let status = ig.rows[2].status;
+                let status = ig.rows[1].status;
                 assert!(status.w > 560.0, "status gets its own almost-full-width lane");
-                assert_eq!(g.hit(status.x + 2.0, status.cy(), &vm), Some(Hit::ToolsInjectInfo(2)));
+                assert_eq!(g.hit(status.x + 2.0, status.cy(), &vm), Some(Hit::ToolsInjectInfo(1)));
                 let targets = g.focus_targets(&vm);
                 assert!(targets.iter().all(|(hit, _)| !matches!(hit, Hit::ToolsInjectInfo(_))), "explanation is hover-only, never a keyboard/click action");
                 assert_eq!(g.focused_hit(&vm), Some(Hit::ToolsItem(0)), "focus order is unchanged");
@@ -1077,7 +1094,7 @@ mod tests {
                 let mut neutral = Canvas::new(w as i32, h as i32, 1.0);
                 neutral.clear(BG);
                 paint_tools(&mut neutral, &vm, &g, w, h);
-                vm.hover = Some(Hit::ToolsInjectInfo(2));
+                vm.hover = Some(Hit::ToolsInjectInfo(1));
                 let mut hovered = Canvas::new(w as i32, h as i32, 1.0);
                 hovered.clear(BG);
                 paint_tools(&mut hovered, &vm, &g, w, h);

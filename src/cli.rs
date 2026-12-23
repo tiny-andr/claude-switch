@@ -1,6 +1,6 @@
 //! 无界面控制入口：`ClaudeSwitchCli.exe`。
 //!
-//! 与 GUI 共用 `AppService`（同一加密供应商库、同一 Claude 配置、同一会话保护与撤销历史），
+//! 与 GUI 共用 `AppService`（同一加密供应商库、同一 Claude 配置、同一写前日志、崩溃恢复与撤销历史），
 //! 并共用 GUI 的单实例互斥体：同一 Windows 登录会话内 GUI 或另一条 CLI 命令占用时直接返回
 //! `APP_BUSY`，不让两个持有旧内存快照的进程互相覆盖供应商库。
 //!
@@ -18,6 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use zeroize::Zeroizing;
 
+use crate::inject::{self, InjectorField, InjectorInspection, InjectorSelections, InjectorValue};
 use crate::instance::{InstanceError, InstanceGuard};
 use crate::model::{
     apply_default_model, validate_provider_draft, AppData, AuthMode, Provider, ProviderDraft,
@@ -25,7 +26,7 @@ use crate::model::{
 };
 use crate::netcheck::{self, KeyCheckResult, KeyCheckStatus, ModelListResult, ModelListStatus};
 use crate::proxy;
-use crate::service::{self, AppService, ApplyError, ApplyErrorKind, ApplyOutcome};
+use crate::service::{self, AppService, ApplyError, ApplyOutcome};
 use crate::vault::{self, Vault};
 
 pub const SCHEMA: u32 = 1;
@@ -88,6 +89,14 @@ enum Command {
     Import { input: PathBuf, json: bool },
     ToolsStatus { json: bool },
     ToolsInstall { json: bool },
+    InjectorStatus { json: bool },
+    InjectorApply {
+        selections: InjectorSelections,
+        allow_takeover: bool,
+        allow_bypass: bool,
+        json: bool,
+    },
+    InjectorRestore { json: bool },
 }
 
 impl Command {
@@ -106,6 +115,9 @@ impl Command {
                 | Self::Import { json: true, .. }
                 | Self::ToolsStatus { json: true }
                 | Self::ToolsInstall { json: true }
+                | Self::InjectorStatus { json: true }
+                | Self::InjectorApply { json: true, .. }
+                | Self::InjectorRestore { json: true }
         )
     }
 
@@ -124,6 +136,9 @@ impl Command {
             Self::Import { .. } => Some("import"),
             Self::ToolsStatus { .. } => Some("tools.status"),
             Self::ToolsInstall { .. } => Some("tools.install"),
+            Self::InjectorStatus { .. } => Some("injector.status"),
+            Self::InjectorApply { .. } => Some("injector.apply"),
+            Self::InjectorRestore { .. } => Some("injector.restore"),
         }
     }
 }
@@ -165,17 +180,6 @@ impl CliFailure {
             message: "An unresolved interrupted write is pending; nothing was changed.".into(),
             hint: "Open ClaudeSwitch.exe to review it before retrying.",
             retryable: false,
-        }
-    }
-
-    fn session_busy(verb: &str) -> Self {
-        let message = format!("Claude sessions are active or their state is unknown; nothing was {verb}.");
-        Self {
-            exit: EXIT_BUSY,
-            code: "CLAUDE_BUSY",
-            message,
-            hint: "Wait until active Claude sessions finish or interrupt them, then retry.",
-            retryable: true,
         }
     }
 
@@ -345,10 +349,10 @@ impl CliFailure {
     }
 }
 
-/// 运行期后端。真实实现持有单写者锁；单测可替换为带注入 guard 的隔离服务。
+/// 运行期后端。真实实现持有单写者锁；单测可替换为使用临时路径的隔离后端。
 trait Backend {
     fn open(&mut self) -> Result<AppService, CliFailure>;
-    /// 只取本地供应商库路径（export/import 不打开 Claude 配置、不运行会话 guard）。
+    /// 只取本地供应商库路径（export/import 不打开 Claude 配置、不写入任何文件）。
     fn vault_path(&mut self) -> Result<PathBuf, CliFailure>;
     fn apply(&mut self, service: &mut AppService, provider_id: u64, model: &str) -> Result<ApplyOutcome, ApplyError>;
     fn undo(&mut self, service: &mut AppService) -> Result<SwitchRecord, String>;
@@ -363,6 +367,16 @@ trait Backend {
 
     fn tool_install(&mut self) -> Result<crate::tools::InstallOutcome, CliFailure> {
         Err(CliFailure::state_error("Tool installation is unavailable in this backend", "not implemented"))
+    }
+
+    fn update_injector(
+        &mut self,
+        service: &mut AppService,
+        selections: &[(InjectorField, Option<String>)],
+        allow_takeover: bool,
+        allow_bypass: bool,
+    ) -> Result<Vec<InjectorField>, String> {
+        service.update_injector(selections, allow_takeover, allow_bypass)
     }
 }
 
@@ -529,6 +543,7 @@ fn execute_args(args: &[OsString], backend: &mut dyn Backend) -> Rendered {
                 Some("export") => Some("export"),
                 Some("import") => Some("import"),
                 Some("tools") => Some("tools"),
+                Some("injector") => Some("injector"),
                 _ => None,
             });
             return Rendered::failure(name, &failure, json_hint);
@@ -550,6 +565,14 @@ fn execute_args(args: &[OsString], backend: &mut dyn Backend) -> Rendered {
         Command::Import { input, .. } => command_import(backend, input, json),
         Command::ToolsStatus { .. } => command_tools_status(backend, json),
         Command::ToolsInstall { .. } => command_tools_install(backend, json),
+        Command::InjectorStatus { .. } => command_injector_status(backend, json),
+        Command::InjectorApply { selections, allow_takeover, allow_bypass, .. } => {
+            command_injector_change(backend, selections, *allow_takeover, *allow_bypass, "injector.apply", json)
+        }
+        Command::InjectorRestore { .. } => {
+            let selections = inject::empty_selections();
+            command_injector_change(backend, &selections, false, false, "injector.restore", json)
+        }
     };
     match result {
         Ok(stdout) => Rendered::ok(stdout),
@@ -609,6 +632,7 @@ fn parse_args(args: &[OsString]) -> Result<Command, CliFailure> {
         "export" => parse_export(&rest[1..], json),
         "import" => parse_import(&rest[1..], json),
         "tools" => parse_tools(&rest[1..], json),
+        "injector" => parse_injector(&rest[1..], json),
         _ => Err(CliFailure::usage("Unknown command or option.")),
     }
 }
@@ -621,6 +645,79 @@ fn parse_tools(args: &[&str], json: bool) -> Result<Command, CliFailure> {
             "tools supports: status claude-code [--json] | install claude-code [--json].",
         )),
     }
+}
+
+fn parse_injector(args: &[&str], json: bool) -> Result<Command, CliFailure> {
+    match args {
+        ["status"] => Ok(Command::InjectorStatus { json }),
+        ["restore"] => Ok(Command::InjectorRestore { json }),
+        ["apply", rest @ ..] => parse_injector_apply(rest, json),
+        _ => Err(CliFailure::usage(
+            "injector supports: status [--json] | restore [--json] | apply <preset flags> [--takeover] [--allow-bypass-permissions] [--json].",
+        )),
+    }
+}
+
+/// `injector apply` declares the complete desired state. Every named preset is written (or
+/// explicitly adopted when already equal); omitted presets are restored only if this tool owns
+/// them. Existing unmanaged values for omitted presets are never touched.
+fn parse_injector_apply(args: &[&str], json: bool) -> Result<Command, CliFailure> {
+    let mut selections = inject::empty_selections();
+    let mut seen = [false; InjectorField::ALL.len()];
+    let mut allow_takeover = false;
+    let mut allow_bypass = false;
+    let mut i = 0;
+    while i < args.len() {
+        let (opt, inline) = split_option(args[i]);
+        if matches!(opt, "--takeover" | "--allow-bypass-permissions") {
+            if inline.is_some() {
+                return Err(CliFailure::usage(format!("{opt} does not take a value.")));
+            }
+            let slot = if opt == "--takeover" { &mut allow_takeover } else { &mut allow_bypass };
+            if *slot {
+                return Err(CliFailure::usage(format!("Duplicate {opt}.")));
+            }
+            *slot = true;
+            i += 1;
+            continue;
+        }
+        let field = match opt {
+            "--disable-artifact" => InjectorField::DisableArtifact,
+            "--default-mode" => InjectorField::DefaultMode,
+            "--disable-nonessential-traffic" => InjectorField::DisableNonessentialTraffic,
+            "--hide-attribution" => InjectorField::HideAttribution,
+            "--disable-auto-updater" => InjectorField::DisableAutoUpdater,
+            _ => return Err(CliFailure::usage("Invalid option for injector apply.")),
+        };
+        let index = InjectorField::ALL.iter().position(|candidate| *candidate == field).unwrap_or(0);
+        if seen[index] {
+            return Err(CliFailure::usage(format!("Duplicate {opt}.")));
+        }
+        seen[index] = true;
+        let value = if field == InjectorField::DefaultMode {
+            take_value(args, &mut i, inline, opt, "a permission mode")?.to_string()
+        } else {
+            if inline.is_some() {
+                return Err(CliFailure::usage(format!("{opt} does not take a value.")));
+            }
+            i += 1;
+            // Every single-valued preset has exactly one reviewed stored form.
+            field.allowed().first().copied().unwrap_or_default().to_string()
+        };
+        if !field.accepts(&value) {
+            return Err(CliFailure::usage(format!(
+                "Unsupported value for {opt}. Allowed: {}.",
+                field.allowed().join(", ")
+            )));
+        }
+        selections[index] = (field, Some(value));
+    }
+    if !seen.iter().any(|chosen| *chosen) {
+        return Err(CliFailure::usage(
+            "injector apply requires at least one preset: --disable-artifact, --default-mode <MODE>, --disable-nonessential-traffic, --hide-attribution, --disable-auto-updater. Use injector restore to restore every managed field.",
+        ));
+    }
+    Ok(Command::InjectorApply { selections, allow_takeover, allow_bypass, json })
 }
 
 fn parse_add(args: &[&str], json: bool) -> Result<Command, CliFailure> {
@@ -1017,6 +1114,8 @@ USAGE\n\
   ClaudeSwitchCli export --out <FILE> [--force] [--json]\n\
   ClaudeSwitchCli import --in <FILE> [--json]\n\
   ClaudeSwitchCli tools <status|install> claude-code [--json]\n\
+  ClaudeSwitchCli injector status|restore [--json]\n\
+  ClaudeSwitchCli injector apply <presets> [--takeover] [--allow-bypass-permissions] [--json]\n\
   ClaudeSwitchCli --version | --help\n\
 COMMANDS\n\
   providers  List saved providers/models; current=yes marks the on-disk config.\n\
@@ -1028,10 +1127,11 @@ COMMANDS\n\
   export     Write visible providers to a plaintext JSON file (contains keys; 0600 on Unix).\n\
   import     Merge providers from an export file into the vault; never touches Claude config.\n\
   tools status|install  Read Claude Code version/path/update hint, or install native latest (no-op if present).\n\
+  injector   Inspect, apply, or restore reversible Claude settings presets (apply flags: --disable-artifact, --default-mode <MODE>, --disable-nonessential-traffic, --hide-attribution, --disable-auto-updater).\n\
 \n\
 CONTRACT\n\
   Key flags for add/edit: --key-file <FILE> (or -), --key-stdin, or piped stdin; --key <KEY> exists but lands in history/ps.\n\
-  Close the GUI before commands that write state. apply/undo keep session guards; start a new session after applying.\n\
+  Close the GUI before commands that write state. apply/undo write Claude config directly (no running-session check); start a new session after applying.\n\
   --json prints one compact object on stdout, including errors. Keys are never printed.\n\
   Exit: 0 ok (already active/installed counts), 2 usage/not found/invalid input, 3 busy/retry, 4 blocked, 5 failure.\n",
         env!("CARGO_PKG_VERSION")
@@ -1246,6 +1346,40 @@ struct CheckDto {
     http_status: Option<u16>,
     elapsed_ms: u64,
     summary: String,
+}
+
+#[derive(Serialize)]
+struct InjectorFieldDto {
+    id: &'static str,
+    path: &'static str,
+    #[serde(rename = "type")]
+    value_type: &'static str,
+    allowed: Vec<&'static str>,
+    /// `absent`, `present` (value is one of the closed presets), `other` (a different value,
+    /// deliberately not echoed), or `unsupported` (wrong JSON type).
+    state: &'static str,
+    /// Only a value from the closed preset list is ever emitted, never an arbitrary external value.
+    value: Option<String>,
+    owned: bool,
+    applied: bool,
+}
+
+#[derive(Serialize)]
+struct InjectorStatusDto {
+    ok: bool,
+    schema: u32,
+    command: &'static str,
+    pending: bool,
+    fields: Vec<InjectorFieldDto>,
+}
+
+#[derive(Serialize)]
+struct InjectorChangeDto {
+    ok: bool,
+    schema: u32,
+    command: &'static str,
+    changed_fields: Vec<String>,
+    next_action: &'static str,
 }
 
 fn command_providers(backend: &mut dyn Backend, json: bool) -> Result<String, CliFailure> {
@@ -1864,42 +1998,29 @@ fn command_apply(backend: &mut dyn Backend, provider_id: u64, model: &str, json:
 }
 
 fn map_apply_error(error: ApplyError) -> CliFailure {
-    match error.kind {
-        ApplyErrorKind::SessionNotIdle => CliFailure::session_busy("written"),
-        ApplyErrorKind::Other => {
-            if error.message == service::PENDING_BLOCKED_MESSAGE {
-                CliFailure::pending_write()
-            } else if error.message.starts_with(APPLY_PARTIAL_PREFIX) {
-                CliFailure {
-                    exit: EXIT_FAILURE,
-                    code: "PARTIAL_WRITE",
-                    message: "Claude config was updated, but saving local history failed.".into(),
-                    hint: "Do not retry blindly; open ClaudeSwitch.exe to verify and recover.",
-                    retryable: false,
-                }
-            } else {
-                CliFailure {
-                    exit: EXIT_FAILURE,
-                    code: "APPLY_FAILED",
-                    message: clip(&error.message, 320),
-                    hint: "Fix the reported issue before retrying. Nothing was written unless the message says otherwise.",
-                    retryable: false,
-                }
-            }
+    if error.message == service::PENDING_BLOCKED_MESSAGE {
+        CliFailure::pending_write()
+    } else if error.message.starts_with(APPLY_PARTIAL_PREFIX) {
+        CliFailure {
+            exit: EXIT_FAILURE,
+            code: "PARTIAL_WRITE",
+            message: "Claude config was updated, but saving local history failed.".into(),
+            hint: "Do not retry blindly; open ClaudeSwitch.exe to verify and recover.",
+            retryable: false,
+        }
+    } else {
+        CliFailure {
+            exit: EXIT_FAILURE,
+            code: "APPLY_FAILED",
+            message: clip(&error.message, 320),
+            hint: "Fix the reported issue before retrying. Nothing was written unless the message says otherwise.",
+            retryable: false,
         }
     }
 }
 
-fn is_guard_message(message: &str) -> bool {
-    message.starts_with("检测到 Claude 会话正在回复或执行任务")
-        || message.starts_with("检测到正在运行的 Claude 会话")
-        || message.starts_with("无法确认 Claude 会话是否空闲")
-}
-
 fn map_undo_error(message: &str) -> CliFailure {
-    if is_guard_message(message) {
-        CliFailure::session_busy("undone")
-    } else if message == service::PENDING_BLOCKED_MESSAGE {
+    if message == service::PENDING_BLOCKED_MESSAGE {
         CliFailure::pending_write()
     } else if message.starts_with("没有可撤销的切换") {
         CliFailure {
@@ -1950,6 +2071,188 @@ fn command_undo(backend: &mut dyn Backend, json: bool) -> Result<String, CliFail
     } else {
         Ok(human_undo(&dto))
     }
+}
+
+fn injector_fields(inspection: &InjectorInspection) -> Vec<InjectorFieldDto> {
+    InjectorField::ALL
+        .into_iter()
+        .map(|field| {
+            let observed = inspection.value(field);
+            let (state, value) = match observed {
+                InjectorValue::Absent => ("absent", None),
+                InjectorValue::Text(text) | InjectorValue::Object(text) if field.accepts(text) => {
+                    ("present", Some(text.clone()))
+                }
+                InjectorValue::Unsupported => ("unsupported", None),
+                // Deliberately never echo a value outside the reviewed closed presets.
+                _ => ("other", None),
+            };
+            let owned = inspection.meta.owned(field);
+            InjectorFieldDto {
+                id: field.id(),
+                path: field.json_path(),
+                value_type: if field.is_object() { "object" } else { "string" },
+                allowed: field.allowed().to_vec(),
+                state,
+                value,
+                owned: owned.is_some(),
+                applied: owned.is_some_and(|entry| observed.matches_stored(field, &entry.written)),
+            }
+        })
+        .collect()
+}
+
+fn command_injector_status(backend: &mut dyn Backend, json: bool) -> Result<String, CliFailure> {
+    let service = backend.open()?;
+    let inspection = service.inspect_injector().map_err(|_| CliFailure {
+        exit: EXIT_FAILURE,
+        code: "STATE_ERROR",
+        message: "Unable to read Claude settings for the injector.".into(),
+        hint: "Make sure the Claude settings file exists, is readable, and is valid JSON, then retry.",
+        retryable: false,
+    })?;
+    let dto = InjectorStatusDto {
+        ok: true,
+        schema: SCHEMA,
+        command: "injector.status",
+        pending: service.pending(),
+        fields: injector_fields(&inspection),
+    };
+    if json {
+        Ok(compact_json(&dto))
+    } else {
+        Ok(human_injector_status(&dto))
+    }
+}
+
+/// Translate backend failures into fixed CLI messages. The service's detailed text can contain an
+/// existing external value (takeover refusal); that value is configuration content and is never
+/// forwarded to stdout or stderr. Callers can read `injector status --json` for preset states.
+fn map_injector_update_error(message: &str) -> CliFailure {
+    if message == service::PENDING_BLOCKED_MESSAGE {
+        CliFailure::pending_write()
+    } else if message.starts_with("Claude 配置已更新，但本地注入记录保存失败") {
+        CliFailure {
+            exit: EXIT_FAILURE,
+            code: "PARTIAL_WRITE",
+            message: "Claude settings were updated, but saving local injector records failed.".into(),
+            hint: "Do not retry blindly; open ClaudeSwitch.exe to verify and recover before making more changes.",
+            retryable: false,
+        }
+    } else if message.contains("已被其他程序修改或删除") {
+        CliFailure {
+            exit: EXIT_BLOCKED,
+            code: "INJECTOR_CONFLICT",
+            message: "A managed injector field was changed or removed outside ClaudeSwitch; nothing was written.".into(),
+            hint: "Review Claude settings and resolve the external edit before retrying.",
+            retryable: false,
+        }
+    } else if message.contains("已有其他值") {
+        CliFailure {
+            exit: EXIT_BLOCKED,
+            code: "CONFIRM_REQUIRED",
+            message: "An existing value differs from the requested injector preset; nothing was written.".into(),
+            hint: "Review Claude settings, then pass --takeover to replace it. The original value is remembered for restore.",
+            retryable: false,
+        }
+    } else if message.contains("bypassPermissions 会跳过") {
+        CliFailure {
+            exit: EXIT_BLOCKED,
+            code: "CONFIRM_REQUIRED",
+            message: "bypassPermissions skips most permission prompts and safety checks; nothing was written.".into(),
+            hint: "Pass --allow-bypass-permissions only if you explicitly accept that risk.",
+            retryable: false,
+        }
+    } else if message.contains("现有值不是") {
+        CliFailure {
+            exit: EXIT_BLOCKED,
+            code: "INJECTOR_UNSUPPORTED",
+            message: "An existing value has a JSON type or structure the injector cannot take over; nothing was written.".into(),
+            hint: "Change or remove that value in Claude settings yourself, then retry.",
+            retryable: false,
+        }
+    } else if message.starts_with("保存注入记录失败")
+        || message.starts_with("无法保存配置注入写前日志")
+        || message.starts_with("写入 Claude 配置失败")
+    {
+        CliFailure {
+            exit: EXIT_FAILURE,
+            code: "INJECTOR_FAILED",
+            message: "The injector could not save its records or update Claude settings; the change was not committed.".into(),
+            hint: "Check Claude settings permissions/format and local app data, then run injector status before retrying.",
+            retryable: false,
+        }
+    } else {
+        CliFailure {
+            exit: EXIT_FAILURE,
+            code: "STATE_ERROR",
+            message: "Unable to inspect or update Claude settings for the injector.".into(),
+            hint: "Check that Claude settings and local app data are readable, valid, and writable.",
+            retryable: false,
+        }
+    }
+}
+
+fn command_injector_change(
+    backend: &mut dyn Backend,
+    selections: &[(InjectorField, Option<String>)],
+    allow_takeover: bool,
+    allow_bypass: bool,
+    command: &'static str,
+    json: bool,
+) -> Result<String, CliFailure> {
+    let mut service = backend.open()?;
+    if service.pending() {
+        return Err(CliFailure::pending_write());
+    }
+    let changed = backend
+        .update_injector(&mut service, selections, allow_takeover, allow_bypass)
+        .map_err(|message| map_injector_update_error(&message))?;
+    let changed_fields: Vec<String> = changed.iter().map(|field| field.id().to_string()).collect();
+    let next_action = if changed_fields.is_empty() { "none" } else { "start_new_session" };
+    let dto = InjectorChangeDto {
+        ok: true,
+        schema: SCHEMA,
+        command,
+        changed_fields,
+        next_action,
+    };
+    if json {
+        Ok(compact_json(&dto))
+    } else {
+        Ok(human_injector_change(&dto))
+    }
+}
+
+fn human_injector_status(dto: &InjectorStatusDto) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{:<31}  {:<12}  {:<5}  {:<7}  VALUE", "FIELD", "STATE", "OWNED", "APPLIED");
+    for field in &dto.fields {
+        let _ = writeln!(
+            out,
+            "{:<31}  {:<12}  {:<5}  {:<7}  {}",
+            field.id,
+            field.state,
+            if field.owned { "yes" } else { "no" },
+            if field.applied { "yes" } else { "no" },
+            field.value.as_deref().unwrap_or("-"),
+        );
+    }
+    if dto.pending {
+        out.push_str("WARNING: unresolved interrupted write (pending); injector changes are blocked.\n");
+    }
+    out
+}
+
+fn human_injector_change(dto: &InjectorChangeDto) -> String {
+    if dto.changed_fields.is_empty() {
+        return "Injector: no settings changed.\n".to_string();
+    }
+    let mut out = String::new();
+    out.push_str(if dto.command == "injector.restore" { "Injector restored.\n" } else { "Injector updated.\n" });
+    let _ = writeln!(out, "changed: {}", dto.changed_fields.join(", "));
+    out.push_str("next: start a new Claude Code session.\n");
+    out
 }
 
 fn command_export(
@@ -2279,6 +2582,7 @@ fn clip(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inject::HIDDEN_ATTRIBUTION_JSON;
     use crate::model::{AuthMode, ProviderDraft};
     use serde_json::Value;
     use std::fs;
@@ -2291,7 +2595,6 @@ mod tests {
     const OLD_MODEL: &str = "claude-cli-old-model";
     const NEW_MODEL: &str = "claude-cli-new-model";
     const SECOND_MODEL: &str = "claude-cli-second-model";
-    const BUSY: &str = "检测到 Claude 会话正在回复或执行任务（PID 4242），请等当前回复结束后再切换或撤销";
 
     struct CliEnv {
         dir: PathBuf,
@@ -2346,18 +2649,16 @@ mod tests {
         }
     }
 
-    /// 隔离后端：用注入 guard 的库入口跑完整的 CLI 分发/输出/写盘，而不访问真实配置或进程。
+    /// 隔离后端：用临时路径的库入口跑完整的 CLI 分发/输出/写盘，而不访问真实配置或进程。
     struct TestBackend {
         settings: PathBuf,
-        guard_error: Option<String>,
         vault: PathBuf,
     }
 
     impl TestBackend {
-        fn new(env: &CliEnv, guard_error: Option<&str>) -> Self {
+        fn new(env: &CliEnv) -> Self {
             Self {
                 settings: env.settings.clone(),
-                guard_error: guard_error.map(str::to_string),
                 vault: env.vault.clone(),
             }
         }
@@ -2374,21 +2675,11 @@ mod tests {
         }
 
         fn apply(&mut self, service: &mut AppService, provider_id: u64, model: &str) -> Result<ApplyOutcome, ApplyError> {
-            let failure = self.guard_error.clone();
-            let mut guard = || match &failure {
-                Some(message) => Err(message.clone()),
-                None => Ok(()),
-            };
-            service.apply_with_guard(provider_id, model, &mut guard)
+            service.apply(provider_id, model)
         }
 
         fn undo(&mut self, service: &mut AppService) -> Result<SwitchRecord, String> {
-            let failure = self.guard_error.clone();
-            let mut guard = || match &failure {
-                Some(message) => Err(message.clone()),
-                None => Ok(()),
-            };
-            service.undo_last_with_guard(&mut guard)
+            service.undo_last()
         }
     }
 
@@ -2412,8 +2703,8 @@ mod tests {
         args.iter().map(OsString::from).collect()
     }
 
-    fn invoke(env: &CliEnv, args: &[&str], guard_error: Option<&str>) -> Rendered {
-        let mut backend = TestBackend::new(env, guard_error);
+    fn invoke(env: &CliEnv, args: &[&str]) -> Rendered {
+        let mut backend = TestBackend::new(env);
         execute_args(&os_args(args), &mut backend)
     }
 
@@ -2427,13 +2718,17 @@ mod tests {
         let help = execute_args(&[], &mut backend);
         assert_eq!(help.exit, EXIT_OK);
         assert!(help.stderr.is_empty());
-        assert!(help.stdout.lines().count() <= 32, "help must stay compact");
+        assert!(help.stdout.lines().count() <= 36, "help must stay compact");
         for needle in [
             "providers [--json]",
             "apply --provider <ID> --model <MODEL>",
             "undo [--json]",
             "export --out <FILE> [--force]",
             "import --in <FILE>",
+            "injector status|restore [--json]",
+            "injector apply <presets>",
+            "--hide-attribution",
+            "--disable-auto-updater",
             "Exit: 0",
             "Start a new session",
         ] {
@@ -2472,7 +2767,7 @@ mod tests {
     fn providers_json_is_compact_structured_and_never_prints_secrets() {
         let env = CliEnv::new("providers");
         let id = env.add_provider();
-        let rendered = invoke(&env, &["providers", "--json"], None);
+        let rendered = invoke(&env, &["providers", "--json"]);
         assert_eq!(rendered.exit, 0);
         assert!(rendered.stderr.is_empty());
         assert_eq!(rendered.stdout.lines().count(), 1, "JSON must be one compact line");
@@ -2496,24 +2791,13 @@ mod tests {
     }
 
     #[test]
-    fn apply_providers_undo_round_trip_uses_real_persistence_and_guard_mapping() {
+    fn apply_providers_undo_round_trip_uses_real_persistence() {
         let env = CliEnv::new("roundtrip");
         let id = env.add_provider();
         let id_text = id.to_string();
 
-        // 真实 guard 拒绝：退出码/结构化错误可重试，配置一字不动，不回显内部 PID 细节。
-        let before = fs::read(&env.settings).unwrap();
-        let blocked = invoke(&env, &["apply", "--provider", &id_text, "--model", NEW_MODEL, "--json"], Some(BUSY));
-        assert_eq!(blocked.exit, EXIT_BUSY);
-        assert!(blocked.stderr.is_empty());
-        let value = json(&blocked.stdout);
-        assert_eq!(value["error"]["code"], "CLAUDE_BUSY");
-        assert_eq!(value["error"]["retryable"], true);
-        assert!(!blocked.stdout.contains("4242"));
-        assert_eq!(fs::read(&env.settings).unwrap(), before);
-
-        // 成功应用：CLI 返回机器可读摘要，磁盘确实切换，历史可用于撤销。
-        let applied = invoke(&env, &["apply", "--provider", &id_text, "--model", NEW_MODEL, "--json"], None);
+        // 直接应用：CLI 返回机器可读摘要，磁盘确实切换，历史可用于撤销。
+        let applied = invoke(&env, &["apply", "--provider", &id_text, "--model", NEW_MODEL, "--json"]);
         assert_eq!(applied.exit, 0, "stdout={} stderr={}", applied.stdout, applied.stderr);
         assert!(applied.stderr.is_empty());
         let value = json(&applied.stdout);
@@ -2545,7 +2829,7 @@ mod tests {
         assert_eq!(disk["theme"], "dark");
 
         // providers 的 current 由磁盘实际配置推导，不看“上次点过谁”。
-        let listed = invoke(&env, &["providers", "--json"], None);
+        let listed = invoke(&env, &["providers", "--json"]);
         let value = json(&listed.stdout);
         let p = &value["providers"][0];
         assert_eq!(p["id"], id);
@@ -2553,7 +2837,7 @@ mod tests {
 
         // 再次应用同一目标是幂等成功：不写配置，不改历史。
         let after_first = fs::read(&env.settings).unwrap();
-        let again = invoke(&env, &["apply", "--provider", &id_text, "--model", NEW_MODEL, "--json"], None);
+        let again = invoke(&env, &["apply", "--provider", &id_text, "--model", NEW_MODEL, "--json"]);
         assert_eq!(again.exit, 0);
         let value = json(&again.stdout);
         assert_eq!(value["already_active"], true);
@@ -2562,15 +2846,9 @@ mod tests {
         assert_eq!(value["key_trust"], "not_attempted");
         assert_eq!(fs::read(&env.settings).unwrap(), after_first);
 
-        // undo 也保留 guard：忙碌时拒绝且配置保持已应用状态。
-        let refused = invoke(&env, &["undo", "--json"], Some(BUSY));
-        assert_eq!(refused.exit, EXIT_BUSY);
-        assert_eq!(json(&refused.stdout)["error"]["code"], "CLAUDE_BUSY");
-        assert_eq!(json(&refused.stdout)["error"]["retryable"], true);
-        assert_eq!(fs::read(&env.settings).unwrap(), after_first);
-
+        // undo 同样直接写入，不检查 Claude 会话状态。
         let trust_before_undo = fs::read(&trust_path).unwrap();
-        let undone = invoke(&env, &["undo", "--json"], None);
+        let undone = invoke(&env, &["undo", "--json"]);
         assert_eq!(undone.exit, 0, "stdout={} stderr={}", undone.stdout, undone.stderr);
         let value = json(&undone.stdout);
         assert_eq!(value["ok"], true);
@@ -2588,9 +2866,9 @@ mod tests {
         assert_eq!(restored["theme"], "dark");
         assert_eq!(fs::read(&trust_path).unwrap(), trust_before_undo, "undo 不触碰信任文件");
 
-        let listed = invoke(&env, &["providers", "--json"], None);
+        let listed = invoke(&env, &["providers", "--json"]);
         assert_eq!(json(&listed.stdout)["providers"][0]["current"], false);
-        let nothing = invoke(&env, &["undo", "--json"], None);
+        let nothing = invoke(&env, &["undo", "--json"]);
         assert_eq!(nothing.exit, EXIT_BLOCKED);
         let value = json(&nothing.stdout);
         assert_eq!(value["error"]["code"], "NOTHING_TO_UNDO");
@@ -2606,7 +2884,7 @@ mod tests {
         let malformed = r#"{"secret":"MALFORMED-TRUST-SECRET", not json"#;
         fs::write(&trust, malformed).unwrap();
 
-        let applied = invoke(&env, &["apply", "--provider", &id_text, "--model", NEW_MODEL, "--json"], None);
+        let applied = invoke(&env, &["apply", "--provider", &id_text, "--model", NEW_MODEL, "--json"]);
         assert_eq!(applied.exit, 0, "stdout={} stderr={}", applied.stdout, applied.stderr);
         assert!(applied.stderr.is_empty());
         let value = json(&applied.stdout);
@@ -2626,7 +2904,7 @@ mod tests {
         let id2_text = id2.to_string();
         let trust2 = env2.dir.join(".claude.json");
         fs::write(&trust2, malformed).unwrap();
-        let human = invoke(&env2, &["apply", "--provider", &id2_text, "--model", NEW_MODEL], None);
+        let human = invoke(&env2, &["apply", "--provider", &id2_text, "--model", NEW_MODEL]);
         assert_eq!(human.exit, 0, "stdout={} stderr={}", human.stdout, human.stderr);
         assert!(human.stdout.starts_with("Applied.\n"));
         assert!(human.stdout.contains("warning:"), "stdout={}", human.stdout);
@@ -2642,12 +2920,12 @@ mod tests {
         let id = env.add_provider();
         let before = fs::read(&env.settings).unwrap();
 
-        let missing_provider = invoke(&env, &["apply", "--provider", "999", "--model", NEW_MODEL, "--json"], None);
+        let missing_provider = invoke(&env, &["apply", "--provider", "999", "--model", NEW_MODEL, "--json"]);
         assert_eq!(missing_provider.exit, EXIT_USAGE);
         assert_eq!(json(&missing_provider.stdout)["error"]["code"], "PROVIDER_NOT_FOUND");
 
         let id_text = id.to_string();
-        let missing_model = invoke(&env, &["apply", "--provider", &id_text, "--model", "not-listed", "--json"], None);
+        let missing_model = invoke(&env, &["apply", "--provider", &id_text, "--model", "not-listed", "--json"]);
         assert_eq!(missing_model.exit, EXIT_USAGE);
         let value = json(&missing_model.stdout);
         assert_eq!(value["error"]["code"], "MODEL_NOT_FOUND");
@@ -2655,7 +2933,7 @@ mod tests {
         assert_eq!(fs::read(&env.settings).unwrap(), before);
 
         // 内部自动导入快照不通过 CLI 暴露为可选供应商。
-        let hidden = invoke(&env, &["apply", "--provider", "1", "--model", OLD_MODEL, "--json"], None);
+        let hidden = invoke(&env, &["apply", "--provider", "1", "--model", OLD_MODEL, "--json"]);
         assert_eq!(hidden.exit, EXIT_USAGE);
         assert_eq!(json(&hidden.stdout)["error"]["code"], "PROVIDER_NOT_FOUND");
     }
@@ -2671,8 +2949,6 @@ mod tests {
         assert_eq!((failed.exit, failed.code), (EXIT_FAILURE, "APPLY_FAILED"));
         assert!(failed.message.contains("env"));
 
-        let guard = map_undo_error("无法确认 Claude 会话是否空闲，已取消写入：timeout");
-        assert_eq!((guard.exit, guard.code, guard.retryable), (EXIT_BUSY, "CLAUDE_BUSY", true));
         let pending = map_undo_error(service::PENDING_BLOCKED_MESSAGE);
         assert_eq!((pending.exit, pending.code), (EXIT_BLOCKED, "PENDING_WRITE"));
         let nothing = map_undo_error("没有可撤销的切换");
@@ -2689,14 +2965,14 @@ mod tests {
         let env = CliEnv::new("human");
         let id = env.add_provider();
         let id_text = id.to_string();
-        let listed = invoke(&env, &["providers"], None);
+        let listed = invoke(&env, &["providers"]);
         assert_eq!(listed.exit, 0);
         assert!(listed.stdout.lines().count() <= 3);
         assert!(listed.stdout.contains("MODELS (* = default)"));
         assert!(listed.stdout.contains("Fixture Provider"));
         assert!(listed.stdout.contains(&format!("{NEW_MODEL}*")));
 
-        let applied = invoke(&env, &["apply", "--provider", &id_text, "--model", SECOND_MODEL], None);
+        let applied = invoke(&env, &["apply", "--provider", &id_text, "--model", SECOND_MODEL]);
         assert_eq!(applied.exit, 0);
         assert!(applied.stdout.lines().count() <= 5, "human apply output too long: {}", applied.stdout);
         assert!(applied.stdout.starts_with("Applied.\n"));
@@ -2704,16 +2980,16 @@ mod tests {
         assert!(applied.stdout.contains("next: start a new Claude Code session."));
         assert!(!applied.stdout.contains(KEY));
 
-        let listed = invoke(&env, &["providers"], None);
+        let listed = invoke(&env, &["providers"]);
         assert!(listed.stdout.contains("yes"), "current marker missing: {}", listed.stdout);
-        let undone = invoke(&env, &["undo"], None);
+        let undone = invoke(&env, &["undo"]);
         assert_eq!(undone.exit, 0);
         assert!(undone.stdout.lines().count() <= 5);
         assert!(undone.stdout.starts_with("Undone last switch.\n"));
         assert!(!undone.stdout.contains(OLD_KEY) && !undone.stdout.contains(KEY));
 
         let empty = CliEnv::new("empty");
-        let listed = invoke(&empty, &["providers"], None);
+        let listed = invoke(&empty, &["providers"]);
         assert_eq!(listed.stdout.trim(), "No saved providers. Add one with `ClaudeSwitchCli add` or in ClaudeSwitch.exe.");
     }
 
@@ -2729,10 +3005,10 @@ mod tests {
             Ok(self.vault.clone())
         }
         fn apply(&mut self, _: &mut AppService, _: u64, _: &str) -> Result<ApplyOutcome, ApplyError> {
-            panic!("export/import must not run the apply guard")
+            panic!("export/import must not run apply")
         }
         fn undo(&mut self, _: &mut AppService) -> Result<SwitchRecord, String> {
-            panic!("export/import must not run the undo guard")
+            panic!("export/import must not run undo")
         }
     }
 
@@ -2771,7 +3047,7 @@ mod tests {
 
         let out = env.dir.join("export.json");
         let out_text = out.to_str().unwrap().to_string();
-        let rendered = invoke(&env, &["export", "--out", &out_text, "--json"], None);
+        let rendered = invoke(&env, &["export", "--out", &out_text, "--json"]);
         assert_eq!(rendered.exit, 0, "stdout={} stderr={}", rendered.stdout, rendered.stderr);
         assert!(rendered.stderr.is_empty());
         assert_eq!(rendered.stdout.lines().count(), 1);
@@ -2815,12 +3091,12 @@ mod tests {
         let existing = env.dir.join("keep.json");
         fs::write(&existing, b"do-not-overwrite").unwrap();
         let keep_text = existing.to_str().unwrap().to_string();
-        let refused = invoke(&env, &["export", "--out", &keep_text, "--json"], None);
+        let refused = invoke(&env, &["export", "--out", &keep_text, "--json"]);
         assert_eq!(refused.exit, EXIT_BLOCKED);
         assert!(refused.stderr.is_empty());
         assert_eq!(json(&refused.stdout)["error"]["code"], "EXPORT_EXISTS");
         assert_eq!(fs::read(&existing).unwrap(), b"do-not-overwrite");
-        let forced = invoke(&env, &["export", "--out", &keep_text, "--force", "--json"], None);
+        let forced = invoke(&env, &["export", "--out", &keep_text, "--force", "--json"]);
         assert_eq!(forced.exit, 0, "stdout={} stderr={}", forced.stdout, forced.stderr);
         assert_eq!(json(&forced.stdout)["providers"], 2);
         assert_eq!(fs::read_to_string(&existing).unwrap().lines().count() > 1, true);
@@ -2828,7 +3104,7 @@ mod tests {
         // 导入到一个全新的沙箱（空库、自己的 settings.json），不读取 Claude 设置。
         let fresh = CliEnv::new("export-fresh");
         let settings_before = fs::read(&fresh.settings).unwrap();
-        let imported = invoke(&fresh, &["import", "--in", &out_text, "--json"], None);
+        let imported = invoke(&fresh, &["import", "--in", &out_text, "--json"]);
         assert_eq!(imported.exit, 0, "stdout={} stderr={}", imported.stdout, imported.stderr);
         assert!(imported.stderr.is_empty());
         assert_eq!(imported.stdout.lines().count(), 1);
@@ -2860,7 +3136,7 @@ mod tests {
         assert!(data.providers[1].models.first().unwrap() == "claude-cli-models-model");
 
         // 同一份导出再次导入：全部按 name+base_url+auth+key 判定重复并跳过。
-        let again = invoke(&fresh, &["import", "--in", &out_text, "--json"], None);
+        let again = invoke(&fresh, &["import", "--in", &out_text, "--json"]);
         assert_eq!(again.exit, 0);
         let av = json(&again.stdout);
         assert_eq!(av["imported"], 0);
@@ -2868,8 +3144,8 @@ mod tests {
         assert_eq!(av["renamed"], 0);
 
         // providers --json 显示同一组可见供应商。
-        let old_list = json(&invoke(&env, &["providers", "--json"], None).stdout);
-        let new_list = json(&invoke(&fresh, &["providers", "--json"], None).stdout);
+        let old_list = json(&invoke(&env, &["providers", "--json"]).stdout);
+        let new_list = json(&invoke(&fresh, &["providers", "--json"]).stdout);
         let old_providers = old_list["providers"].as_array().unwrap();
         let new_providers = new_list["providers"].as_array().unwrap();
         assert_eq!(old_providers.len(), 2);
@@ -2912,7 +3188,7 @@ mod tests {
             ]
         });
         fs::write(&file, serde_json::to_vec(&body).unwrap()).unwrap();
-        let rendered = invoke(&env, &["import", "--in", file.to_str().unwrap(), "--json"], None);
+        let rendered = invoke(&env, &["import", "--in", file.to_str().unwrap(), "--json"]);
         assert_eq!(rendered.exit, 0, "stdout={} stderr={}", rendered.stdout, rendered.stderr);
         let value = json(&rendered.stdout);
         assert_eq!(value["imported"], 3);
@@ -2945,7 +3221,7 @@ mod tests {
         let before = fs::read(&env.vault).unwrap();
 
         let missing = env.dir.join("missing.json");
-        let rendered = invoke(&env, &["import", "--in", missing.to_str().unwrap(), "--json"], None);
+        let rendered = invoke(&env, &["import", "--in", missing.to_str().unwrap(), "--json"]);
         assert_eq!(rendered.exit, EXIT_USAGE);
         assert!(rendered.stderr.is_empty());
         assert_eq!(json(&rendered.stdout)["error"]["code"], "INPUT_NOT_FOUND");
@@ -2957,7 +3233,7 @@ mod tests {
             format!("{{\"schema\":1,\"providers\":[{{\"api_key\":\"{secret}\""),
         )
         .unwrap();
-        let rendered = invoke(&env, &["import", "--in", malformed.to_str().unwrap(), "--json"], None);
+        let rendered = invoke(&env, &["import", "--in", malformed.to_str().unwrap(), "--json"]);
         assert_eq!(rendered.exit, EXIT_USAGE);
         assert!(rendered.stderr.is_empty());
         assert_eq!(json(&rendered.stdout)["error"]["code"], "INVALID_JSON");
@@ -2965,7 +3241,7 @@ mod tests {
 
         let unsupported = env.dir.join("unsupported.json");
         fs::write(&unsupported, r#"{"schema":2,"providers":[]}"#).unwrap();
-        let rendered = invoke(&env, &["import", "--in", unsupported.to_str().unwrap(), "--json"], None);
+        let rendered = invoke(&env, &["import", "--in", unsupported.to_str().unwrap(), "--json"]);
         assert_eq!(rendered.exit, EXIT_USAGE);
         assert_eq!(json(&rendered.stdout)["error"]["code"], "INVALID_JSON");
 
@@ -2981,7 +3257,7 @@ mod tests {
             }]
         });
         fs::write(&invalid_provider, serde_json::to_vec(&body).unwrap()).unwrap();
-        let rendered = invoke(&env, &["import", "--in", invalid_provider.to_str().unwrap(), "--json"], None);
+        let rendered = invoke(&env, &["import", "--in", invalid_provider.to_str().unwrap(), "--json"]);
         assert_eq!(rendered.exit, EXIT_USAGE);
         assert_eq!(json(&rendered.stdout)["error"]["code"], "INVALID_JSON");
         assert!(!rendered.stdout.contains(secret));
@@ -2999,13 +3275,13 @@ mod tests {
             }]
         });
         fs::write(&bad_default, serde_json::to_vec(&body).unwrap()).unwrap();
-        let rendered = invoke(&env, &["import", "--in", bad_default.to_str().unwrap(), "--json"], None);
+        let rendered = invoke(&env, &["import", "--in", bad_default.to_str().unwrap(), "--json"]);
         assert_eq!(rendered.exit, EXIT_USAGE);
         assert_eq!(json(&rendered.stdout)["error"]["code"], "INVALID_JSON");
 
         let unknown_field = env.dir.join("unknown-field.json");
         fs::write(&unknown_field, r#"{"schema":1,"providers":[],"extra":true}"#).unwrap();
-        let rendered = invoke(&env, &["import", "--in", unknown_field.to_str().unwrap(), "--json"], None);
+        let rendered = invoke(&env, &["import", "--in", unknown_field.to_str().unwrap(), "--json"]);
         assert_eq!(rendered.exit, EXIT_USAGE);
         assert_eq!(json(&rendered.stdout)["error"]["code"], "INVALID_JSON");
 
@@ -3162,9 +3438,7 @@ mod tests {
                 "--models-url",
                 "https://list.example.test/v1/models/",
                 "--json",
-            ],
-            None,
-        );
+            ]);
         assert_eq!(added.exit, 0, "stdout={} stderr={}", added.stdout, added.stderr);
         assert!(added.stderr.is_empty());
         assert_eq!(added.stdout.lines().count(), 1);
@@ -3189,7 +3463,7 @@ mod tests {
             assert_eq!(fs::metadata(&env.vault).unwrap().permissions().mode() & 0o777, 0o600);
         }
 
-        let listed = invoke(&env, &["providers", "--json"], None);
+        let listed = invoke(&env, &["providers", "--json"]);
         let value = json(&listed.stdout);
         assert_eq!(value["providers"][0]["id"], 1);
         assert_eq!(value["providers"][0]["name"], "Work");
@@ -3217,9 +3491,7 @@ mod tests {
                 "--models-url",
                 "",
                 "--json",
-            ],
-            None,
-        );
+            ]);
         assert_eq!(edited.exit, 0, "stdout={} stderr={}", edited.stdout, edited.stderr);
         assert!(edited.stderr.is_empty());
         let value = json(&edited.stdout);
@@ -3244,7 +3516,7 @@ mod tests {
         assert_eq!(saved.models, vec!["b".to_string(), "a".to_string()]);
 
         // 只改名称：未提供的字段（尤其是 Key）保持不变。
-        let renamed = invoke(&env, &["edit", "--provider", "1", "--name", "Only Name", "--json"], None);
+        let renamed = invoke(&env, &["edit", "--provider", "1", "--name", "Only Name", "--json"]);
         assert_eq!(renamed.exit, 0, "stdout={} stderr={}", renamed.stdout, renamed.stderr);
         assert_eq!(json(&renamed.stdout)["name"], "Only Name");
         let data = Vault::new(env.vault.clone()).load().unwrap();
@@ -3255,13 +3527,13 @@ mod tests {
         assert_eq!(fs::read(&env.settings).unwrap(), settings_before);
 
         // 人读输出同样简洁且不含 Key。
-        let human_edit = invoke(&env, &["edit", "--provider", "1", "--name", "Human Name"], None);
+        let human_edit = invoke(&env, &["edit", "--provider", "1", "--name", "Human Name"]);
         assert_eq!(human_edit.exit, 0);
         assert!(human_edit.stdout.starts_with("Updated provider 1: Human Name\n"));
         assert!(human_edit.stdout.lines().count() <= 6);
         assert!(!human_edit.stdout.contains(OLD_KEY));
 
-        let removed = invoke(&env, &["remove", "--provider", "1", "--json"], None);
+        let removed = invoke(&env, &["remove", "--provider", "1", "--json"]);
         assert_eq!(removed.exit, 0, "stdout={} stderr={}", removed.stdout, removed.stderr);
         let value = json(&removed.stdout);
         assert_eq!(value["command"], "remove");
@@ -3271,10 +3543,10 @@ mod tests {
         assert!(Vault::new(env.vault.clone()).load().unwrap().providers.is_empty());
         assert_eq!(fs::read(&env.settings).unwrap(), settings_before);
 
-        let missing_edit = invoke(&env, &["edit", "--provider", "999", "--name", "X", "--json"], None);
+        let missing_edit = invoke(&env, &["edit", "--provider", "999", "--name", "X", "--json"]);
         assert_eq!(missing_edit.exit, EXIT_USAGE);
         assert_eq!(json(&missing_edit.stdout)["error"]["code"], "PROVIDER_NOT_FOUND");
-        let missing_remove = invoke(&env, &["remove", "--provider", "999", "--json"], None);
+        let missing_remove = invoke(&env, &["remove", "--provider", "999", "--json"]);
         assert_eq!(missing_remove.exit, EXIT_USAGE);
         assert_eq!(json(&missing_remove.stdout)["error"]["code"], "PROVIDER_NOT_FOUND");
 
@@ -3294,9 +3566,7 @@ mod tests {
                 "--models",
                 "m1",
                 "--json",
-            ],
-            None,
-        );
+            ]);
         assert_eq!(dup.exit, 0, "stdout={} stderr={}", dup.stdout, dup.stderr);
         let dup2 = invoke(
             &env,
@@ -3313,12 +3583,10 @@ mod tests {
                 "--models",
                 "m2",
                 "--json",
-            ],
-            None,
-        );
+            ]);
         assert_eq!(dup2.exit, 0, "stdout={} stderr={}", dup2.stdout, dup2.stderr);
         assert!(!dup2.stdout.contains(OLD_KEY) && !dup2.stderr.contains(OLD_KEY));
-        let listed = invoke(&env, &["providers", "--json"], None);
+        let listed = invoke(&env, &["providers", "--json"]);
         assert_eq!(json(&listed.stdout)["providers"].as_array().unwrap().len(), 2);
     }
 
@@ -3342,9 +3610,7 @@ mod tests {
                 "--models",
                 "m1,m2",
                 "--json",
-            ],
-            None,
-        );
+            ]);
         assert_eq!(added.exit, 0);
         let settings_before = fs::read(&env.settings).unwrap();
         let vault_before = fs::read(&env.vault).unwrap();
@@ -3433,7 +3699,7 @@ mod tests {
             ),
         ];
         for (args, expected_code, expected_exit) in invalid_cases {
-            let rendered = invoke(&env, &args, None);
+            let rendered = invoke(&env, &args);
             assert_eq!(
                 rendered.exit, expected_exit,
                 "args={args:?} stdout={} stderr={}",
@@ -3462,9 +3728,7 @@ mod tests {
             &[
                 "add", "--name", "EmptyKey", "--base-url", "https://api.example.test", "--auth", "bearer",
                 "--key-file", empty_key.to_str().unwrap(), "--models", "m1", "--json",
-            ],
-            None,
-        );
+            ]);
         assert_eq!(rendered.exit, EXIT_USAGE);
         assert_eq!(json(&rendered.stdout)["error"]["code"], "INVALID_PROVIDER");
 
@@ -3475,9 +3739,7 @@ mod tests {
             &[
                 "add", "--name", "BadKey", "--base-url", "https://api.example.test", "--auth", "bearer",
                 "--key-file", bad_key.to_str().unwrap(), "--models", "m1", "--json",
-            ],
-            None,
-        );
+            ]);
         assert_eq!(rendered.exit, EXIT_USAGE);
         assert_eq!(json(&rendered.stdout)["error"]["code"], "INVALID_PROVIDER");
         assert!(!rendered.stdout.contains("key-secret-value"));
@@ -3487,9 +3749,7 @@ mod tests {
             &[
                 "add", "--name", "DupKey", "--base-url", "https://api.example.test", "--auth", "bearer",
                 "--key", "sk-argv-secret-must-not-echo", "--key-stdin", "--models", "m1", "--json",
-            ],
-            None,
-        );
+            ]);
         assert_eq!(dup_key_source.exit, EXIT_USAGE);
         assert_eq!(json(&dup_key_source.stdout)["error"]["code"], "USAGE");
         assert!(!dup_key_source.stdout.contains("sk-argv-secret-must-not-echo"));
@@ -3541,12 +3801,12 @@ mod tests {
             vec!["models", "--provider", "1", "--json"],
             vec!["check", "--provider", "1", "--json"],
         ] {
-            let rendered = invoke(&env, &args, None);
+            let rendered = invoke(&env, &args);
             assert_eq!(rendered.exit, EXIT_USAGE, "args={args:?}");
             assert_eq!(json(&rendered.stdout)["error"]["code"], "PROVIDER_NOT_FOUND");
         }
 
-        let removed = invoke(&env, &["remove", "--provider", "2", "--json"], None);
+        let removed = invoke(&env, &["remove", "--provider", "2", "--json"]);
         assert_eq!(removed.exit, 0, "stdout={} stderr={}", removed.stdout, removed.stderr);
         assert_eq!(json(&removed.stdout)["name"], "Visible");
         let loaded = Vault::new(env.vault.clone()).load().expect("vault integrity must still validate");
@@ -3573,7 +3833,7 @@ mod tests {
             },
         );
         let id_text = provider.id.to_string();
-        let rendered = invoke(&env, &["models", "--provider", &id_text, "--json"], None);
+        let rendered = invoke(&env, &["models", "--provider", &id_text, "--json"]);
         assert_eq!(rendered.exit, 0, "stdout={} stderr={}", rendered.stdout, rendered.stderr);
         assert!(rendered.stderr.is_empty());
         let value = json(&rendered.stdout);
@@ -3603,7 +3863,7 @@ mod tests {
                 models: vec![NEW_MODEL.into()],
             },
         );
-        let human = invoke(&env, &["models", "--provider", &human_provider.id.to_string()], None);
+        let human = invoke(&env, &["models", "--provider", &human_provider.id.to_string()]);
         assert_eq!(human.exit, 0, "stdout={} stderr={}", human.stdout, human.stderr);
         assert_eq!(human.stdout, "claude-a\nclaude-b\n");
         assert!(!human.stdout.contains(KEY));
@@ -3626,7 +3886,7 @@ mod tests {
                 models: vec![NEW_MODEL.into()],
             },
         );
-        let rendered = invoke(&env, &["models", "--provider", &auth_provider.id.to_string(), "--json"], None);
+        let rendered = invoke(&env, &["models", "--provider", &auth_provider.id.to_string(), "--json"]);
         assert_eq!(rendered.exit, EXIT_FAILURE);
         assert!(rendered.stderr.is_empty());
         let value = json(&rendered.stdout);
@@ -3649,7 +3909,7 @@ mod tests {
                 models: vec![NEW_MODEL.into()],
             },
         );
-        let rendered = invoke(&env, &["models", "--provider", &bad_provider.id.to_string(), "--json"], None);
+        let rendered = invoke(&env, &["models", "--provider", &bad_provider.id.to_string(), "--json"]);
         assert_eq!(rendered.exit, EXIT_FAILURE);
         assert_eq!(json(&rendered.stdout)["error"]["code"], "PROTOCOL_ERROR");
         assert_eq!(json(&rendered.stdout)["error"]["retryable"], false);
@@ -3670,7 +3930,7 @@ mod tests {
                 models: vec![NEW_MODEL.into()],
             },
         );
-        let rendered = invoke(&env, &["models", "--provider", &err_provider.id.to_string(), "--json"], None);
+        let rendered = invoke(&env, &["models", "--provider", &err_provider.id.to_string(), "--json"]);
         assert_eq!(rendered.exit, EXIT_FAILURE);
         let value = json(&rendered.stdout);
         assert_eq!(value["error"]["code"], "HTTP_ERROR");
@@ -3694,7 +3954,7 @@ mod tests {
                 models: vec![NEW_MODEL.into()],
             },
         );
-        let rendered = invoke(&env, &["models", "--provider", &refused_provider.id.to_string(), "--json"], None);
+        let rendered = invoke(&env, &["models", "--provider", &refused_provider.id.to_string(), "--json"]);
         assert_eq!(rendered.exit, EXIT_FAILURE);
         let value = json(&rendered.stdout);
         assert_eq!(value["error"]["code"], "NETWORK_ERROR");
@@ -3717,7 +3977,7 @@ mod tests {
                 models: vec![NEW_MODEL.into()],
             },
         );
-        let rendered = invoke(&env, &["models", "--provider", &list_provider.id.to_string(), "--json"], None);
+        let rendered = invoke(&env, &["models", "--provider", &list_provider.id.to_string(), "--json"]);
         assert_eq!(rendered.exit, 0, "stdout={} stderr={}", rendered.stdout, rendered.stderr);
         assert_eq!(json(&rendered.stdout)["models"], serde_json::json!(["gpt-a"]));
         let request = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
@@ -3758,7 +4018,7 @@ mod tests {
             },
         );
         let id_text = provider.id.to_string();
-        let rendered = invoke(&env, &["check", "--provider", &id_text, "--json"], None);
+        let rendered = invoke(&env, &["check", "--provider", &id_text, "--json"]);
         assert_eq!(rendered.exit, 0, "stdout={} stderr={}", rendered.stdout, rendered.stderr);
         assert!(rendered.stderr.is_empty());
         let value = json(&rendered.stdout);
@@ -3797,16 +4057,12 @@ mod tests {
         let m2_id = m2_provider.id.to_string();
         let invalid_model = invoke(
             &env,
-            &["check", "--provider", &m2_id, "--model", "not-saved", "--json"],
-            None,
-        );
+            &["check", "--provider", &m2_id, "--model", "not-saved", "--json"]);
         assert_eq!(invalid_model.exit, EXIT_USAGE);
         assert_eq!(json(&invalid_model.stdout)["error"]["code"], "MODEL_NOT_FOUND");
         let rendered = invoke(
             &env,
-            &["check", "--provider", &m2_id, "--model", SECOND_MODEL, "--json"],
-            None,
-        );
+            &["check", "--provider", &m2_id, "--model", SECOND_MODEL, "--json"]);
         assert_eq!(rendered.exit, 0, "stdout={} stderr={}", rendered.stdout, rendered.stderr);
         assert_eq!(json(&rendered.stdout)["model"], SECOND_MODEL);
         let request = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
@@ -3827,7 +4083,7 @@ mod tests {
                 models: vec![NEW_MODEL.into()],
             },
         );
-        let human = invoke(&env, &["check", "--provider", &human_provider.id.to_string()], None);
+        let human = invoke(&env, &["check", "--provider", &human_provider.id.to_string()]);
         assert_eq!(human.exit, 0, "stdout={} stderr={}", human.stdout, human.stderr);
         assert!(human.stdout.starts_with("Key usable: "));
         assert!(!human.stdout.contains(KEY));
@@ -3850,7 +4106,7 @@ mod tests {
                 models: vec![NEW_MODEL.into()],
             },
         );
-        let rendered = invoke(&env, &["check", "--provider", &auth_provider.id.to_string(), "--json"], None);
+        let rendered = invoke(&env, &["check", "--provider", &auth_provider.id.to_string(), "--json"]);
         assert_eq!(rendered.exit, EXIT_FAILURE);
         let value = json(&rendered.stdout);
         assert_eq!(value["error"]["code"], "AUTH_FAILED");
@@ -3872,7 +4128,7 @@ mod tests {
                 models: vec![NEW_MODEL.into()],
             },
         );
-        let rendered = invoke(&env, &["check", "--provider", &bad_provider.id.to_string(), "--json"], None);
+        let rendered = invoke(&env, &["check", "--provider", &bad_provider.id.to_string(), "--json"]);
         assert_eq!(rendered.exit, EXIT_FAILURE);
         assert_eq!(json(&rendered.stdout)["error"]["code"], "PROTOCOL_ERROR");
         assert!(!rendered.stdout.contains(KEY));
@@ -3894,7 +4150,7 @@ mod tests {
                 models: vec![NEW_MODEL.into()],
             },
         );
-        let rendered = invoke(&env, &["check", "--provider", &refused_provider.id.to_string(), "--json"], None);
+        let rendered = invoke(&env, &["check", "--provider", &refused_provider.id.to_string(), "--json"]);
         assert_eq!(rendered.exit, EXIT_FAILURE);
         let value = json(&rendered.stdout);
         assert_eq!(value["error"]["code"], "NETWORK_ERROR");
@@ -3956,7 +4212,7 @@ mod tests {
         );
         let id = provider.id.to_string();
         for args in [["models", "--provider", id.as_str(), "--json"], ["check", "--provider", id.as_str(), "--json"]] {
-            let rendered = invoke(&env, &args, None);
+            let rendered = invoke(&env, &args);
             assert_eq!(rendered.exit, EXIT_FAILURE, "args={args:?} stdout={} stderr={}", rendered.stdout, rendered.stderr);
             let value = json(&rendered.stdout);
             assert_eq!(value["ok"], false);
@@ -3977,7 +4233,7 @@ mod tests {
         // A damaged settings file must fail closed instead of silently going direct.
         fs::write(crate::proxy::proxy_path_for_vault(&env.vault), b"corrupt proxy settings").unwrap();
         for args in [["models", "--provider", id.as_str(), "--json"], ["check", "--provider", id.as_str(), "--json"]] {
-            let rendered = invoke(&env, &args, None);
+            let rendered = invoke(&env, &args);
             assert_eq!(rendered.exit, EXIT_FAILURE);
             let value = json(&rendered.stdout);
             assert_eq!(value["error"]["code"], "STATE_ERROR");
@@ -3986,7 +4242,7 @@ mod tests {
     }
 
     #[test]
-    fn export_and_import_never_open_claude_settings_or_run_the_guard() {
+    fn export_and_import_never_open_claude_settings_or_write_them() {
         let env = CliEnv::new("import-no-service");
         let sentinel = b"SENTINEL settings file that is not valid JSON";
         fs::write(&env.settings, sentinel).unwrap();
@@ -4234,5 +4490,295 @@ mod tests {
         assert_eq!(v["error"]["code"], "USAGE");
         assert_eq!(parse_args(&os_args(&["tools", "status", "claude-code", "--json"])).unwrap(), Command::ToolsStatus { json: true });
         assert_eq!(parse_args(&os_args(&["tools", "install", "claude-code"])).unwrap(), Command::ToolsInstall { json: false });
+    }
+
+    #[test]
+    fn injector_parser_accepts_only_closed_presets_and_fixed_confirmation_flags() {
+        let parsed = parse_args(&os_args(&[
+            "injector", "apply", "--disable-artifact", "--default-mode=bypassPermissions",
+            "--disable-nonessential-traffic", "--hide-attribution", "--disable-auto-updater",
+            "--takeover", "--allow-bypass-permissions", "--json",
+        ]))
+        .unwrap();
+        let Command::InjectorApply { selections, allow_takeover, allow_bypass, json: as_json } = parsed else {
+            panic!("expected injector apply");
+        };
+        assert!(allow_takeover && allow_bypass && as_json);
+        assert_eq!(
+            selections,
+            [
+                (InjectorField::DisableArtifact, Some("1".to_string())),
+                (InjectorField::DefaultMode, Some("bypassPermissions".to_string())),
+                (InjectorField::DisableNonessentialTraffic, Some("1".to_string())),
+                (InjectorField::HideAttribution, Some(inject::HIDDEN_ATTRIBUTION_JSON.to_string())),
+                (InjectorField::DisableAutoUpdater, Some("1".to_string())),
+            ]
+        );
+        assert_eq!(parse_args(&os_args(&["injector", "status"])).unwrap(), Command::InjectorStatus { json: false });
+        assert_eq!(parse_args(&os_args(&["injector", "restore", "--json"])).unwrap(), Command::InjectorRestore { json: true });
+        assert_eq!(
+            parse_args(&os_args(&["injector", "apply", "--default-mode", "auto"])).unwrap(),
+            Command::InjectorApply {
+                selections: [
+                    (InjectorField::DisableArtifact, None),
+                    (InjectorField::DefaultMode, Some("auto".to_string())),
+                    (InjectorField::DisableNonessentialTraffic, None),
+                    (InjectorField::HideAttribution, None),
+                    (InjectorField::DisableAutoUpdater, None),
+                ],
+                allow_takeover: false,
+                allow_bypass: false,
+                json: false,
+            }
+        );
+
+        let mut backend = UnusedBackend;
+        for args in [
+            &["injector", "--json"][..],
+            &["injector", "unknown", "--json"],
+            &["injector", "status", "extra", "--json"],
+            &["injector", "restore", "--takeover", "--json"],
+            &["injector", "apply", "--json"],
+            &["injector", "apply", "--takeover", "--json"],
+            &["injector", "apply", "--default-mode", "--json"],
+            &["injector", "apply", "--default-mode", "manual", "--json"],
+            &["injector", "apply", "--default-mode=plan", "--default-mode=auto", "--json"],
+            &["injector", "apply", "--hide-attribution", "--hide-attribution", "--json"],
+            &["injector", "apply", "--hide-attribution=yes", "--json"],
+            &["injector", "apply", "--disable-artifact", "--takeover", "--takeover", "--json"],
+            &["injector", "apply", "--allow-bypass-permissions=1", "--json"],
+            &["injector", "apply", "--api-key", "sk-never-reflect-injector", "--json"],
+            &["injector", "apply", "hide_attribution", "--json"],
+        ] {
+            let r = execute_args(&os_args(args), &mut backend);
+            assert_eq!(r.exit, EXIT_USAGE, "args={args:?}");
+            let v = json(&r.stdout);
+            assert_eq!(v["ok"], false, "args={args:?}");
+            assert_eq!(v["command"], "injector", "args={args:?}");
+            assert_eq!(v["error"]["code"], "USAGE", "args={args:?}");
+            assert!(!r.stdout.contains("sk-never-reflect"), "usage must not reflect an unknown option value");
+            assert!(r.stderr.is_empty(), "args={args:?}");
+        }
+    }
+
+    #[test]
+    fn injector_cli_applies_declarative_presets_reports_status_and_restores_exact_bytes() {
+        let env = CliEnv::new("injector-cli");
+        let before = fs::read(&env.settings).unwrap();
+        let status = invoke(&env, &["injector", "status", "--json"]);
+        assert_eq!(status.exit, EXIT_OK, "stderr={}", status.stderr);
+        assert!(status.stderr.is_empty());
+        let v = json(&status.stdout);
+        assert_eq!(v["command"], "injector.status");
+        assert_eq!(v["pending"], false);
+        let fields = v["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), 5);
+        let ids: Vec<&str> = fields.iter().map(|f| f["id"].as_str().unwrap()).collect();
+        assert_eq!(
+            ids,
+            ["disable_artifact", "default_mode", "disable_nonessential_traffic", "hide_attribution", "disable_auto_updater"]
+        );
+        assert!(fields.iter().all(|f| f["state"] == "absent" && f["value"].is_null() && f["owned"] == false && f["applied"] == false));
+        assert_eq!(fields[0]["path"], "env.CLAUDE_CODE_DISABLE_ARTIFACT");
+        assert_eq!(fields[0]["type"], "string");
+        assert_eq!(fields[1]["allowed"], serde_json::json!(["default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"]));
+        assert_eq!(fields[3]["path"], "attribution");
+        assert_eq!(fields[3]["type"], "object");
+        assert_eq!(fields[4]["path"], "env.DISABLE_AUTOUPDATER");
+        assert_eq!(fields[4]["allowed"], serde_json::json!(["1"]));
+
+        let applied = invoke(&env, &["injector", "apply", "--hide-attribution", "--disable-auto-updater", "--json"]);
+        assert_eq!(applied.exit, EXIT_OK, "stdout={} stderr={}", applied.stdout, applied.stderr);
+        assert!(applied.stderr.is_empty());
+        let v = json(&applied.stdout);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["schema"], 1);
+        assert_eq!(v["command"], "injector.apply");
+        assert_eq!(v["changed_fields"], serde_json::json!(["hide_attribution", "disable_auto_updater"]));
+        assert_eq!(v["next_action"], "start_new_session");
+        let disk = env.settings_json();
+        assert_eq!(disk["attribution"], serde_json::json!({"commit": "", "pr": "", "sessionUrl": false}));
+        assert_eq!(disk["env"]["DISABLE_AUTOUPDATER"], "1");
+        assert_eq!(disk["env"]["ANTHROPIC_MODEL"], OLD_MODEL);
+        assert_eq!(disk["env"]["ANTHROPIC_API_KEY"], OLD_KEY);
+        assert_eq!(disk["theme"], "dark");
+        assert!(disk["env"].get("CLAUDE_CODE_DISABLE_ARTIFACT").is_none());
+        let after_apply = fs::read(&env.settings).unwrap();
+        // The encrypted vault must not expose preset records as plaintext either.
+        let vault = fs::read(&env.vault).unwrap();
+        let vault_text = String::from_utf8_lossy(&vault);
+        assert!(!vault_text.contains("hide_attribution") && !vault_text.contains("disable_auto_updater"));
+
+        let human_status = invoke(&env, &["injector", "status"]);
+        assert_eq!(human_status.exit, EXIT_OK);
+        assert!(human_status.stderr.is_empty());
+        assert!(human_status.stdout.contains("FIELD") && human_status.stdout.contains("STATE") && human_status.stdout.contains("APPLIED"));
+        assert!(human_status.stdout.contains(HIDDEN_ATTRIBUTION_JSON));
+        assert!(human_status.stdout.contains("disable_artifact"));
+        assert!(!human_status.stdout.contains(OLD_KEY), "status must not echo unrelated settings");
+        let after_status = invoke(&env, &["injector", "status", "--json"]);
+        let v = json(&after_status.stdout);
+        let fields = v["fields"].as_array().unwrap();
+        assert!(fields[..3].iter().all(|f| f["state"] == "absent" && f["owned"] == false && f["applied"] == false));
+        assert_eq!(fields[3]["state"], "present");
+        assert_eq!(fields[3]["value"], HIDDEN_ATTRIBUTION_JSON);
+        assert_eq!(fields[3]["owned"], true);
+        assert_eq!(fields[3]["applied"], true);
+        assert_eq!(fields[4]["state"], "present");
+        assert_eq!(fields[4]["value"], "1");
+        assert_eq!(fields[4]["owned"], true);
+        assert_eq!(fields[4]["applied"], true);
+
+        let repeated = invoke(&env, &["injector", "apply", "--hide-attribution", "--disable-auto-updater", "--json"]);
+        assert_eq!(repeated.exit, EXIT_OK);
+        let v = json(&repeated.stdout);
+        assert_eq!(v["changed_fields"], serde_json::json!([]));
+        assert_eq!(v["next_action"], "none");
+        assert_eq!(fs::read(&env.settings).unwrap(), after_apply, "idempotent apply must not rewrite bytes");
+
+        // apply is a complete declaration: omitting an owned preset restores just that field.
+        let narrowed = invoke(&env, &["injector", "apply", "--hide-attribution", "--json"]);
+        assert_eq!(narrowed.exit, EXIT_OK, "stdout={} stderr={}", narrowed.stdout, narrowed.stderr);
+        let v = json(&narrowed.stdout);
+        assert_eq!(v["changed_fields"], serde_json::json!(["disable_auto_updater"]));
+        assert_eq!(v["next_action"], "start_new_session");
+        let disk = env.settings_json();
+        assert!(disk["env"].get("DISABLE_AUTOUPDATER").is_none());
+        assert_eq!(disk["env"]["ANTHROPIC_MODEL"], OLD_MODEL);
+        assert_eq!(disk["attribution"], serde_json::json!({"commit": "", "pr": "", "sessionUrl": false}));
+
+        let restored_human = invoke(&env, &["injector", "restore"]);
+        assert_eq!(restored_human.exit, EXIT_OK, "stderr={}", restored_human.stderr);
+        assert_eq!(restored_human.stdout, "Injector restored.\nchanged: hide_attribution\nnext: start a new Claude Code session.\n");
+        assert!(restored_human.stderr.is_empty());
+        assert_eq!(fs::read(&env.settings).unwrap(), before, "restore must return the exact original bytes");
+        let again = invoke(&env, &["injector", "restore", "--json"]);
+        assert_eq!(again.exit, EXIT_OK);
+        let v = json(&again.stdout);
+        assert_eq!(v["command"], "injector.restore");
+        assert_eq!(v["changed_fields"], serde_json::json!([]));
+        assert_eq!(v["next_action"], "none");
+        let v = json(&invoke(&env, &["injector", "status", "--json"]).stdout);
+        assert!(v["fields"].as_array().unwrap().iter().all(|f| f["state"] == "absent" && f["owned"] == false && f["applied"] == false));
+
+        // Human apply wording and an owned field externally changed underneath us.
+        let human_apply = invoke(&env, &["injector", "apply", "--disable-artifact"]);
+        assert_eq!(human_apply.exit, EXIT_OK);
+        assert_eq!(human_apply.stdout, "Injector updated.\nchanged: disable_artifact\nnext: start a new Claude Code session.\n");
+        let injected = fs::read_to_string(&env.settings).unwrap();
+        fs::write(&env.settings, injected.replace("\"1\"", "\"external-artifact-marker\"")).unwrap();
+        let changed_outside = fs::read(&env.settings).unwrap();
+        let conflict = invoke(&env, &["injector", "restore", "--json"]);
+        assert_eq!(conflict.exit, EXIT_BLOCKED);
+        assert!(conflict.stderr.is_empty());
+        let v = json(&conflict.stdout);
+        assert_eq!(v["command"], "injector.restore");
+        assert_eq!(v["error"]["code"], "INJECTOR_CONFLICT");
+        assert_eq!(v["error"]["retryable"], false);
+        assert!(!conflict.stdout.contains("external-artifact-marker"), "external setting values must not be echoed");
+        assert_eq!(fs::read(&env.settings).unwrap(), changed_outside, "a conflict must not write");
+        let v = json(&invoke(&env, &["injector", "status", "--json"]).stdout);
+        let artifact = v["fields"].as_array().unwrap().iter().find(|f| f["id"] == "disable_artifact").unwrap();
+        assert_eq!(artifact["state"], "other");
+        assert!(artifact["value"].is_null());
+        assert_eq!(artifact["owned"], true);
+        assert_eq!(artifact["applied"], false);
+    }
+
+    #[test]
+    fn injector_cli_confirmations_and_refusals_are_explicit_and_never_echo_external_values() {
+        let env = CliEnv::new("injector-cli-confirm");
+        let original = br#"{"attribution":{"sessionUrl":true,"pr":"","commit":"private-marker-external-value"},"theme":"dark"}"#;
+        fs::write(&env.settings, original).unwrap();
+        let refused = invoke(&env, &["injector", "apply", "--hide-attribution", "--json"]);
+        assert_eq!(refused.exit, EXIT_BLOCKED);
+        assert!(refused.stderr.is_empty());
+        let v = json(&refused.stdout);
+        assert_eq!(v["command"], "injector.apply");
+        assert_eq!(v["error"]["code"], "CONFIRM_REQUIRED");
+        assert!(v["error"]["hint"].as_str().unwrap().contains("--takeover"));
+        assert!(!refused.stdout.contains("private-marker"), "takeover errors must not echo the existing object");
+        assert_eq!(fs::read(&env.settings).unwrap(), original);
+
+        let taken = invoke(&env, &["injector", "apply", "--hide-attribution", "--takeover", "--json"]);
+        assert_eq!(taken.exit, EXIT_OK, "stdout={} stderr={}", taken.stdout, taken.stderr);
+        assert_eq!(json(&taken.stdout)["changed_fields"], serde_json::json!(["hide_attribution"]));
+        let disk: Value = serde_json::from_slice(&fs::read(&env.settings).unwrap()).unwrap();
+        assert_eq!(disk["attribution"], serde_json::json!({"commit": "", "pr": "", "sessionUrl": false}));
+        assert_eq!(disk["attribution"].as_object().unwrap().len(), 3, "whole-object replacement, never member merge");
+        assert!(disk["attribution"].get("commit").is_some(), "replaced object retains only the fixed three members");
+        assert_eq!(disk["attribution"]["commit"], "");
+        let restored = invoke(&env, &["injector", "restore", "--json"]);
+        assert_eq!(restored.exit, EXIT_OK);
+        assert_eq!(json(&restored.stdout)["changed_fields"], serde_json::json!(["hide_attribution"]));
+        let after: Value = serde_json::from_slice(&fs::read(&env.settings).unwrap()).unwrap();
+        assert_eq!(
+            after["attribution"],
+            serde_json::json!({"commit": "private-marker-external-value", "pr": "", "sessionUrl": true}),
+            "restore returns the remembered original value as a whole object"
+        );
+
+        let bypass_env = CliEnv::new("injector-cli-bypass");
+        let risky = br#"{"permissions":{"defaultMode":"bypassPermissions"},"theme":"dark"}"#;
+        fs::write(&bypass_env.settings, risky).unwrap();
+        // Even an equal, previously unmanaged bypassPermissions must be explicitly confirmed to adopt it.
+        let refused = invoke(&bypass_env, &["injector", "apply", "--default-mode", "bypassPermissions", "--json"]);
+        assert_eq!(refused.exit, EXIT_BLOCKED);
+        let v = json(&refused.stdout);
+        assert_eq!(v["error"]["code"], "CONFIRM_REQUIRED");
+        assert!(v["error"]["hint"].as_str().unwrap().contains("--allow-bypass-permissions"));
+        assert_eq!(fs::read(&bypass_env.settings).unwrap(), risky);
+        let adopted = invoke(&bypass_env, &["injector", "apply", "--default-mode=bypassPermissions", "--allow-bypass-permissions", "--json"]);
+        assert_eq!(adopted.exit, EXIT_OK, "stdout={} stderr={}", adopted.stdout, adopted.stderr);
+        let v = json(&adopted.stdout);
+        assert_eq!(v["changed_fields"], serde_json::json!([]), "equal explicit adoption records ownership only");
+        assert_eq!(v["next_action"], "none");
+        assert_eq!(fs::read(&bypass_env.settings).unwrap(), risky);
+        let v = json(&invoke(&bypass_env, &["injector", "status", "--json"]).stdout);
+        let mode = v["fields"].as_array().unwrap().iter().find(|f| f["id"] == "default_mode").unwrap();
+        assert_eq!(mode["value"], "bypassPermissions");
+        assert_eq!(mode["owned"], true);
+        assert_eq!(mode["applied"], true);
+        let restored = invoke(&bypass_env, &["injector", "restore", "--json"]);
+        assert_eq!(restored.exit, EXIT_OK);
+        assert_eq!(json(&restored.stdout)["changed_fields"], serde_json::json!([]));
+        assert_eq!(fs::read(&bypass_env.settings).unwrap(), risky, "original already equals live; release is metadata-only");
+
+        let unsupported_env = CliEnv::new("injector-cli-unsupported");
+        let wrong_type = br#"{"attribution":"private-type-marker","env":{"DISABLE_AUTOUPDATER":true}}"#;
+        fs::write(&unsupported_env.settings, wrong_type).unwrap();
+        for args in [
+            &["injector", "apply", "--hide-attribution", "--takeover", "--json"][..],
+            &["injector", "apply", "--disable-auto-updater", "--takeover", "--json"][..],
+        ] {
+            let refused = invoke(&unsupported_env, args);
+            assert_eq!(refused.exit, EXIT_BLOCKED, "args={args:?}");
+            let v = json(&refused.stdout);
+            assert_eq!(v["error"]["code"], "INJECTOR_UNSUPPORTED", "args={args:?}");
+            assert!(!refused.stdout.contains("private-type-marker"));
+            assert_eq!(fs::read(&unsupported_env.settings).unwrap(), wrong_type);
+        }
+    }
+
+    #[test]
+    fn injector_failure_mapping_reports_partial_writes_and_hides_raw_backend_text() {
+        for (raw, code, exit) in [
+            ("Claude 配置已更新，但本地注入记录保存失败，请重启应用核对状态：private-detail", "PARTIAL_WRITE", EXIT_FAILURE),
+            ("保存注入记录失败：private-detail", "INJECTOR_FAILED", EXIT_FAILURE),
+            ("无法保存配置注入写前日志，已取消：private-detail", "INJECTOR_FAILED", EXIT_FAILURE),
+            ("写入 Claude 配置失败：private-detail", "INJECTOR_FAILED", EXIT_FAILURE),
+            ("读取 Claude 配置文件失败：private-detail", "STATE_ERROR", EXIT_FAILURE),
+        ] {
+            let failure = map_injector_update_error(raw);
+            assert_eq!(failure.code, code, "raw={raw}");
+            assert_eq!(failure.exit, exit, "raw={raw}");
+            assert!(!failure.message.contains("private-detail") && !failure.hint.contains("private-detail"));
+        }
+        let pending = map_injector_update_error(service::PENDING_BLOCKED_MESSAGE);
+        assert_eq!((pending.code, pending.exit), ("PENDING_WRITE", EXIT_BLOCKED));
+        for raw in ["env.DISABLE_AUTOUPDATER 已有其他值（\"private-detail\"）。", "attribution 的现有值不是JSON 对象，注入器不会改写它。"] {
+            let failure = map_injector_update_error(raw);
+            assert!(!failure.message.contains("private-detail") && !failure.hint.contains("private-detail"));
+        }
     }
 }

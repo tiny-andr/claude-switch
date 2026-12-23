@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::model::{
-    is_hot_unset_key, mask_key, normalize_base_url, valid_context_window, valid_output_limit,
+    mask_key, normalize_base_url, valid_context_window, valid_output_limit,
     validate_claude_base_url, AuthMode, FieldChange, SwitchRecord, API_KEY_KEY, AUTH_TOKEN_KEY,
     BASE_URL_KEY, CLAUDE_UNKNOWN_MODEL_MAX_OUTPUT_TOKENS, MAX_CONTEXT_TOKENS_KEY,
     MAX_OUTPUT_TOKENS_KEY, OPTIONAL_MODEL_SLOTS, PRIMARY_MODEL_KEY, PROACTIVE_MODEL_SLOT_COUNT,
@@ -112,8 +112,6 @@ pub struct WritePlan {
     pub original: Vec<u8>,
     pub replacement: Vec<u8>,
     pub changes: Vec<FieldChange>,
-    /// Hot env keys that received an empty-string tombstone instead of immediate deletion.
-    pub tombstones: Vec<String>,
 }
 
 impl fmt::Debug for WritePlan {
@@ -936,17 +934,10 @@ fn delete_member_edit(members: &[JMember], index: usize) -> Result<Edit, String>
 // ---------------------------------------------------------------------------
 
 pub fn plan_apply(path: &Path, target: &ApplyTarget) -> Result<WritePlan, String> {
-    plan_apply_inner(path, target, false)
+    plan_apply_inner(path, target)
 }
 
-/// Plan a provider switch that may race a running Claude Code process. Deletions of model env
-/// keys are written as `""` and reported in `WritePlan::tombstones`; the caller must sweep them
-/// after the grace period. `plan_apply` keeps direct deletion for offline/test callers.
-pub fn plan_apply_with_tombstones(path: &Path, target: &ApplyTarget) -> Result<WritePlan, String> {
-    plan_apply_inner(path, target, true)
-}
-
-fn plan_apply_inner(path: &Path, target: &ApplyTarget, tombstone_mode: bool) -> Result<WritePlan, String> {
+fn plan_apply_inner(path: &Path, target: &ApplyTarget) -> Result<WritePlan, String> {
     let base_url = normalize_base_url(&target.base_url)?;
     validate_claude_base_url(&base_url)?;
 
@@ -1065,7 +1056,6 @@ fn plan_apply_inner(path: &Path, target: &ApplyTarget, tombstone_mode: bool) -> 
             original,
             replacement,
             changes,
-            tombstones: Vec::new(),
         });
     }
 
@@ -1194,10 +1184,8 @@ fn plan_apply_inner(path: &Path, target: &ApplyTarget, tombstone_mode: bool) -> 
             original: original.clone(),
             replacement: original,
             changes,
-            tombstones: Vec::new(),
         });
     }
-    let mut tombstones: Vec<String> = Vec::new();
 
     let mut state = original.clone();
 
@@ -1222,7 +1210,7 @@ fn plan_apply_inner(path: &Path, target: &ApplyTarget, tombstone_mode: bool) -> 
         state = apply_edits(&state, edits)?;
     }
 
-    // 阶段 2：删除另一认证键；运行中的会话先写 "" 墓碑。
+    // 阶段 2：直接删除另一认证键（不再写 "" 占位；删除在已运行的会话里只对新会话生效）。
     let other_auth = target.auth.other_env_key();
     {
         let doc2 = parse_settings_document(&state)?;
@@ -1232,21 +1220,8 @@ fn plan_apply_inner(path: &Path, target: &ApplyTarget, tombstone_mode: bool) -> 
             .as_object()
             .ok_or_else(|| "配置文件结构错误：env 必须是 JSON 对象".to_string())?;
         if let Some(idx) = members2.iter().position(|m| m.key == other_auth) {
-            let member = &members2[idx];
-            if tombstone_mode && is_hot_unset_key(other_auth) {
-                tombstones.push(other_auth.to_string());
-                if member.value.as_str() != Some("") {
-                    let edit = Edit {
-                        start: member.value.start,
-                        end: member.value.end,
-                        bytes: b"\"\"".to_vec(),
-                    };
-                    state = apply_edits(&state, vec![edit])?;
-                }
-            } else {
-                let edit = delete_member_edit(members2, idx)?;
-                state = apply_edits(&state, vec![edit])?;
-            }
+            let edit = delete_member_edit(members2, idx)?;
+            state = apply_edits(&state, vec![edit])?;
         }
     }
 
@@ -1264,21 +1239,8 @@ fn plan_apply_inner(path: &Path, target: &ApplyTarget, tombstone_mode: bool) -> 
             .and_then(|n| n.as_object())
             .ok_or_else(|| "配置文件结构错误：env 必须是 JSON 对象".to_string())?;
         if let Some(idx) = members2.iter().position(|m| m.key == key) {
-            let member = &members2[idx];
-            if tombstone_mode && is_hot_unset_key(key) {
-                tombstones.push(key.to_string());
-                if member.value.as_str() != Some("") {
-                    let edit = Edit {
-                        start: member.value.start,
-                        end: member.value.end,
-                        bytes: b"\"\"".to_vec(),
-                    };
-                    state = apply_edits(&state, vec![edit])?;
-                }
-            } else {
-                let edit = delete_member_edit(members2, idx)?;
-                state = apply_edits(&state, vec![edit])?;
-            }
+            let edit = delete_member_edit(members2, idx)?;
+            state = apply_edits(&state, vec![edit])?;
         }
     }
 
@@ -1312,12 +1274,11 @@ fn plan_apply_inner(path: &Path, target: &ApplyTarget, tombstone_mode: bool) -> 
         original,
         replacement: state,
         changes,
-        tombstones,
     })
 }
 
 // ---------------------------------------------------------------------------
-// Guarded settings injector: read-only inspection, closed-preset planning, recovery
+// Settings injector: read-only inspection, closed-preset planning, recovery
 // ---------------------------------------------------------------------------
 
 /// Full raw settings text for the read-only viewer. No parsing, normalising, masking or
@@ -1349,9 +1310,22 @@ fn read_for_injector(path: &Path) -> Result<Vec<u8>, String> {
     })
 }
 
-fn injector_value_in_doc(doc: &ParsedDoc, field: crate::inject::InjectorField) -> crate::inject::InjectorValue {
-    use crate::inject::InjectorValue;
+/// Canonical compact JSON for an object node: sorted keys and no insignificant whitespace.
+/// Object-valued presets are compared semantically, so formatting or member order in the
+/// user's existing file does not matter for conflict detection.
+fn canonical_json_object(raw: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    value.is_object().then(|| serde_json::to_string(&value).ok()).flatten()
+}
+
+fn injector_value_in_doc(
+    doc: &ParsedDoc,
+    raw: &[u8],
+    field: crate::inject::InjectorField,
+) -> crate::inject::InjectorValue {
     use crate::inject::InjectorField;
+    use crate::inject::InjectorValue;
     let Some(root) = doc.root.as_object() else { return InjectorValue::Unsupported };
     if let Some(key) = field.env_key() {
         return match find_member(root, "env") {
@@ -1368,23 +1342,34 @@ fn injector_value_in_doc(doc: &ParsedDoc, field: crate::inject::InjectorField) -
             },
         };
     }
-    debug_assert_eq!(field, InjectorField::DefaultMode);
-    match find_member(root, "permissions") {
-        None => InjectorValue::Absent,
-        Some(permissions) => match permissions.value.as_object() {
-            None => InjectorValue::Unsupported,
-            Some(members) => match find_member(members, "defaultMode") {
-                None => InjectorValue::Absent,
-                Some(m) => match m.value.as_str() {
-                    Some(v) => InjectorValue::Text(v.to_string()),
-                    None => InjectorValue::Unsupported,
+    match field {
+        InjectorField::DefaultMode => match find_member(root, "permissions") {
+            None => InjectorValue::Absent,
+            Some(permissions) => match permissions.value.as_object() {
+                None => InjectorValue::Unsupported,
+                Some(members) => match find_member(members, "defaultMode") {
+                    None => InjectorValue::Absent,
+                    Some(m) => match m.value.as_str() {
+                        Some(v) => InjectorValue::Text(v.to_string()),
+                        None => InjectorValue::Unsupported,
+                    },
                 },
             },
         },
+        InjectorField::HideAttribution => match find_member(root, "attribution") {
+            None => InjectorValue::Absent,
+            Some(member) if member.value.as_object().is_some() => canonical_json_object(
+                raw.get(member.value.start..member.value.end).unwrap_or_default(),
+            )
+            .map(InjectorValue::Object)
+            .unwrap_or(InjectorValue::Unsupported),
+            Some(_) => InjectorValue::Unsupported,
+        },
+        _ => InjectorValue::Unsupported,
     }
 }
 
-/// Fresh read of the four injectable settings. Callers combine this with vault ownership
+/// Fresh read of the injectable settings. Callers combine this with vault ownership
 /// metadata; the live file is always authoritative for what is currently present.
 pub fn inspect_injector(path: &Path) -> Result<Vec<(crate::inject::InjectorField, crate::inject::InjectorValue)>, String> {
     let bytes = read_for_injector(path)?;
@@ -1392,7 +1377,7 @@ pub fn inspect_injector(path: &Path) -> Result<Vec<(crate::inject::InjectorField
     validate_structure(&doc)?;
     Ok(crate::inject::InjectorField::ALL
         .into_iter()
-        .map(|field| (field, injector_value_in_doc(&doc, field)))
+        .map(|field| (field, injector_value_in_doc(&doc, &bytes, field)))
         .collect())
 }
 
@@ -1407,8 +1392,13 @@ pub struct InjectorWritePlan {
 }
 
 fn injector_conflict(field: crate::inject::InjectorField) -> String {
-    let path = field.env_key().map(|k| format!("env.{k}")).unwrap_or_else(|| "permissions.defaultMode".to_string());
-    format!("{path} 已被其他程序修改或删除；为保护你的配置，本次没有写入任何字段。")
+    format!("{} 已被其他程序修改或删除；为保护你的配置，本次没有写入任何字段。", field.json_path())
+}
+
+/// How an existing but unmanaged value is shown in takeover diagnostics. Strings are quoted
+/// as JSON strings; object values are already canonical JSON and are shown verbatim.
+fn injector_existing_label(field: crate::inject::InjectorField, stored: &str) -> String {
+    if field.is_object() { stored.to_string() } else { json_quote(stored) }
 }
 
 /// Plan an explicit injector update. `selections` is the complete desired staged state.
@@ -1443,12 +1433,17 @@ pub fn plan_injector(
 
     for (field, desired) in selections {
         let field = *field;
-        let now = injector_value_in_doc(&doc, field);
+        if field == InjectorField::AutoCompactWindow {
+            // Retired: never offered or newly written again. Ownership recorded by an older
+            // version is handled after this loop by an explicit restore-all only.
+            continue;
+        }
+        let now = injector_value_in_doc(&doc, &original, field);
         let owned = current_meta.owned(field).cloned();
         match desired {
             Some(target) => {
                 if let Some(entry) = owned.as_ref() {
-                    if now != InjectorValue::Text(entry.written.clone()) {
+                    if !now.matches_stored(field, &entry.written) {
                         return Err(injector_conflict(field));
                     }
                     if entry.written == *target {
@@ -1480,11 +1475,14 @@ pub fn plan_injector(
                                 original: None,
                             });
                         }
-                        InjectorValue::Text(existing) => {
+                        InjectorValue::Text(existing) | InjectorValue::Object(existing) => {
                             let same = existing == *target;
                             if !same && !allow_takeover {
-                                let name = field.env_key().map(|k| format!("env.{k}")).unwrap_or_else(|| "permissions.defaultMode".to_string());
-                                return Err(format!("{name} 已有其他值（{}）。接管并替换会先记住原值，但需要你明确确认。", json_quote(&existing)));
+                                return Err(format!(
+                                    "{} 已有其他值（{}）。接管并替换会先记住原值，但需要你明确确认。",
+                                    field.json_path(),
+                                    injector_existing_label(field, &existing)
+                                ));
                             }
                             if field == InjectorField::DefaultMode && target == "bypassPermissions" && !allow_bypass {
                                 return Err("bypassPermissions 会跳过大部分权限确认和检查，需要明确确认后才能写入。".to_string());
@@ -1502,7 +1500,11 @@ pub fn plan_injector(
                             });
                         }
                         InjectorValue::Unsupported => {
-                            return Err(format!("{} 的现有值不是字符串，注入器不会改写它。", field.env_key().map(|k| format!("env.{k}")).unwrap_or_else(|| "permissions.defaultMode".to_string())));
+                            let expected = if field.is_object() { "JSON 对象" } else { "字符串" };
+                            return Err(format!(
+                                "{} 的现有值不是{expected}，注入器不会改写它。",
+                                field.json_path()
+                            ));
                         }
                     }
                 }
@@ -1512,7 +1514,7 @@ pub fn plan_injector(
                     // Unmanaged external values, including explicit defaults, stay exactly as they are.
                     continue;
                 };
-                if now != InjectorValue::Text(entry.written.clone()) {
+                if !now.matches_stored(field, &entry.written) {
                     return Err(injector_conflict(field));
                 }
                 if let Some(orig) = entry.original.clone() {
@@ -1524,6 +1526,39 @@ pub fn plan_injector(
                 }
                 next_meta.entries.retain(|e| e.field != field);
             }
+        }
+    }
+
+    // Explicit restore-all also honors ownership recorded by an older version for the retired
+    // compact-window preset, so an injection made before the upgrade can still be undone. The
+    // key is only returned to its remembered original (or deleted); it is never injected anew.
+    if selections.iter().all(|(_, desired)| desired.is_none()) {
+        let retired_field = InjectorField::AutoCompactWindow;
+        let retired: Vec<InjectorOwnership> = next_meta
+            .entries
+            .iter()
+            .filter(|entry| entry.field == retired_field)
+            .cloned()
+            .collect();
+        for entry in retired {
+            let now = injector_value_in_doc(&doc, &original, retired_field);
+            if now != InjectorValue::Text(entry.written.clone()) {
+                return Err(injector_conflict(retired_field));
+            }
+            match entry.original.clone() {
+                Some(orig) if orig != entry.written => actions.push(Action {
+                    field: retired_field,
+                    before: Some(entry.written.clone()),
+                    after: Some(orig),
+                }),
+                Some(_) => {}
+                None => actions.push(Action {
+                    field: retired_field,
+                    before: Some(entry.written.clone()),
+                    after: None,
+                }),
+            }
+            next_meta.entries.retain(|e| e.field != retired_field);
         }
     }
 
@@ -1562,7 +1597,7 @@ pub fn plan_injector(
                             }
                         }
                     }
-                } else {
+                } else if action.field == InjectorField::DefaultMode {
                     match find_member(root, "permissions") {
                         None => {
                             let perms_text = format!("{}:{{{}}}", json_quote("permissions"), member_pair("defaultMode", value));
@@ -1582,6 +1617,30 @@ pub fn plan_injector(
                             }
                         }
                     }
+                } else if action.field == InjectorField::HideAttribution {
+                    // `value` is the canonical compact attribution object. Replace the whole
+                    // top-level value, or insert the member when it is absent; unrelated
+                    // top-level members keep their bytes. A missing attribution object is
+                    // not a container this tool creates, so no pruning record is needed.
+                    match find_member(root, "attribution") {
+                        None => {
+                            let text = format!("{}:{}", json_quote("attribution"), value);
+                            let edit = insert_members_edit(&cur.root, &[text])?;
+                            state = apply_edits(&state, vec![edit])?;
+                        }
+                        Some(member) => {
+                            let unchanged = canonical_json_object(&state[member.value.start..member.value.end]).as_deref() == Some(value);
+                            if !unchanged {
+                                state = apply_edits(&state, vec![Edit {
+                                    start: member.value.start,
+                                    end: member.value.end,
+                                    bytes: value.as_bytes().to_vec(),
+                                }])?;
+                            }
+                        }
+                    }
+                } else {
+                    return Err("内部错误：不支持的注入字段".to_string());
                 }
             }
             None => {
@@ -1596,7 +1655,7 @@ pub fn plan_injector(
                         delete_member_edit(members, idx)?
                     };
                     state = apply_edits(&state, vec![edit])?;
-                } else {
+                } else if action.field == InjectorField::DefaultMode {
                     let perms = find_member(root, "permissions").map(|m| &m.value).ok_or_else(|| injector_conflict(action.field))?;
                     let members = perms.as_object().ok_or_else(|| "配置文件结构错误：permissions 必须是 JSON 对象".to_string())?;
                     let idx = members.iter().position(|m| m.key == "defaultMode").ok_or_else(|| injector_conflict(action.field))?;
@@ -1607,6 +1666,12 @@ pub fn plan_injector(
                         delete_member_edit(members, idx)?
                     };
                     state = apply_edits(&state, vec![edit])?;
+                } else if action.field == InjectorField::HideAttribution {
+                    let idx = root.iter().position(|m| m.key == "attribution").ok_or_else(|| injector_conflict(action.field))?;
+                    let edit = delete_member_edit(root, idx)?;
+                    state = apply_edits(&state, vec![edit])?;
+                } else {
+                    return Err("内部错误：不支持的注入字段".to_string());
                 }
             }
         }
@@ -1617,14 +1682,22 @@ pub fn plan_injector(
     // Confirm the planned result really contains every requested value and no stale managed field.
     for (field, desired) in selections {
         let expect = match desired {
-            Some(v) => InjectorValue::Text(v.clone()),
+            Some(v) => InjectorValue::from_stored(*field, v.clone()),
             None => match next_meta.owned(*field) {
-                Some(e) => e.original.as_ref().map(|v| InjectorValue::Text(v.clone())).unwrap_or(InjectorValue::Absent),
-                None => injector_value_in_doc(&check, *field),
+                Some(e) => e.original.as_ref().map(|v| InjectorValue::from_stored(*field, v.clone())).unwrap_or(InjectorValue::Absent),
+                None => injector_value_in_doc(&check, &state, *field),
             },
         };
-        if injector_value_in_doc(&check, *field) != expect {
+        if injector_value_in_doc(&check, &state, *field) != expect {
             return Err("内部错误：注入结果与请求不一致，已取消写入".to_string());
+        }
+    }
+    if selections.iter().all(|(_, desired)| desired.is_none()) {
+        for entry in current_meta.entries.iter().filter(|e| e.field == InjectorField::AutoCompactWindow) {
+            let expect = entry.original.as_ref().map(|v| InjectorValue::Text(v.clone())).unwrap_or(InjectorValue::Absent);
+            if injector_value_in_doc(&check, &state, InjectorField::AutoCompactWindow) != expect {
+                return Err("内部错误：注入结果与请求不一致，已取消写入".to_string());
+            }
         }
     }
 
@@ -1640,7 +1713,7 @@ pub fn apply_injector_plan(plan: &InjectorWritePlan) -> Result<(), String> {
 }
 
 /// Compare actual live values with a pending injector write's Before/After pairs. Any
-/// non-string or third value makes the operation Mixed, which keeps pending and blocks writes.
+/// wrong-typed or third value makes the operation Mixed, which keeps pending and blocks writes.
 pub fn locate_injector(path: &Path, changes: &[crate::inject::InjectorChange]) -> Result<ChangePosition, String> {
     use crate::inject::InjectorValue;
     if changes.is_empty() {
@@ -1651,9 +1724,9 @@ pub fn locate_injector(path: &Path, changes: &[crate::inject::InjectorChange]) -
     let mut all_after = true;
     let mut all_before = true;
     for change in changes {
-        let now = injector_value_in_doc(&doc, change.field);
+        let now = injector_value_in_doc(&doc, &bytes, change.field);
         let matches = |expected: &Option<String>| match expected {
-            Some(v) => now == InjectorValue::Text(v.clone()),
+            Some(v) => now.matches_stored(change.field, v),
             None => now == InjectorValue::Absent,
         };
         if !matches(&change.after) { all_after = false; }
@@ -1686,28 +1759,16 @@ fn read_for_rollback(path: &Path) -> Result<Vec<u8>, String> {
     })
 }
 
-/// Whether a live env value matches one side of a switch record. A hot key whose recorded
-/// value is `None` may still be an empty-string tombstone awaiting its conditional sweep.
-fn value_matches_record(key: &str, current: Option<&str>, expected: Option<&str>) -> bool {
+/// Whether a live env value matches one side of a switch record.
+fn value_matches_record(current: Option<&str>, expected: Option<&str>) -> bool {
     current == expected
-        || (expected.is_none() && current == Some("") && is_hot_unset_key(key))
 }
 
 pub fn plan_rollback(path: &Path, record: &SwitchRecord) -> Result<WritePlan, String> {
-    plan_rollback_inner(path, record, false)
+    plan_rollback_inner(path, record)
 }
 
-/// Rollback while Claude Code is running: newly added hot keys are tombstoned (`""`) rather
-/// than deleted so the live process sees the unset. The caller owns the delayed sweep.
-pub fn plan_rollback_with_tombstones(path: &Path, record: &SwitchRecord) -> Result<WritePlan, String> {
-    plan_rollback_inner(path, record, true)
-}
-
-fn plan_rollback_inner(
-    path: &Path,
-    record: &SwitchRecord,
-    tombstone_mode: bool,
-) -> Result<WritePlan, String> {
+fn plan_rollback_inner(path: &Path, record: &SwitchRecord) -> Result<WritePlan, String> {
     if record.changes.is_empty() {
         return Err("切换记录为空，无法撤销".to_string());
     }
@@ -1747,13 +1808,12 @@ fn plan_rollback_inner(
                 },
             },
         };
-        if !value_matches_record(&change.env_key, cur.as_deref(), change.after.as_deref()) {
+        if !value_matches_record(cur.as_deref(), change.after.as_deref()) {
             return Err(conflict_error(&change.env_key));
         }
     }
 
     let mut state = original.clone();
-    let mut tombstones: Vec<String> = Vec::new();
 
     for change in &record.changes {
         match &change.before {
@@ -1790,21 +1850,8 @@ fn plan_rollback_inner(
                         .as_object()
                         .ok_or_else(|| conflict_error(&change.env_key))?;
                     if let Some(idx) = members.iter().position(|m| m.key == change.env_key) {
-                        let member = &members[idx];
-                        if tombstone_mode && is_hot_unset_key(&change.env_key) {
-                            tombstones.push(change.env_key.clone());
-                            if member.value.as_str() != Some("") {
-                                let edit = Edit {
-                                    start: member.value.start,
-                                    end: member.value.end,
-                                    bytes: b"\"\"".to_vec(),
-                                };
-                                state = apply_edits(&state, vec![edit])?;
-                            }
-                        } else {
-                            let edit = delete_member_edit(members, idx)?;
-                            state = apply_edits(&state, vec![edit])?;
-                        }
+                        let edit = delete_member_edit(members, idx)?;
+                        state = apply_edits(&state, vec![edit])?;
                     }
                 }
             }
@@ -1820,7 +1867,6 @@ fn plan_rollback_inner(
         original,
         replacement: state,
         changes: record.changes.clone(),
-        tombstones,
     })
 }
 
@@ -1863,10 +1909,10 @@ pub fn locate_record(path: &Path, changes: &[FieldChange]) -> Result<ChangePosit
                 ),
             },
         };
-        if !value_matches_record(&change.env_key, cur.as_deref(), change.after.as_deref()) {
+        if !value_matches_record(cur.as_deref(), change.after.as_deref()) {
             all_after = false;
         }
-        if !value_matches_record(&change.env_key, cur.as_deref(), change.before.as_deref()) {
+        if !value_matches_record(cur.as_deref(), change.before.as_deref()) {
             all_before = false;
         }
     }
@@ -1938,89 +1984,8 @@ pub fn apply_plan(plan: &WritePlan) -> Result<(), String> {
     apply_replacement(&plan.path, &plan.original, &plan.replacement)
 }
 
-/// Of `keys`, report which hot env keys currently hold exactly the empty-string placeholder.
-/// Used by crash recovery to decide which deletions still need a persisted grace period.
-pub fn empty_hot_env_keys(path: &Path, keys: &[String]) -> Result<Vec<String>, String> {
-    let bytes = fs::read(path).map_err(|err| format!("读取 Claude 配置文件失败：{err}"))?;
-    let doc = parse_settings_document(&bytes)?;
-    validate_structure(&doc)?;
-    let Some(env) = env_object_node(&doc) else {
-        return Ok(Vec::new());
-    };
-    let members = env
-        .as_object()
-        .ok_or_else(|| "配置文件结构错误：env 必须是 JSON 对象".to_string())?;
-    Ok(keys
-        .iter()
-        .filter(|key| {
-            is_hot_unset_key(key)
-                && find_member(members, key).and_then(|m| m.value.as_str()) == Some("")
-        })
-        .cloned()
-        .collect())
-}
-
-/// Remove only those tombstoned env keys whose live value is still exactly `""`. Keys already
-/// absent or changed to any real value (including non-strings) are left untouched. Returns the
-/// keys that no longer need tracking (removed now or overwritten by someone else). A CAS/IO
-/// failure returns Err and leaves the whole list persisted for a later retry.
-pub fn finish_tombstones(path: &Path, keys: &[String]) -> Result<Vec<String>, String> {
-    if keys.is_empty() {
-        return Ok(Vec::new());
-    }
-    for key in keys {
-        if !is_hot_unset_key(key) {
-            return Err("内部错误：墓碑字段不在允许清理的范围内".to_string());
-        }
-    }
-    let original = fs::read(path).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            format!("清理环境变量占位失败：未找到 Claude 配置文件（{}）", path.display())
-        } else {
-            format!("清理环境变量占位失败：{}", err)
-        }
-    })?;
-    let initial = parse_settings_document(&original)?;
-    validate_structure(&initial)?;
-    if env_object_node(&initial).is_none() {
-        return Ok(keys.to_vec());
-    }
-    let mut state = original.clone();
-    let mut completed: Vec<String> = Vec::new();
-    for key in keys {
-        let doc = parse_settings_document(&state)?;
-        validate_structure(&doc)?;
-        let Some(env) = env_object_node(&doc) else {
-            completed.push(key.clone());
-            continue;
-        };
-        let members = env
-            .as_object()
-            .ok_or_else(|| "配置文件结构错误：env 必须是 JSON 对象".to_string())?;
-        let Some(idx) = members.iter().position(|m| m.key == *key) else {
-            completed.push(key.clone());
-            continue;
-        };
-        if members[idx].value.as_str() != Some("") {
-            // The user (or another tool) wrote a real value during the grace period.
-            completed.push(key.clone());
-            continue;
-        }
-        let edit = delete_member_edit(members, idx)?;
-        state = apply_edits(&state, vec![edit])?;
-        completed.push(key.clone());
-    }
-    let check = parse_settings_document(&state)
-        .map_err(|e| format!("内部错误：墓碑清理后的配置无法解析（{}）", e))?;
-    validate_structure(&check)?;
-    if state != original {
-        apply_replacement(path, &original, &state)?;
-    }
-    Ok(completed)
-}
-
 /// Atomically replace a settings file only if it still matches the bytes a plan was built
-/// from. Shared by provider switching and the guarded settings injector.
+/// from. Shared by provider switching and the settings injector.
 fn apply_replacement(path: &Path, original: &[u8], replacement: &[u8]) -> Result<(), String> {
     let current = fs::read(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -3122,7 +3087,6 @@ mod tests {
             assert_eq!(v["env"][slot], "claude-new-model", "{slot}");
         }
         let rb = plan_rollback(&path, &record).unwrap();
-        assert!(rb.tombstones.is_empty(), "offline rollback deletes directly");
         apply_plan(&rb).unwrap();
         assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
     }
@@ -3153,15 +3117,13 @@ mod tests {
         // only when it still equals the owned value. A manual edit survives untouched.
         let mut no_metadata = bearer_target();
         no_metadata.remove_owned_output_value = Some("128000".into());
-        let tomb = plan_apply_with_tombstones(&path, &no_metadata).unwrap();
-        assert!(tomb.is_noop(), "path currently holds manual 64000, which is not owned");
-        assert!(tomb.tombstones.is_empty());
+        let keep = plan_apply(&path, &no_metadata).unwrap();
+        assert!(keep.is_noop(), "path currently holds manual 64000, which is not owned");
         fs::write(&path, original.replace("\"64000\"", "\"128000\"").as_bytes()).unwrap();
-        let stale = plan_apply_with_tombstones(&path, &no_metadata).unwrap();
-        assert_eq!(stale.tombstones, vec![MAX_OUTPUT_TOKENS_KEY.to_string()]);
+        let stale = plan_apply(&path, &no_metadata).unwrap();
         assert!(stale.changes.iter().any(|c| c.env_key == MAX_OUTPUT_TOKENS_KEY && c.after.is_none()));
         let bytes = String::from_utf8(stale.replacement.clone()).unwrap();
-        assert!(bytes.contains(r#""CLAUDE_CODE_MAX_OUTPUT_TOKENS":"""#), "{bytes}");
+        assert!(!bytes.contains("CLAUDE_CODE_MAX_OUTPUT_TOKENS"), "stale owned key is deleted directly: {bytes}");
 
         for invalid in [0, 1023, 128_001, 393_216, 100_000_001] {
             let mut bad = bearer_target();
@@ -3170,12 +3132,12 @@ mod tests {
         }
         let mut floor = bearer_target();
         floor.max_output_tokens = Some(1024);
-        assert!(plan_apply_with_tombstones(&path, &floor).is_ok());
+        assert!(plan_apply(&path, &floor).is_ok());
     }
 
     #[test]
-    fn running_session_tombstones_apply_then_conditional_sweep_preserves_user_edits() {
-        let dir = TestDir::new("tombstone-apply");
+    fn switching_auth_deletes_the_old_key_directly_and_preserves_unrelated_bytes() {
+        let dir = TestDir::new("direct-delete-apply");
         let original = r#"{"env":{"ANTHROPIC_BASE_URL":"https://new.example.com/api","ANTHROPIC_AUTH_TOKEN":"old-bearer","ANTHROPIC_API_KEY":"old-api","ANTHROPIC_MODEL":"claude-new-model","CLAUDE_CODE_MAX_CONTEXT_TOKENS":"200000","CLAUDE_CODE_MAX_OUTPUT_TOKENS":"32000","KEEP":"yes"},"theme":"dark"}"#;
         let path = dir.write(original.as_bytes());
         let mut target = bearer_target();
@@ -3183,86 +3145,54 @@ mod tests {
         target.api_key = "new-api-key".into();
         target.remove_owned_context_value = Some("200000".into());
         target.remove_owned_output_value = Some("32000".into());
-        let plan = plan_apply_with_tombstones(&path, &target).unwrap();
-        assert_eq!(
-            plan.tombstones,
-            vec![AUTH_TOKEN_KEY.to_string(), MAX_CONTEXT_TOKENS_KEY.to_string(), MAX_OUTPUT_TOKENS_KEY.to_string()]
-        );
-        for key in &plan.tombstones {
-            let change = plan.changes.iter().find(|c| c.env_key == *key).unwrap();
+        let plan = plan_apply(&path, &target).unwrap();
+        for key in [AUTH_TOKEN_KEY.to_string(), MAX_CONTEXT_TOKENS_KEY.to_string(), MAX_OUTPUT_TOKENS_KEY.to_string()] {
+            let change = plan.changes.iter().find(|c| c.env_key == key).unwrap();
             assert!(change.after.is_none() && change.before.is_some(), "{key}");
         }
         let record = make_record(plan.changes.clone());
         apply_plan(&plan).unwrap();
-        let interim: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        for key in &plan.tombstones {
-            assert!(interim["env"].get(key).is_some(), "{key} must still be present as placeholder");
-            assert_eq!(interim["env"][key], "", "{key}");
-        }
-        assert_eq!(interim["env"]["ANTHROPIC_API_KEY"], "new-api-key");
-        assert_eq!(interim["env"]["KEEP"], "yes");
-        assert_eq!(interim["theme"], "dark");
-        assert_eq!(interim["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"], "claude-new-model");
-        // An interim file full of placeholders is recognized as the completed apply, not Mixed.
-        assert_eq!(locate_record(&path, &record.changes).unwrap(), ChangePosition::After);
-        assert_eq!(empty_hot_env_keys(&path, &plan.tombstones).unwrap(), plan.tombstones);
-
-        // During the grace period a user replaces one placeholder with a real value.
-        let mut edited: serde_json::Value = interim.clone();
-        edited["env"][AUTH_TOKEN_KEY] = serde_json::json!("user-written-during-grace");
-        fs::write(&path, serde_json::to_vec(&edited).unwrap()).unwrap();
-        let completed = finish_tombstones(&path, &plan.tombstones).unwrap();
-        assert_eq!(completed.len(), 3);
         let after: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(after["env"][AUTH_TOKEN_KEY], "user-written-during-grace");
-        assert!(after["env"].get(MAX_CONTEXT_TOKENS_KEY).is_none());
-        assert!(after["env"].get(MAX_OUTPUT_TOKENS_KEY).is_none());
+        for key in [AUTH_TOKEN_KEY.to_string(), MAX_CONTEXT_TOKENS_KEY.to_string(), MAX_OUTPUT_TOKENS_KEY.to_string()] {
+            assert!(after["env"].get(&key).is_none(), "{key} must be deleted, not blanked");
+        }
         assert_eq!(after["env"]["ANTHROPIC_API_KEY"], "new-api-key");
         assert_eq!(after["env"]["KEEP"], "yes");
-        assert_eq!(after["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "claude-new-model");
-        // Re-running is idempotent and never touches the remaining real values.
-        let before_repeat = fs::read(&path).unwrap();
-        assert_eq!(finish_tombstones(&path, &plan.tombstones).unwrap().len(), 3);
-        assert_eq!(fs::read(&path).unwrap(), before_repeat);
-        // The overwritten auth key now conflicts with undo: nothing is silently deleted.
+        assert_eq!(after["theme"], "dark");
+        assert_eq!(after["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"], "claude-new-model");
+        assert_eq!(locate_record(&path, &record.changes).unwrap(), ChangePosition::After);
+
+        // A later manual edit to the auth key makes undo refuse instead of overwriting it.
+        let mut edited = after.clone();
+        edited["env"][API_KEY_KEY] = serde_json::json!("user-written-later");
+        fs::write(&path, serde_json::to_vec(&edited).unwrap()).unwrap();
+        let before_refusal = fs::read(&path).unwrap();
         assert!(plan_rollback(&path, &record).is_err());
-        assert_eq!(fs::read(&path).unwrap(), before_repeat);
+        assert_eq!(fs::read(&path).unwrap(), before_refusal);
     }
 
     #[test]
-    fn running_session_tombstones_rollback_restores_old_auth_and_sweeps_new_keys() {
-        let dir = TestDir::new("tombstone-undo");
+    fn rollback_restores_old_auth_and_deletes_keys_introduced_by_the_switch() {
+        let dir = TestDir::new("direct-delete-undo");
         let original = r#"{"env":{"ANTHROPIC_BASE_URL":"https://new.example.com/api","ANTHROPIC_AUTH_TOKEN":"old-token-not-real","ANTHROPIC_MODEL":"claude-new-model"}}"#;
         let path = dir.write(original.as_bytes());
         let mut target = bearer_target();
         target.auth = AuthMode::ApiKey;
         target.api_key = "new-api-key".into();
-        let plan = plan_apply_with_tombstones(&path, &target).unwrap();
+        let plan = plan_apply(&path, &target).unwrap();
         let record = make_record(plan.changes.clone());
-        assert_eq!(plan.tombstones, vec![AUTH_TOKEN_KEY.to_string()]);
         apply_plan(&plan).unwrap();
         assert_eq!(locate_record(&path, &record.changes).unwrap(), ChangePosition::After);
 
-        let rb = plan_rollback_with_tombstones(&path, &record).unwrap();
-        let expected: Vec<String> = std::iter::once(API_KEY_KEY.to_string())
-            .chain(OPTIONAL_MODEL_SLOTS[..PROACTIVE_MODEL_SLOT_COUNT].iter().map(|s| s.to_string()))
-            .collect();
-        assert_eq!(rb.tombstones, expected);
-        // Undo itself also wrote/observed placeholders for the keys it introduced, so the
-        // original state is recognized as Before despite `""` still being present.
+        let rb = plan_rollback(&path, &record).unwrap();
         apply_plan(&rb).unwrap();
         assert_eq!(locate_record(&path, &record.changes).unwrap(), ChangePosition::Before);
-        let interim: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(interim["env"][AUTH_TOKEN_KEY], "old-token-not-real");
-        assert_eq!(interim["env"][API_KEY_KEY], "");
-        for slot in &OPTIONAL_MODEL_SLOTS[..PROACTIVE_MODEL_SLOT_COUNT] {
-            assert_eq!(interim["env"][slot], "", "{slot}");
-        }
-        assert_eq!(finish_tombstones(&path, &rb.tombstones).unwrap(), expected);
         let cleaned: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         let wanted: serde_json::Value = serde_json::from_str(original).unwrap();
         assert_eq!(cleaned, wanted);
-        assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("\"\""), "deleted keys must be removed, not blanked: {raw}");
+        assert!(!raw.contains("new-api-key"), "the switched-in credential must be deleted: {raw}");
     }
 
     // ---- Claude Code API Key 信任预批准 ---------------------------------

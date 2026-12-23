@@ -43,7 +43,6 @@ use crate::clipboard;
 use claude_switch::autostart;
 use claude_switch::i18n::{self, t, tf, tnf, Lang};
 use claude_switch::instance::{MAIN_WINDOW_CLASS, WM_EXIT_FOR_UPDATE, WM_RESTORE_FROM_TRAY};
-use claude_switch::guard;
 use claude_switch::inject::{InjectorField, InjectorInspection, InjectorValue};
 use claude_switch::model::{
     mask_key, normalize_models_list_url, AuthMode, Provider, ProviderDraft,
@@ -55,8 +54,7 @@ use claude_switch::proxy::{
     self, ProxyConfig, ProxyConfigError, ProxyScheme, ProxyTestResult, ProxyTestStatus,
 };
 use claude_switch::service::{
-    current_provider_id, visible_providers, ApplyError, ApplyErrorKind, ApplyOutcome, ApplyStage,
-    AppService,
+    current_provider_id, visible_providers, ApplyError, ApplyOutcome, ApplyStage, AppService,
 };
 use claude_switch::settings::{CheckLevel, ModelField, SettingsInspection};
 use claude_switch::templates::{self, ModelSupport};
@@ -157,28 +155,15 @@ const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
 /// 用户在辅助功能里切换「显示动画」时立即生效。
 const WM_SETTINGCHANGE: u32 = 0x001A;
 
-/// 应用失败弹窗的文案。会话保护拒绝时直接告诉用户发生了什么、下一步怎么办，
-/// 不再把 `claude agents --json` 之类的内部命令和长技术原因塞进弹窗。
+/// 应用失败弹窗的标题。
 pub fn apply_failed_title() -> &'static str {
     t("modal.apply_failed.title")
 }
-/// 两行：第一行说明结果，第二行说明原因与下一步。换行放在逗号后，避免 Canvas 在
-/// 拉丁词 `claude` 中间折行（例如把 `clau` / `de` 拆开）影响可读性。
-pub fn apply_session_not_idle_message() -> &'static str {
-    t("modal.apply_failed.session_busy")
-}
 
-/// 根据错误类别给出弹窗 `(标题, 正文)`。
-/// 只有确认被会话保护检查拦下的失败才使用用户友好文案；其他失败保留真实原因，
-/// 因为其中包含「Claude 已更新但本地历史保存失败」等不能声称未写入的情况。
+/// 弹窗 `(标题, 正文)`。正文保留真实原因，因为其中包含「Claude 已更新但本地历史保存失败」
+/// 等不能声称未写入的情况。
 fn apply_failure_copy(err: &ApplyError) -> (String, String) {
-    match err.kind {
-        ApplyErrorKind::SessionNotIdle => (
-            apply_failed_title().to_string(),
-            apply_session_not_idle_message().to_string(),
-        ),
-        ApplyErrorKind::Other => (apply_failed_title().to_string(), err.message.clone()),
-    }
+    (apply_failed_title().to_string(), err.message.clone())
 }
 
 const ID_EDIT_NAME: usize = 130;
@@ -439,7 +424,7 @@ enum ModalAction {
     /// 表单已有内容时，确认用指定模板替换。下标对应 `templates::all()`。
     TemplateConfirm(usize),
     /// Settings injector: user explicitly confirmed replacing existing values and/or writing
-    /// bypassPermissions. Flags are passed to the guarded backend transaction unchanged.
+    /// bypassPermissions. Flags are passed to the backend transaction unchanged.
     InjectorConfirm { allow_takeover: bool, allow_bypass: bool },
     Error,
 }
@@ -604,7 +589,6 @@ struct UiState {
     catalog: Option<CatalogState>,
 
     insp: SettingsInspection,
-    guard_rep: guard::GuardReport,
 
     edit_title: String,
     auth_index: usize,
@@ -792,7 +776,7 @@ struct UiState {
     /// Fresh live settings.json injector values + vault ownership metadata. Never logged.
     tools_injector: Option<Result<InjectorInspection, String>>,
     /// Per-field staged choices in `InjectorField::ALL` order; None = do not inject/restore.
-    tools_inject_staged: [Option<String>; 4],
+    tools_inject_staged: [Option<String>; InjectorField::ALL.len()],
     tools_inject_open: Option<usize>,
     tools_inject_error: Option<String>,
     tools_inject_notice: Option<String>,
@@ -917,18 +901,16 @@ fn toast_rearm_ms(now: Instant, until: Instant) -> Option<u32> {
 /// 应用进度条的后台阶段 → 期望进度映射。Done 单独处理为 1.0。
 fn apply_stage_target(code: u8) -> f32 {
     match code {
-        x if x == ApplyStage::CheckingSession.code() => 0.22,
-        x if x == ApplyStage::Preparing.code() => 0.38,
-        x if x == ApplyStage::RecheckingSession.code() => 0.58,
-        x if x == ApplyStage::Writing.code() => 0.76,
-        x if x == ApplyStage::Finalizing.code() => 0.92,
+        x if x == ApplyStage::Preparing.code() => 0.30,
+        x if x == ApplyStage::Writing.code() => 0.62,
+        x if x == ApplyStage::Finalizing.code() => 0.90,
         _ => 1.0,
     }
 }
 
 /// 推进一帧按钮进度（纯函数，便于验证单调性/有界性）。
 ///
-/// * 后台阶段给出最低目标；另有很慢的时间基线（最高 88%），让耗时的会话探测仍有可见前进，
+/// * 后台阶段给出最低目标；另有很慢的时间基线（最高 88%），让较慢的写盘仍有可见前进，
 ///   但后台未返回前绝不会冲到 100% 或提前显示成功。
 /// * 用指数趋近让每一段都平滑起落，不会逐格跳变；`Done` 到达后目标锁定 1.0。
 /// * 无论后台多快，UI 只在 `APPLY_MIN_PROGRESS_MS` 之后才切到成功态，避免进度条一闪而过。
@@ -1019,23 +1001,11 @@ fn reader_child_device_rect(g: &SettingsReaderGeometry, scale: f32) -> (i32, i32
 }
 
 /// User-facing copy for a failed injector transaction. The backend deliberately keeps stable
-/// Chinese diagnostics (also used by CLI/tests); the GUI localizes the session-guard family
-/// and pending block, the errors a user normally encounters, instead of leaking those Chinese
-/// sentences into the English workspace. Unknown I/O and settings errors remain verbatim for
-/// diagnosis rather than being replaced by a misleading generic success/failure claim.
+/// Chinese diagnostics (also used by CLI/tests); the GUI localizes the pending block, an error
+/// a user normally encounters, instead of leaking that Chinese sentence into the English
+/// workspace. Unknown I/O and settings errors remain verbatim for diagnosis rather than being
+/// replaced by a misleading generic success/failure claim.
 fn injector_error_text(raw: &str) -> String {
-    const BUSY: &str = "检测到 Claude 会话正在回复或执行任务（PID ";
-    if let Some(rest) = raw.strip_prefix(BUSY) {
-        if let Some(end) = rest.find('）') {
-            let pids = &rest[..end];
-            if !pids.is_empty() && pids.chars().all(|c| c.is_ascii_digit() || c == ',' || c == ' ') {
-                return tf("inject.error.session_busy", &[("pids", pids)]);
-            }
-        }
-    }
-    if raw.starts_with("无法确认 Claude 会话是否空闲") {
-        return t("inject.error.session_unknown").to_string();
-    }
     if raw.starts_with("存在未完成的切换记录") {
         return t("inject.warn.pending").to_string();
     }
@@ -1060,19 +1030,6 @@ fn injector_success_notice(changed_count: usize, restoring_all: bool, had_owned:
     }
 }
 
-/// Guard report used only in test mode: never enumerates real processes or spawns the real
-/// `claude agents --json` probe, so sandboxed GUI tests stay deterministic and isolated.
-#[cfg(all(windows, feature = "test-hooks"))]
-fn test_guard_report() -> guard::GuardReport {
-    guard::GuardReport {
-        processes: Vec::new(),
-        scan_complete: false,
-        sessions: Vec::new(),
-        activity: guard::SessionActivity::Unknown,
-        warnings: Vec::new(),
-    }
-}
-
 impl UiState {
     fn new(service: AppService, scale: f32) -> Self {
         Self::new_with_mode(service, scale, false)
@@ -1085,18 +1042,6 @@ impl UiState {
 
     fn new_with_mode(service: AppService, scale: f32, test_mode: bool) -> Self {
         let insp = service.inspect_claude();
-        let guard_rep = if test_mode {
-            #[cfg(all(windows, feature = "test-hooks"))]
-            {
-                test_guard_report()
-            }
-            #[cfg(not(all(windows, feature = "test-hooks")))]
-            {
-                guard::find_running_claude()
-            }
-        } else {
-            guard::find_running_claude()
-        };
         Self {
             hwnd: null_mut(),
             hinst: null_mut(),
@@ -1116,7 +1061,6 @@ impl UiState {
             fetch: None,
             catalog: None,
             insp,
-            guard_rep,
             edit_title: String::new(),
             auth_index: 0,
             key_hint: String::new(),
@@ -1233,7 +1177,7 @@ impl UiState {
             tools_baseline: None,
             tools_retained: false,
             tools_injector: None,
-            tools_inject_staged: [None, None, None, None],
+            tools_inject_staged: std::array::from_fn(|_| None),
             tools_inject_open: None,
             tools_inject_error: None,
             tools_inject_notice: None,
@@ -1645,15 +1589,6 @@ impl UiState {
             | KeyCheckStatus::NetworkError
             | KeyCheckStatus::ProtocolError => Tone::Warning,
             _ => Tone::Error,
-        }
-    }
-
-    fn guard_badge(&self) -> (Tone, &'static str) {
-        use guard::SessionActivity;
-        match self.guard_rep.activity {
-            SessionActivity::Idle => (Tone::Success, t("status.guard_idle")),
-            SessionActivity::Busy => (Tone::Error, t("status.guard_busy")),
-            SessionActivity::Unknown => (Tone::Warning, t("status.guard_unknown")),
         }
     }
 
@@ -2921,7 +2856,7 @@ impl UiState {
     fn refresh_injector(&mut self, reset: bool) {
         let inspection = self.service.inspect_injector();
         if reset {
-            let mut staged: [Option<String>; 4] = [None, None, None, None];
+            let mut staged: [Option<String>; InjectorField::ALL.len()] = std::array::from_fn(|_| None);
             if let Ok(insp) = &inspection {
                 for (i, field) in InjectorField::ALL.into_iter().enumerate() {
                     if let Some(entry) = insp.meta.owned(field) {
@@ -3014,7 +2949,7 @@ impl UiState {
                 }
                 Some(target) => {
                     if owned_written.is_none() {
-                        if let InjectorValue::Text(existing) = &row.observed {
+                        if let Some(existing) = row.observed.stored_text() {
                             if existing != target {
                                 allow_takeover = true;
                             }
@@ -3072,14 +3007,14 @@ impl UiState {
         if !inj.can_restore_all {
             return;
         }
-        self.tools_inject_staged = [None, None, None, None];
+        self.tools_inject_staged = std::array::from_fn(|_| None);
         self.tools_inject_open = None;
         self.tools_inject_error = None;
         self.tools_inject_notice = None;
         self.execute_injector_update(false, false);
     }
 
-    /// Perform the explicit guarded injector transaction, then re-read settings.json.
+    /// Perform the explicit injector transaction, then re-read settings.json.
     /// Both risk flags are always false here unless the confirmation modal was accepted.
     fn execute_injector_update(&mut self, allow_takeover: bool, allow_bypass: bool) {
         if !self.tools_open {
@@ -3097,7 +3032,7 @@ impl UiState {
         // records ownership without rewriting bytes. Remember that case for an honest notice.
         let adopting = self.tools_injector.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|insp| {
             selections.iter().any(|(field, value)| match value {
-                Some(target) => insp.meta.owned(*field).is_none() && *insp.value(*field) == InjectorValue::Text(target.clone()),
+                Some(target) => insp.meta.owned(*field).is_none() && insp.value(*field).matches_stored(*field, target),
                 None => false,
             })
         });
@@ -3303,18 +3238,27 @@ impl UiState {
                 InjectorField::DisableArtifact => t("inject.field.artifact"),
                 InjectorField::DefaultMode => t("inject.field.mode"),
                 InjectorField::DisableNonessentialTraffic => t("inject.field.traffic"),
+                InjectorField::HideAttribution => t("inject.field.attribution"),
+                InjectorField::DisableAutoUpdater => t("inject.field.autoupdater"),
             }.to_string();
-            let raw_path = field.env_key().map(|k| format!("env.{k}")).unwrap_or_else(|| "permissions.defaultMode".to_string());
+            let raw_path = field.json_path().to_string();
             let quote = |v: &str| serde_json::to_string(v).unwrap_or_else(|_| "\"\"".to_string());
             // Status lines use the same friendly-plus-raw labels as the controls whenever the
             // value is a recognized preset (notably bypassPermissions → 全部权限（高风险）).
             // Arbitrary external strings remain exact quoted JSON so nothing is misrepresented.
             let display_value = |v: &str| {
                 let friendly = injector_value_label(field, v);
-                if friendly == v { quote(v) } else { friendly }
+                if friendly != v {
+                    friendly
+                } else if field.is_object() {
+                    // Already canonical compact JSON; quoting it again would misrepresent the file.
+                    v.to_string()
+                } else {
+                    quote(v)
+                }
             };
             let (status, tone) = if let Some(entry) = owned.as_ref() {
-                if observed == InjectorValue::Text(entry.written.clone()) {
+                if observed.matches_stored(field, &entry.written) {
                     let s = match entry.original.as_deref() {
                         None => t("inject.status.injected_absent").to_string(),
                         Some(orig) if orig == entry.written => tf("inject.status.adopted", &[("value", &display_value(orig))]),
@@ -3333,10 +3277,12 @@ impl UiState {
                             InjectorField::DisableArtifact => "inject.status.absent.artifact",
                             InjectorField::DefaultMode => "inject.status.absent.mode",
                             InjectorField::DisableNonessentialTraffic => "inject.status.absent.traffic",
+                            InjectorField::HideAttribution => "inject.status.absent.attribution",
+                            InjectorField::DisableAutoUpdater => "inject.status.absent.autoupdater",
                         };
                         (t(key).to_string(), Tone::Neutral)
                     }
-                    InjectorValue::Text(v) => (tf("inject.status.external", &[("value", &display_value(v))]), Tone::Info),
+                    InjectorValue::Text(v) | InjectorValue::Object(v) => (tf("inject.status.external", &[("value", &display_value(v))]), Tone::Info),
                     InjectorValue::Unsupported => (t("inject.status.unsupported").to_string(), Tone::Warning),
                 }
             };
@@ -3355,7 +3301,7 @@ impl UiState {
                 (None, Some(target)) => {
                     dirty = true;
                     if target == "bypassPermissions" { bypass_write = true; }
-                    if matches!(&observed, InjectorValue::Text(existing) if existing != target) {
+                    if observed.stored_text().is_some_and(|existing| existing != target) {
                         takeover = true;
                     }
                 }
@@ -4575,18 +4521,6 @@ impl UiState {
         self.model_scroll =
             clamp_list_scroll(self.model_scroll, models.len(), MODEL_ROW_H, MODEL_LIST_MIN_H);
         self.insp = self.service.inspect_claude();
-        if self.test_mode {
-            #[cfg(all(windows, feature = "test-hooks"))]
-            {
-                self.guard_rep = test_guard_report();
-            }
-            #[cfg(not(all(windows, feature = "test-hooks")))]
-            {
-                self.guard_rep = guard::find_running_claude();
-            }
-        } else {
-            self.guard_rep = guard::find_running_claude();
-        }
     }
 
     fn hero_warning(&self) -> Option<String> {
@@ -4706,8 +4640,6 @@ impl UiState {
         };
 
         let (check_text, check_tone) = self.check_line();
-        let (guard_tone, guard_badge) = self.guard_badge();
-        let guard_text = guard_status_line(&self.guard_rep).0;
         let last_text = match self.service.last_record() {
             Some(r) => tf(
                 "status.last_switch",
@@ -4758,9 +4690,6 @@ impl UiState {
         };
 
         MainVm {
-            guard_tone,
-            guard_badge: guard_badge.to_string(),
-            guard_text,
             last_text,
             check_text,
             check_tone,
@@ -5614,8 +5543,8 @@ impl UiState {
     }
 
     /// One click on a provider submenu model. The menu only names a saved target: the actual
-    /// write still goes through the shared `AppService::apply` worker with its session guard,
-    /// pending log, atomic replace and history. Busy or invalid targets leave disk untouched.
+    /// write still goes through the shared `AppService::apply` worker with its pending log,
+    /// atomic replace and history. Invalid targets fail cleanly and leave disk untouched.
     fn on_tray_apply(&mut self, provider_id: u64, model: String) {
         if self.exit_requested || self.exit_pending {
             return;
@@ -5770,7 +5699,7 @@ impl UiState {
 
     /// Graceful exit requested by the installer or by our own verified self-upgrade. Stop
     /// background update network work immediately; wait for configuration/vault writers to
-    /// finish instead of terminating in the middle of a guarded write. Once they finish the
+    /// finish instead of terminating in the middle of a config or vault write. Once they finish the
     /// tray icon is removed and the normal WM_CLOSE path ends the process.
     fn request_graceful_exit(&mut self) {
         if self.exit_requested {
@@ -7757,7 +7686,7 @@ impl UiState {
         // 后台实例使用同一 settings/vault 路径；操作期间 UI 已禁用其他写入口，不会并发写库。
         let settings_path = self.service.settings_path().to_path_buf();
         let vault_path = self.service.vault_path().to_path_buf();
-        let stage = Arc::new(AtomicU8::new(ApplyStage::CheckingSession.code()));
+        let stage = Arc::new(AtomicU8::new(ApplyStage::Preparing.code()));
         let slot: Arc<Mutex<Option<ApplyWorkerDone>>> = Arc::new(Mutex::new(None));
         let stage2 = stage.clone();
         let slot2 = slot.clone();
@@ -7888,8 +7817,7 @@ impl UiState {
             if let Some(run) = self.apply_in_flight.as_mut() {
                 run.finished = Some(done.result);
             }
-            // 只更新实际 Claude 配置的读取，用于「当前配置」标记；不再同步调用可能很慢的 guard，
-            // 让失败弹窗/成功反馈立刻可见。会话状态仍由刷新按钮按需重查。
+            // 只更新实际 Claude 配置的读取，用于「当前配置」标记与失败/成功反馈。
             self.insp = self.service.inspect_claude();
         }
 
@@ -9656,72 +9584,6 @@ fn parse_models_text(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// 主界面会话状态行：必须把「空闲但进程仍在」与「回复中」「无法确认」区分开。
-fn guard_status_line(rep: &guard::GuardReport) -> (String, Tone) {
-    use guard::SessionActivity;
-    match rep.activity {
-        SessionActivity::Idle if rep.processes.is_empty() => (
-            String::from(t("status.guard_idle_no_process")),
-            Tone::Success,
-        ),
-        SessionActivity::Idle => {
-            let mut pids: Vec<u32> = rep.processes.iter().map(|process| process.pid).collect();
-            pids.sort_unstable();
-            pids.dedup();
-            let pids = pids
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(t("list.separator"));
-            let n = rep.processes.len();
-            (
-                tnf(
-                    "status.guard_idle_sessions",
-                    n,
-                    &[("pids", &pids)],
-                ),
-                Tone::Success,
-            )
-        }
-        SessionActivity::Busy => {
-            let mut pids: Vec<u32> = rep
-                .sessions
-                .iter()
-                .filter(|session| session.activity == SessionActivity::Busy)
-                .map(|session| session.pid)
-                .collect();
-            if pids.is_empty() {
-                pids = rep.processes.iter().map(|process| process.pid).collect();
-            }
-            pids.sort_unstable();
-            pids.dedup();
-            let pids = pids
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(t("list.separator"));
-            (
-                tf("status.guard_busy_sessions", &[("pids", &pids)]),
-                Tone::Error,
-            )
-        }
-        SessionActivity::Unknown => {
-            // Guard diagnostics are currently Chinese strings naming internal probe commands.
-            // Chinese UI keeps the detailed reason; English/fallback locales use a fully
-            // localized summary instead of leaking that diagnostic into the status line.
-            let detail = if rep.warnings.is_empty() || i18n::current_lang() != Lang::ZhCn {
-                t("status.guard_unknown_process").to_string()
-            } else {
-                rep.warnings.join(t("list.semicolon_separator"))
-            };
-            (
-                tf("status.guard_unknown_detail", &[("detail", &detail)]),
-                Tone::Warning,
-            )
-        }
-    }
-}
-
 fn build_fetch_provider(
     editing: Option<&Provider>,
     base_url: String,
@@ -10253,7 +10115,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_EXIT_FOR_UPDATE => {
             // The installer (or our own verified self-upgrade) asks the tray-resident app to
-            // leave without force-killing it. Finish guarded writes first, then close normally.
+            // leave without force-killing it. Finish in-flight config writes first, then close normally.
             state.request_graceful_exit();
             0
         }
@@ -10919,57 +10781,6 @@ mod tests {
         assert!(s.contains(t("details.models_url_unset")));
     }
 
-    fn guard_report(
-        activity: guard::SessionActivity,
-        processes: usize,
-        sessions: Vec<(u32, guard::SessionActivity)>,
-        warnings: Vec<&str>,
-    ) -> guard::GuardReport {
-        guard::GuardReport {
-            activity,
-            scan_complete: true,
-            processes: (0..processes)
-                .map(|i| guard::ClaudeProcess {
-                    pid: 1000 + i as u32,
-                    name: "claude.exe".to_string(),
-                    path: None,
-                })
-                .collect(),
-            sessions: sessions
-                .into_iter()
-                .map(|(pid, activity)| guard::AgentSession { pid, activity })
-                .collect(),
-            warnings: warnings.into_iter().map(str::to_string).collect(),
-        }
-    }
-
-    #[test]
-    fn guard_status_line_distinguishes_empty_idle_busy_and_unknown() {
-        use guard::SessionActivity::*;
-        let (line, tone) = guard_status_line(&guard_report(Idle, 0, vec![], vec![]));
-        assert_eq!(line, t("status.guard_idle_no_process"));
-        assert_eq!(tone, Tone::Success);
-        let (line, tone) = guard_status_line(&guard_report(Idle, 2, vec![], vec![]));
-        assert!(line.contains('2'));
-        let pids = format!("1000{}1001", t("list.separator"));
-        assert!(line.contains(&pids), "line={line}");
-        assert_eq!(tone, Tone::Success);
-        let (line, tone) = guard_status_line(&guard_report(Busy, 1, vec![(1000, Busy)], vec![]));
-        assert!(line.contains("1000"));
-        assert_eq!(tone, Tone::Error);
-        i18n::with_lang(Lang::ZhCn, || {
-            let (line, tone) = guard_status_line(&guard_report(Unknown, 0, vec![], vec!["读不到进程"]));
-            assert!(line.contains("读不到进程"), "Chinese UI keeps the detailed guard diagnostic");
-            assert_eq!(tone, Tone::Warning);
-        });
-        i18n::with_lang(Lang::En, || {
-            let (line, tone) = guard_status_line(&guard_report(Unknown, 0, vec![], vec!["claude agents --json 未返回 PID 7048 的会话状态"]));
-            assert!(!line.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)), "English status must not mix in Chinese guard diagnostics: {line}");
-            assert!(line.contains(&t("status.guard_unknown_process")));
-            assert_eq!(tone, Tone::Warning);
-        });
-    }
-
     #[test]
     fn tone_for_check_maps_terminal_states() {
         assert_eq!(UiState::tone_for(KeyCheckStatus::Usable), Tone::Success);
@@ -11139,23 +10950,12 @@ mod tests {
     }
 
     #[test]
-    fn apply_failure_copy_uses_direct_session_message_only_for_guard_refusals() {
-        // 用户实际遇到的是 guard 返回“无法确认 Claude 会话是否空闲”：内部命令/详细原因不外显。
-        let blocked = ApplyError {
-            kind: ApplyErrorKind::SessionNotIdle,
-            message: "无法确认 Claude 会话是否空闲，已取消写入：claude agents --json 未返回 PID 4444 的会话状态".into(),
-        };
-        let (title, body) = apply_failure_copy(&blocked);
-        assert_eq!(title, apply_failed_title());
-        assert_eq!(body, apply_session_not_idle_message());
-        assert!(!body.contains("claude agents"));
-        assert!(!body.contains('…'));
-        // 其他错误不能冒充“会话活动/未写入”，仍原样展示真实原因。
+    fn apply_failure_copy_keeps_the_real_reason_verbatim() {
+        // 不再有会话 guard 的专用文案：任何失败都带着真实原因进入弹窗，不能声称「未写入」。
         let other = ApplyError::other("Claude 配置已更新，但本地历史保存失败，请重启应用核对状态：磁盘满");
-        let (title2, body2) = apply_failure_copy(&other);
-        assert_eq!(title2, apply_failed_title());
-        assert_eq!(body2, other.message);
-        assert_ne!(body2, apply_session_not_idle_message());
+        let (title, body) = apply_failure_copy(&other);
+        assert_eq!(title, apply_failed_title());
+        assert_eq!(body, other.message);
     }
 
     fn detected_fixture(token: Option<&str>, api_key: Option<&str>, model: &str) -> DetectedConfig {
@@ -11248,26 +11048,24 @@ mod tests {
     #[test]
     fn apply_progress_is_monotonic_bounded_and_waits_for_background_completion() {
         let tick = Duration::from_millis(16);
-        // 1) 后台一直停在会话探测：进度缓慢前进但绝不满格、不虚报完成。
+        // 1) 后台一直停在准备阶段：进度缓慢前进但绝不满格、不虚报完成。
         let mut shown = 0.0f32;
         let mut last = 0.0f32;
         for i in 0..400u64 {
             let elapsed = Duration::from_millis(i * 16);
-            shown = advance_apply_progress(shown, ApplyStage::CheckingSession.code(), elapsed, tick);
+            shown = advance_apply_progress(shown, ApplyStage::Preparing.code(), elapsed, tick);
             assert!((0.0..=0.9).contains(&shown), "i={i} shown={shown}");
             assert!(shown + 1e-6 >= last, "进度不得回退：{last} -> {shown}");
             last = shown;
         }
-        assert!(shown > 0.80, "耗时探测期间仍应缓慢前进，shown={shown}");
+        assert!(shown > 0.80, "耗时准备期间仍应缓慢前进，shown={shown}");
         assert!(shown < 1.0, "后台未返回不得到 100%");
 
         // 2) 真实阶段只会把目标推高：同样的时间下 Writing/Finalizing 的进度更大或相等。
         let elapsed = Duration::from_millis(320);
         let mut at_stage = Vec::new();
         for code in [
-            ApplyStage::CheckingSession.code(),
             ApplyStage::Preparing.code(),
-            ApplyStage::RecheckingSession.code(),
             ApplyStage::Writing.code(),
             ApplyStage::Finalizing.code(),
         ] {
@@ -11474,11 +11272,10 @@ mod tests {
         assert_eq!(back.apply_view, ApplyVisual::Idle);
         assert!(back.enabled.apply);
 
-        // 后台返回会话保护拒绝：立即退出进度态，用新的短文案弹窗，不使用成功绿。
+        // 后台返回失败：立即退出进度态，弹窗原样显示真实原因，不使用成功绿。
         st.apply_in_flight = Some(make_run(
             Some(Err(ApplyError {
-                kind: ApplyErrorKind::SessionNotIdle,
-                message: "claude agents --json 未返回 PID 4444 的会话状态".into(),
+                message: "写入 settings.json 失败：拒绝访问".into(),
             })),
             0.4,
         ));
@@ -11487,8 +11284,7 @@ mod tests {
         assert!(st.apply_success_until.is_none());
         let modal = st.modal.as_ref().expect("failure modal shown");
         assert_eq!(modal.vm.title, apply_failed_title());
-        assert_eq!(modal.vm.message, apply_session_not_idle_message());
-        assert!(!modal.vm.message.contains("claude agents --json"));
+        assert_eq!(modal.vm.message, "写入 settings.json 失败：拒绝访问");
         assert!(modal.vm.danger);
         assert_eq!(modal.vm.buttons.len(), 1);
         assert_eq!(modal.vm.buttons[0].label, t("btn.got_it"));
@@ -12857,7 +12653,7 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         check(&mut st, "status pressed without action");
         st.on_lbutton_up(status.cx(), status.cy());
         assert!(st.tools_open && st.tools_reader.is_none() && st.modal.is_none());
-        assert_eq!(st.tools_inject_staged, [None, None, None, None]);
+        assert_eq!(st.tools_inject_staged, [None, None, None, None, None]);
 
         // Leaving restores every pixel from the retained neutral baseline (no ghost bubble).
         st.on_mouse_move(2.0, 2.0);
@@ -12952,29 +12748,30 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         assert_eq!(st.tools_selected, 1);
         let vm = st.make_tools_vm();
         let inj = vm.injector.as_ref().unwrap();
-        assert_eq!(st.tools_inject_staged, [None, None, None, None]);
-        assert_eq!(inj.rows.len(), 4);
+        assert_eq!(st.tools_inject_staged, [None, None, None, None, None]);
+        assert_eq!(inj.rows.len(), 5, "five active presets; the retired AutoCompactWindow key has no row");
         assert!(inj.rows.iter().all(|r| r.staged.is_none() && r.owned.is_none() && r.observed.is_absent()));
         assert!(!inj.dirty && !inj.can_apply && !inj.can_restore_all && inj.summary_tone == Tone::Neutral);
         assert_eq!(inj.message, t("inject.hint.scope"));
-        for (i, key) in ["inject.field.compact", "inject.field.artifact", "inject.field.mode", "inject.field.traffic"].iter().enumerate() {
+        for (i, key) in ["inject.field.artifact", "inject.field.mode", "inject.field.traffic", "inject.field.attribution", "inject.field.autoupdater"].iter().enumerate() {
             assert_eq!(inj.rows[i].title, t(key));
         }
-        assert_eq!(inj.rows[0].raw_path, "env.CLAUDE_CODE_AUTO_COMPACT_WINDOW");
-        assert_eq!(inj.rows[1].raw_path, "env.CLAUDE_CODE_DISABLE_ARTIFACT");
-        assert_eq!(inj.rows[2].raw_path, "permissions.defaultMode");
-        assert_eq!(inj.rows[3].raw_path, "env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
+        assert_eq!(inj.rows[0].raw_path, "env.CLAUDE_CODE_DISABLE_ARTIFACT");
+        assert_eq!(inj.rows[1].raw_path, "permissions.defaultMode");
+        assert_eq!(inj.rows[2].raw_path, "env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
+        assert_eq!(inj.rows[3].raw_path, "attribution");
+        assert_eq!(inj.rows[4].raw_path, "env.DISABLE_AUTOUPDATER");
 
         // Open defaultMode: seven options, focus starts on "do not inject", bypass is opt-in.
-        st.perform_click(Hit::ToolsInjectOpen(2));
-        assert_eq!(st.tools_inject_open, Some(2));
+        st.perform_click(Hit::ToolsInjectOpen(1));
+        assert_eq!(st.tools_inject_open, Some(1));
         assert_eq!(st.tools_focus, 0);
         let vm = st.make_tools_vm();
         let g = tools_layout(1252.0, 920.0, &vm);
         assert_eq!(g.focus_targets(&vm).len(), 7);
         let bypass_option = 1 + F::DefaultMode.allowed().iter().position(|v| *v == "bypassPermissions").unwrap();
-        st.perform_click(Hit::ToolsInjectOption(2, bypass_option));
-        assert_eq!(st.tools_inject_staged[2].as_deref(), Some("bypassPermissions"));
+        st.perform_click(Hit::ToolsInjectOption(1, bypass_option));
+        assert_eq!(st.tools_inject_staged[1].as_deref(), Some("bypassPermissions"));
         assert!(st.tools_inject_open.is_none());
         let vm = st.make_tools_vm();
         let inj = vm.injector.as_ref().unwrap();
@@ -12993,19 +12790,19 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         st.activate_modal(0);
         assert!(st.modal.is_none());
         assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), r#"{"env":{}}"#, "cancel never writes");
-        assert_eq!(st.tools_inject_staged[2].as_deref(), Some("bypassPermissions"), "cancel keeps the staged choice for review");
+        assert_eq!(st.tools_inject_staged[1].as_deref(), Some("bypassPermissions"), "cancel keeps the staged choice for review");
 
         // Choosing safe canonical "default" removes the bypass warning; it is still opt-in.
-        st.perform_click(Hit::ToolsInjectOpen(2));
-        st.perform_click(Hit::ToolsInjectOption(2, 1));
-        assert_eq!(st.tools_inject_staged[2].as_deref(), Some("default"));
+        st.perform_click(Hit::ToolsInjectOpen(1));
+        st.perform_click(Hit::ToolsInjectOption(1, 1));
+        assert_eq!(st.tools_inject_staged[1].as_deref(), Some("default"));
         let vm = st.make_tools_vm();
         assert_eq!(vm.injector.as_ref().unwrap().message, t("inject.hint.scope"));
         assert!(vm.injector.as_ref().unwrap().can_apply);
 
         // A stage that would overwrite an existing external value also needs confirmation.
-        st.perform_click(Hit::ToolsInjectOpen(3));
-        st.perform_click(Hit::ToolsInjectOption(3, 1));
+        st.perform_click(Hit::ToolsInjectOpen(2));
+        st.perform_click(Hit::ToolsInjectOption(2, 1));
         // Test-only: pretend the live value is external "0" to verify the takeover gate.
         let mut synthetic = st.service.inspect_injector().unwrap();
         for (field, value) in synthetic.values.iter_mut() {
@@ -13033,29 +12830,16 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
     }
 
     #[test]
-    fn injector_session_guard_errors_follow_the_active_language() {
-        let busy_raw = "检测到 Claude 会话正在回复或执行任务（PID 27724, 3001），请等当前回复结束后再切换或撤销";
-        let unknown_raw = "无法确认 Claude 会话是否空闲，已取消写入：claude agents --json 超时（1500 毫秒）";
+    fn injector_errors_pass_through_verbatim_and_pending_keeps_its_localized_warning() {
         let pending_raw = "存在未完成的切换记录，请先检查 Claude 配置";
+        let other = "保存注入记录失败：磁盘已满";
         i18n::with_lang(Lang::En, || {
-            let busy = injector_error_text(busy_raw);
-            assert_eq!(busy, tf("inject.error.session_busy", &[("pids", "27724, 3001")]));
-            assert!(busy.contains("PID 27724, 3001") && busy.contains("Nothing was written") && busy.contains("apply or restore again"));
-            assert!(busy.is_ascii(), "English workspace must not receive the Chinese backend sentence: {busy}");
-            let unknown = injector_error_text(unknown_raw);
-            assert_eq!(unknown, t("inject.error.session_unknown"));
-            assert!(unknown.is_ascii() && unknown.contains("nothing was written"));
             assert_eq!(injector_error_text(pending_raw), t("inject.warn.pending"));
-            // Unknown rare diagnostics are not mislabelled as a session problem.
-            let other = "保存注入记录失败：磁盘已满";
-            assert_eq!(injector_error_text(other), other);
+            assert_eq!(injector_error_text(other), other, "unknown diagnostics are not rewritten or mislabelled");
         });
         i18n::with_lang(Lang::ZhCn, || {
-            assert_eq!(injector_error_text(busy_raw), tf("inject.error.session_busy", &[("pids", "27724, 3001")]));
-            assert!(injector_error_text(busy_raw).contains("本次未写入"));
-            assert_eq!(injector_error_text(unknown_raw), t("inject.error.session_unknown"));
-            assert!(injector_error_text(unknown_raw).contains("本次未写入"));
             assert_eq!(injector_error_text(pending_raw), t("inject.warn.pending"));
+            assert_eq!(injector_error_text(other), other);
         });
     }
 
@@ -13084,7 +12868,8 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         st.tools_open = true;
         st.tools_status = Some(tools_test_status(vec![], None));
         // The real-world shape from the feedback: several fields already exist on disk, but
-        // none belongs to the injector yet. Compact is deliberately present and not selected.
+        // none belongs to the injector yet. The retired compact-window key is still present
+        // in the file and must neither appear nor block adoption of the other fields.
         let original = "{\n  \"env\": {\n    \"CLAUDE_CODE_AUTO_COMPACT_WINDOW\": \"400000\",\n    \"CLAUDE_CODE_DISABLE_ARTIFACT\": \"1\"\n  },\n  \"permissions\": {\"defaultMode\": \"bypassPermissions\"}\n}\n";
         std::fs::write(dir.join("settings.json"), original).unwrap();
         st.refresh_injector(true);
@@ -13092,32 +12877,34 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         assert_eq!(st.tools_selected, 1);
         let vm = st.make_tools_vm();
         let inj = vm.injector.as_ref().unwrap();
-        assert_eq!(inj.rows[0].observed, InjectorValue::Text("400000".into()));
-        assert_eq!(inj.rows[1].observed, InjectorValue::Text("1".into()));
-        assert_eq!(inj.rows[2].observed, InjectorValue::Text("bypassPermissions".into()));
+        assert_eq!(inj.rows.len(), 5);
+        assert!(inj.rows.iter().all(|r| r.field != F::AutoCompactWindow));
+        assert_eq!(inj.rows[0].observed, InjectorValue::Text("1".into()));
+        assert_eq!(inj.rows[1].observed, InjectorValue::Text("bypassPermissions".into()));
+        assert_eq!(inj.rows[2].observed, InjectorValue::Absent);
         assert!(inj.rows.iter().all(|r| r.owned.is_none() && r.staged.is_none()));
         assert!(!inj.dirty && !inj.can_apply && !inj.has_owned && !inj.can_restore_all);
         // The raw value still appears, now next to its plain-language risk label.
-        assert!(inj.rows[2].status.contains("\"bypassPermissions\""));
-        assert!(inj.rows[2].status.contains(&injector_value_label(F::DefaultMode, "bypassPermissions")));
+        assert!(inj.rows[1].status.contains("\"bypassPermissions\""));
+        assert!(inj.rows[1].status.contains(&injector_value_label(F::DefaultMode, "bypassPermissions")));
 
         // Select ONLY Disable Artifacts, whose existing value is already "1". This is an
         // explicit adoption: Apply lights up although no file byte will need to change.
         let artifact = 1 + F::DisableArtifact.allowed().iter().position(|v| *v == "1").unwrap();
-        st.perform_click(Hit::ToolsInjectOpen(1));
-        st.perform_click(Hit::ToolsInjectOption(1, artifact));
-        assert_eq!(st.tools_inject_staged, [None, Some("1".into()), None, None]);
+        st.perform_click(Hit::ToolsInjectOpen(0));
+        st.perform_click(Hit::ToolsInjectOption(0, artifact));
+        assert_eq!(st.tools_inject_staged, [Some("1".into()), None, None, None, None]);
         let vm = st.make_tools_vm();
         let inj = vm.injector.as_ref().unwrap();
         assert!(inj.dirty && inj.can_apply && !inj.has_owned && !inj.can_restore_all);
-        assert_eq!(inj.message, t("inject.hint.scope"), "adopting with the idle guard is not a destructive takeover warning");
+        assert_eq!(inj.message, t("inject.hint.scope"), "adopting an equal value is not a destructive takeover warning");
         assert_eq!(inj.message_tone, Tone::Neutral);
         let g = tools_layout(1252.0, 920.0, &vm);
         let ig = g.injector.as_ref().unwrap();
         let apply = ig.apply_btn.unwrap();
         assert!(apply.y > ig.hint.unwrap().bottom() && apply.bottom() <= g.card.bottom(), "the enabled Apply is clearly inside the injector card");
         assert_eq!(g.hit(apply.cx(), apply.cy(), &vm), Some(Hit::ToolsInjectApply));
-        assert_eq!(g.hit(ig.rows[2].status.cx(), ig.rows[2].status.cy(), &vm), Some(Hit::ToolsInjectInfo(2)));
+        assert_eq!(g.hit(ig.rows[1].status.cx(), ig.rows[1].status.cy(), &vm), Some(Hit::ToolsInjectInfo(1)));
         assert!(ig.restore_btn.is_none(), "nothing is managed yet, so no restore action is offered");
         // No application happened merely by staging or through the controller test.
         assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), original);
@@ -13126,8 +12913,8 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         // Explicitly choosing the already-present bypassPermissions is also a valid single
         // selection, but adopting it still opens the separate high-risk confirmation.
         let bypass = 1 + F::DefaultMode.allowed().iter().position(|v| *v == "bypassPermissions").unwrap();
-        st.perform_click(Hit::ToolsInjectOpen(2));
-        st.perform_click(Hit::ToolsInjectOption(2, bypass));
+        st.perform_click(Hit::ToolsInjectOpen(1));
+        st.perform_click(Hit::ToolsInjectOption(1, bypass));
         let vm = st.make_tools_vm();
         let inj = vm.injector.as_ref().unwrap();
         assert!(inj.dirty && inj.can_apply);
@@ -13143,12 +12930,100 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
 
         // Removing bypass from the staged set leaves only the one safe adoption staged; its
         // Apply stays enabled and requires no confirmation modal.
-        st.perform_click(Hit::ToolsInjectOpen(2));
-        st.perform_click(Hit::ToolsInjectOption(2, 0));
-        assert_eq!(st.tools_inject_staged, [None, Some("1".into()), None, None]);
+        st.perform_click(Hit::ToolsInjectOpen(1));
+        st.perform_click(Hit::ToolsInjectOption(1, 0));
+        assert_eq!(st.tools_inject_staged, [Some("1".into()), None, None, None, None]);
         let vm = st.make_tools_vm();
         let inj = vm.injector.as_ref().unwrap();
         assert!(inj.dirty && inj.can_apply && inj.message_tone == Tone::Neutral);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn injector_controller_applies_and_restores_attribution_and_auto_updater_presets() {
+        use claude_switch::inject::{InjectorField as F, InjectorValue, HIDDEN_ATTRIBUTION_JSON};
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        st.tools_open = true;
+        st.tools_status = Some(tools_test_status(vec![], None));
+        let original = "{\n  \"env\": {\n    \"KEEP\": \"exact\"\n  }\n}\n";
+        std::fs::write(dir.join("settings.json"), original).unwrap();
+        st.refresh_injector(true);
+        st.perform_click(Hit::ToolsItem(1));
+        let vm = st.make_tools_vm();
+        let inj = vm.injector.as_ref().unwrap();
+        assert_eq!(inj.rows.len(), 5);
+        assert_eq!(inj.rows[3].field, F::HideAttribution);
+        assert_eq!(inj.rows[4].field, F::DisableAutoUpdater);
+        assert_eq!(inj.rows[3].observed, InjectorValue::Absent);
+        assert_eq!(inj.rows[4].observed, InjectorValue::Absent);
+        assert_eq!(inj.rows[3].status, t("inject.status.absent.attribution"));
+        assert_eq!(inj.rows[4].status, t("inject.status.absent.autoupdater"));
+
+        // Row 3: the single object preset. Row 4: the single "1" auto-updater preset.
+        assert_eq!(F::HideAttribution.allowed(), &[HIDDEN_ATTRIBUTION_JSON]);
+        assert_eq!(F::DisableAutoUpdater.allowed(), &["1"]);
+        st.perform_click(Hit::ToolsInjectOpen(3));
+        assert_eq!(st.tools_inject_open, Some(3));
+        let vm = st.make_tools_vm();
+        let g = tools_layout(1252.0, 920.0, &vm);
+        assert_eq!(g.focus_targets(&vm).len(), 2, "do not inject + hide attribution");
+        st.perform_click(Hit::ToolsInjectOption(3, 1));
+        assert_eq!(st.tools_inject_staged[3].as_deref(), Some(HIDDEN_ATTRIBUTION_JSON));
+        st.perform_click(Hit::ToolsInjectOpen(4));
+        st.perform_click(Hit::ToolsInjectOption(4, 1));
+        assert_eq!(st.tools_inject_staged[4].as_deref(), Some("1"));
+        let vm = st.make_tools_vm();
+        let inj = vm.injector.as_ref().unwrap();
+        assert!(inj.dirty && inj.can_apply);
+        assert_eq!(inj.message, t("inject.hint.scope"), "absent fields are ordinary opt-in presets, not takeovers");
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), original);
+
+        // Both absent: Apply writes immediately without a risk modal.
+        st.perform_click(Hit::ToolsInjectApply);
+        assert!(st.modal.is_none());
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(v["attribution"], serde_json::json!({"commit": "", "pr": "", "sessionUrl": false}));
+        assert_eq!(v["env"]["DISABLE_AUTOUPDATER"], "1");
+        assert_eq!(v["env"]["KEEP"], "exact");
+        let vm = st.make_tools_vm();
+        let inj = vm.injector.as_ref().unwrap();
+        assert!(inj.has_owned && !inj.dirty);
+        assert_eq!(inj.rows[3].observed, InjectorValue::Object(HIDDEN_ATTRIBUTION_JSON.into()));
+        assert!(inj.rows[3].owned.as_ref().is_some_and(|o| o.written == HIDDEN_ATTRIBUTION_JSON));
+        assert_eq!(inj.rows[4].observed, InjectorValue::Text("1".into()));
+        assert_eq!(st.tools_inject_notice, Some(tf("inject.notice.applied", &[("count", "2")])));
+
+        // Restore all returns the exact original bytes and live statuses.
+        st.perform_click(Hit::ToolsInjectRestoreAll);
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), original);
+        let vm = st.make_tools_vm();
+        let inj = vm.injector.as_ref().unwrap();
+        assert!(!inj.has_owned);
+        assert_eq!(inj.rows[3].observed, InjectorValue::Absent);
+        assert_eq!(inj.rows[4].observed, InjectorValue::Absent);
+        assert_eq!(st.tools_inject_notice, Some(t("inject.notice.restored").to_string()));
+
+        // A different existing attribution object is a takeover: warning first, explicit
+        // confirmation required, and cancelling leaves the file untouched.
+        let taken = "{\"attribution\":{\"commit\":\"keep me\"},\"env\":{}}";
+        std::fs::write(dir.join("settings.json"), taken).unwrap();
+        st.refresh_injector(true);
+        st.perform_click(Hit::ToolsInjectOpen(3));
+        let vm = st.make_tools_vm();
+        let inj = vm.injector.as_ref().unwrap();
+        assert_eq!(inj.rows[3].observed, InjectorValue::Object("{\"commit\":\"keep me\"}".into()));
+        assert!(inj.rows[3].status.contains("{\"commit\":\"keep me\"}"), "canonical object shown unquoted: {}", inj.rows[3].status);
+        st.perform_click(Hit::ToolsInjectOption(3, 1));
+        let vm = st.make_tools_vm();
+        assert_eq!(vm.injector.as_ref().unwrap().message, t("inject.warn.takeover"));
+        st.perform_click(Hit::ToolsInjectApply);
+        assert_eq!(st.modal.as_ref().unwrap().action, ModalAction::InjectorConfirm { allow_takeover: true, allow_bypass: false });
+        st.activate_modal(0);
+        assert!(st.modal.is_none());
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), taken);
+        assert!(st.service.inspect_injector().unwrap().meta.entries.is_empty());
         drop(st);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -14371,10 +14246,9 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
             join: None,
             finished: Some(finished),
         };
-        // Guard refusal: no modal, no success green; the tray notification path is used instead.
+        // Any failure from the tray path: no modal, no success green; the tray notification path is used instead.
         st.apply_in_flight = Some(make_tray_run(Err(ApplyError {
-            kind: ApplyErrorKind::SessionNotIdle,
-            message: "busy".into(),
+            message: "写入失败".into(),
         })));
         st.poll_apply();
         assert!(st.apply_in_flight.is_none());

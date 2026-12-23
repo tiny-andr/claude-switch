@@ -512,16 +512,15 @@ pub const TABLE_EN: &[(&str, &str)] = &[
     ("inject.field.artifact", "Artifacts publishing"),
     ("inject.field.mode", "Default permission mode"),
     ("inject.field.traffic", "Nonessential traffic"),
+    ("inject.field.attribution", "AI attribution"),
+    ("inject.field.autoupdater", "Claude Code auto-update"),
     ("inject.option.none", "Do not inject"),
     ("inject.option.none_mode", "Do not inject (follow Claude)"),
     ("inject.option.restore", "Restore pre-injection value"),
-    ("inject.value.200000", "200K · \"200000\""),
-    ("inject.value.400000", "400K · \"400000\""),
-    ("inject.value.600000", "600K · \"600000\""),
-    ("inject.value.800000", "800K · \"800000\""),
-    ("inject.value.1000000", "1M · \"1000000\""),
     ("inject.value.artifact1", "Disable Artifacts · \"1\""),
     ("inject.value.traffic1", "Disable nonessential traffic · \"1\""),
+    ("inject.value.attribution_hidden", "Hide AI attribution · all off"),
+    ("inject.value.autoupdater1", "Disable auto-update · \"1\""),
     ("inject.value.default", "\"default\" · Standard prompts"),
     ("inject.value.acceptedits", "\"acceptEdits\" · Accept edits"),
     ("inject.value.plan", "\"plan\" · Plan mode"),
@@ -538,13 +537,13 @@ pub const TABLE_EN: &[(&str, &str)] = &[
     ("inject.status.absent.artifact", "Not set · default behavior"),
     ("inject.status.absent.mode", "Not set · follows Claude"),
     ("inject.status.absent.traffic", "Not set · normal operation"),
-    ("inject.hint.scope", "Only these four fields are written; everything else stays untouched. Start a new Claude Code session to apply."),
+    ("inject.status.absent.attribution", "Not set · default attribution"),
+    ("inject.status.absent.autoupdater", "Not set · automatic updates allowed"),
+    ("inject.hint.scope", "Only the fields listed here are written; everything else stays untouched. Start a new Claude Code session to apply."),
     ("inject.warn.bypass", "bypassPermissions skips most permission prompts and safety checks. Use it only when you accept that risk; the original value can be restored here."),
     ("inject.warn.takeover", "Applying will replace a value already present in settings.json. The original is saved first and can be restored."),
     ("inject.warn.conflict", "A managed field was changed externally. Nothing is overwritten automatically; review it first, then restore or choose again."),
     ("inject.warn.pending", "A previous write is still awaiting verification. Injecting and restoring are disabled until it is resolved; restart the app to recheck."),
-    ("inject.error.session_busy", "Claude Code is replying or running a task (PID {pids}). Nothing was written; wait until it finishes, then apply or restore again."),
-    ("inject.error.session_unknown", "Could not confirm that Claude Code sessions are idle, so nothing was written. Wait a moment and retry; if it still fails, close any Claude sessions you do not need."),
     ("inject.notice.applied", "Applied {count} change(s). Start a new Claude Code session to use them."),
     ("inject.notice.adopted", "Managed. The file already has this value, so it was not rewritten; restoring will return this field to its pre-injection value."),
     ("inject.notice.recorded", "Injector records updated. settings.json did not need to be rewritten."),
@@ -698,9 +697,6 @@ pub const TABLE_EN: &[(&str, &str)] = &[
         "No usable configuration detected: required fields are missing or malformed. Check your Claude configuration.",
     ),
     // Status lines
-    ("status.guard_idle", "Session idle · safe to switch"),
-    ("status.guard_busy", "Session busy · read-only"),
-    ("status.guard_unknown", "Status uncertain · read-only"),
     ("status.check_cancelling", "Key check: cancelling…"),
     (
         "status.check_running",
@@ -723,30 +719,6 @@ pub const TABLE_EN: &[(&str, &str)] = &[
     (
         "status.last_switch_none",
         "Last switch: none",
-    ),
-    (
-        "status.guard_idle_no_process",
-        "Claude sessions: none running · safe to switch",
-    ),
-    (
-        "status.guard_idle_sessions.one",
-        "Claude sessions: idle ({n} not replying, PID {pids}) · safe to switch or undo.",
-    ),
-    (
-        "status.guard_idle_sessions.other",
-        "Claude sessions: idle ({n} not replying, PID {pids}) · safe to switch or undo.",
-    ),
-    (
-        "status.guard_busy_sessions",
-        "Claude sessions: busy (PID {pids}) · finish or interrupt the reply before switching or undoing.",
-    ),
-    (
-        "status.guard_unknown_process",
-        "Process or session status is unreliable",
-    ),
-    (
-        "status.guard_unknown_detail",
-        "Claude sessions: idle unconfirmed ({detail}) · switching and undo blocked.",
     ),
     // Main page
     ("main.title", "Providers & Models"),
@@ -974,10 +946,6 @@ pub const TABLE_EN: &[(&str, &str)] = &[
     ("modal.undo_failed", "Undo failed: {e}"),
     ("modal.undo_failed_title", "Unable to undo last switch"),
     ("modal.apply_failed.title", "Failed to apply configuration"),
-    (
-        "modal.apply_failed.session_busy",
-        "No configuration was written. Interrupt the active Claude session or wait for its reply to finish, then retry.",
-    ),
     ("modal.delete.title", "Delete provider?"),
     (
         "modal.delete.message.one",
@@ -1227,16 +1195,15 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
     ("inject.field.artifact", "Artifacts 发布"),
     ("inject.field.mode", "默认权限模式"),
     ("inject.field.traffic", "非必要流量"),
+    ("inject.field.attribution", "AI 署名"),
+    ("inject.field.autoupdater", "Claude Code 自动升级"),
     ("inject.option.none", "不注入"),
     ("inject.option.none_mode", "不注入（跟随 Claude）"),
     ("inject.option.restore", "恢复注入前的值"),
-    ("inject.value.200000", "200K · \"200000\""),
-    ("inject.value.400000", "400K · \"400000\""),
-    ("inject.value.600000", "600K · \"600000\""),
-    ("inject.value.800000", "800K · \"800000\""),
-    ("inject.value.1000000", "1M · \"1000000\""),
     ("inject.value.artifact1", "禁用 Artifacts · \"1\""),
     ("inject.value.traffic1", "禁用非必要流量 · \"1\""),
+    ("inject.value.attribution_hidden", "隐藏 AI 署名 · 全部关闭"),
+    ("inject.value.autoupdater1", "禁用自动升级 · \"1\""),
     ("inject.value.default", "\"default\" · 标准确认"),
     ("inject.value.acceptedits", "\"acceptEdits\" · 自动接受编辑"),
     ("inject.value.plan", "\"plan\" · 计划模式"),
@@ -1253,13 +1220,13 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
     ("inject.status.absent.artifact", "未设置 · 保持默认"),
     ("inject.status.absent.mode", "未设置 · 跟随 Claude"),
     ("inject.status.absent.traffic", "未设置 · 正常运行"),
-    ("inject.hint.scope", "只写入这四项，其余内容保持原样。新开 Claude Code 会话后生效。"),
+    ("inject.status.absent.attribution", "未设置 · 默认署名"),
+    ("inject.status.absent.autoupdater", "未设置 · 允许自动升级"),
+    ("inject.hint.scope", "只写入这里列出的字段，其余内容保持原样。新开 Claude Code 会话后生效。"),
     ("inject.warn.bypass", "bypassPermissions：会跳过大部分权限确认和安全检查，请确认你了解风险；之后可在这里恢复注入前的值。"),
     ("inject.warn.takeover", "应用后会替换 settings.json 中已有的值；本工具会先记住原值，之后可恢复。"),
     ("inject.warn.conflict", "有已托管的字段被外部修改，本工具不会自动覆盖；请先核对后再恢复或重新选择。"),
     ("inject.warn.pending", "上一次写入仍待核对，核对完成前不能继续注入或恢复；请重启应用重新检查。"),
-    ("inject.error.session_busy", "检测到 Claude Code 会话正在回复或执行任务（PID {pids}）。本次未写入；请等当前回复或任务结束后再应用或恢复。"),
-    ("inject.error.session_unknown", "无法确认 Claude Code 会话是否空闲，本次未写入。请稍后重试；若仍失败，请先关闭不需要的 Claude 会话。"),
     ("inject.notice.applied", "已应用 {count} 项更改。新开 Claude Code 会话后生效。"),
     ("inject.notice.adopted", "已接管并记住当前值。文件原本就是所选值，无需改写；恢复时会交还注入前的状态。"),
     ("inject.notice.recorded", "已更新注入记录；settings.json 无需改写。"),
@@ -1413,9 +1380,6 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
         "未检测到可用配置：缺少必要字段或结构不完整，请检查 Claude 配置。",
     ),
     // Status lines
-    ("status.guard_idle", "会话空闲 · 可切换"),
-    ("status.guard_busy", "会话忙碌 · 暂不可写入"),
-    ("status.guard_unknown", "状态待确认 · 暂不可写入"),
     ("status.check_cancelling", "Key 检测：正在取消…"),
     (
         "status.check_running",
@@ -1438,30 +1402,6 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
     (
         "status.last_switch_none",
         "上次切换：无",
-    ),
-    (
-        "status.guard_idle_no_process",
-        "Claude 会话：未运行 · 可切换",
-    ),
-    (
-        "status.guard_idle_sessions.one",
-        "Claude 会话：空闲（{n} 个未在回复，PID {pids}）· 可切换或撤销。",
-    ),
-    (
-        "status.guard_idle_sessions.other",
-        "Claude 会话：空闲（{n} 个未在回复，PID {pids}）· 可切换或撤销。",
-    ),
-    (
-        "status.guard_busy_sessions",
-        "Claude 会话：忙碌（PID {pids}）· 结束或中断当前回复后再切换或撤销。",
-    ),
-    (
-        "status.guard_unknown_process",
-        "进程或会话状态不可信",
-    ),
-    (
-        "status.guard_unknown_detail",
-        "Claude 会话：无法确认空闲（{detail}）· 已禁用切换与撤销。",
     ),
     // Main page
     ("main.title", "供应商与模型"),
@@ -1689,10 +1629,6 @@ pub const TABLE_ZH_CN: &[(&str, &str)] = &[
     ("modal.undo_failed", "撤销失败：{e}"),
     ("modal.undo_failed_title", "无法撤销上次切换"),
     ("modal.apply_failed.title", "配置应用失败"),
-    (
-        "modal.apply_failed.session_busy",
-        "未写入任何配置。请中断当前 Claude 会话，或等它完成回复后重试。",
-    ),
     ("modal.delete.title", "确认删除供应商"),
     (
         "modal.delete.message.one",
@@ -2350,7 +2286,7 @@ mod tests {
     fn zh_cn_table_matches_legacy_chinese_for_representative_keys() {
         assert_eq!(t_for(Lang::ZhCn, "app.title"), "Claude 模型切换器");
         assert_eq!(t_for(Lang::ZhCn, "btn.apply"), "应用所选模型到 Claude");
-        assert_eq!(t_for(Lang::ZhCn, "status.guard_idle"), "会话空闲 · 可切换");
+        assert_eq!(t_for(Lang::ZhCn, "status.check_idle"), "Key 检测：尚未进行。");
         assert_eq!(
             t_for(Lang::ZhCn, "editor.key_hint.new"),
             "必填 · 输入内容会隐藏。"
@@ -2371,23 +2307,24 @@ mod tests {
             assert!(lookup_in(TABLE_EN, key).is_none(), "retired EN key still present: {key}");
             assert!(lookup_in(TABLE_ZH_CN, key).is_none(), "retired ZH key still present: {key}");
         }
-        // 精简不等于删除必要信息：凭据必填/遮罩、URL 限制、保存范围、忙碌阻塞原因与恢复动作仍在。
+        // 精简不等于删除必要信息：凭据必填/遮罩、URL 限制、保存范围与新会话提示仍在。
         for (lang, fragments) in [
-            (Lang::En, vec!["Required · input is masked.", "Do not end with /v1", "Claude config is unchanged", "switching and undo blocked", "finish or interrupt the reply"]),
-            (Lang::ZhCn, vec!["必填 · 输入内容会隐藏。", "勿以 /v1 结尾", "不会改动 Claude 配置", "已禁用切换与撤销", "结束或中断当前回复"]),
+            (Lang::En, vec!["Required · input is masked.", "Do not end with /v1", "Claude config is unchanged", "Start a new Claude Code session"]),
+            (Lang::ZhCn, vec!["必填 · 输入内容会隐藏。", "勿以 /v1 结尾", "不会改动 Claude 配置", "新开 Claude Code 会话后生效"]),
         ] {
             let all = lang.table().iter().map(|(_, v)| *v).collect::<Vec<_>>().join("\n");
             for fragment in fragments {
                 assert!(all.contains(fragment), "{lang:?} missing retained meaning: {fragment}");
             }
         }
+        // 会话运行检测已移除，相关提示文案不应残留。
+        for key in ["modal.apply_failed.session_busy", "inject.error.session_busy", "inject.error.session_unknown", "status.guard_idle", "status.guard_busy", "status.guard_unknown"] {
+            assert!(lookup_in(TABLE_EN, key).is_none(), "retired EN key still present: {key}");
+            assert!(lookup_in(TABLE_ZH_CN, key).is_none(), "retired ZH key still present: {key}");
+        }
         let overwrite = lookup_in(TABLE_EN, "modal.template_overwrite.message").unwrap();
         for fact in ["provider name", "Base URL", "authentication mode", "models URL", "API Key", "model list", "fetch status", "Saved providers are not changed"] {
             assert!(overwrite.contains(fact), "template overwrite lost fact: {fact}");
-        }
-        let busy = lookup_in(TABLE_EN, "modal.apply_failed.session_busy").unwrap();
-        for fact in ["No configuration was written", "Interrupt", "wait", "retry"] {
-            assert!(busy.contains(fact), "session busy lost fact: {fact}");
         }
     }
 

@@ -342,9 +342,6 @@ impl EnabledVm {
 
 #[derive(Clone, Debug, Default)]
 pub struct MainVm {
-    pub guard_tone: Tone,
-    pub guard_badge: String,
-    pub guard_text: String,
     pub last_text: String,
     pub check_text: String,
     pub check_tone: Tone,
@@ -2715,13 +2712,10 @@ pub struct ToolsGeometry {
 pub fn injector_value_label(field: claude_switch::inject::InjectorField, value: &str) -> String {
     use claude_switch::inject::InjectorField as F;
     let key = match (field, value) {
-        (F::AutoCompactWindow, "200000") => "inject.value.200000",
-        (F::AutoCompactWindow, "400000") => "inject.value.400000",
-        (F::AutoCompactWindow, "600000") => "inject.value.600000",
-        (F::AutoCompactWindow, "800000") => "inject.value.800000",
-        (F::AutoCompactWindow, "1000000") => "inject.value.1000000",
         (F::DisableArtifact, "1") => "inject.value.artifact1",
         (F::DisableNonessentialTraffic, "1") => "inject.value.traffic1",
+        (F::DisableAutoUpdater, "1") => "inject.value.autoupdater1",
+        (F::HideAttribution, value) if value == claude_switch::inject::HIDDEN_ATTRIBUTION_JSON => "inject.value.attribution_hidden",
         (F::DefaultMode, "default") => "inject.value.default",
         (F::DefaultMode, "acceptEdits") => "inject.value.acceptedits",
         (F::DefaultMode, "plan") => "inject.value.plan",
@@ -2971,25 +2965,28 @@ pub fn tools_layout(width: f32, height: f32, vm: &ToolsVm) -> ToolsGeometry {
         g.card.h = (y + h - 20.0 - g.card.y).max(120.0);
 
         let mut ig = InjectorGeometry::default();
-        let row_h = 72.0f32;
-        let gap = 6.0f32;
+        // Five closed presets must leave room for the scope/caution line and bottom actions
+        // even in the 680 px-tall dialog. 64 px rows keep the title, raw path, control and
+        // status lanes separated while preserving clear space above the action bar.
+        let row_h = 64.0f32;
+        let gap = 5.0f32;
         // Wide enough for the longest closed label in English and Chinese (including the raw
         // bypassPermissions mapping and its high-risk wording).
         let control_w = 300.0f32;
         let mut top = g.divider_y + 14.0;
         for (i, row) in inj.rows.iter().enumerate() {
             let r = Rect::new(cx, top, cw, row_h);
-            let select = Rect::new(r.right() - 10.0 - control_w, r.y + 6.0, control_w, 32.0);
+            let select = Rect::new(r.right() - 10.0 - control_w, r.y + 4.0, control_w, 32.0);
             let left_x = r.x + 12.0;
             let left_w = (select.x - 10.0 - left_x).max(80.0);
             ig.rows.push(InjectorRowGeometry {
                 row: r,
-                title: Rect::new(left_x, r.y + 5.0, left_w, 21.0),
-                raw_path: Rect::new(left_x, r.y + 31.0, left_w, 17.0),
+                title: Rect::new(left_x, r.y + 3.0, left_w, 20.0),
+                raw_path: Rect::new(left_x, r.y + 24.0, left_w, 17.0),
                 select,
                 // The ownership / conflict line has its own full-width lane beneath both
                 // columns, so even verbose translations are rarely shortened.
-                status: Rect::new(r.x + 12.0, r.y + 50.0, cw - 24.0, 18.0),
+                status: Rect::new(r.x + 12.0, r.y + 43.0, cw - 24.0, 18.0),
             });
             // The open selector belongs to one row only.
             if inj.open_row == Some(i) {
@@ -3503,9 +3500,6 @@ mod tests {
 
     fn sample_main_vm() -> MainVm {
         MainVm {
-            guard_tone: Tone::Success,
-            guard_badge: "会话空闲 · 可切换".into(),
-            guard_text: "运行中 Claude 会话：空闲".into(),
             last_text: "暂无切换记录".into(),
             check_text: "尚未检测所选 Key".into(),
             check_tone: Tone::Neutral,
@@ -4411,7 +4405,7 @@ mod tests {
         assert!((def.add_btn.h - control::BUTTON).abs() < 0.01);
         assert!((def.deck_status.x - (def.deck.x + control::WORKBENCH_INSET)).abs() < 0.01);
         assert!((def.apply_btn.right() - (def.deck.right() - control::WORKBENCH_INSET)).abs() < 0.01);
-        assert!((def.deck_status.h - 62.0).abs() < 0.01 && (3.0 * 18.6 + 2.0 * 3.0) <= def.deck_status.h);
+        assert!((def.deck_status.h - 62.0).abs() < 0.01 && (2.0 * 18.6 + 1.0 * 3.0) <= def.deck_status.h);
         // 最小窗口：三列仍保持最小宽度，且操作区完全可见。
         let min = MainGeometry::new(1000.0, 720.0, &vm4, 0.0);
         assert!((min.hero.h - 127.0).abs() < 0.05);

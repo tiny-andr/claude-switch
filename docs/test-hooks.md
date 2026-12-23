@@ -177,7 +177,7 @@ Remove-Item Env:CARGO_TARGET_DIR
   （`127.0.0.1`、`localhost`、`[::1]`，仅 `http`/`https`），否则 `network`；回环目标允许进入后台并轮询 `busy`。
 - 自启、更新、代理测试、Claude Code 安装、文件选择框、非回环联网与沙箱外写盘在测试模式下永远
   不会进入对应处理函数；测试启动期跳过托盘、`init_autostart`、`begin_update_check`、
-  `cleanup_stale_updates` 与真实进程 guard 扫描（不运行 `claude agents --json` 探测），
+  `cleanup_stale_updates` 与任何 Claude 进程/会话扫描，
   打开工具面板也不发起真实外部 release 检查。
 - 已显式分类的危险控件即使当前布局未渲染（例如机器已安装 Claude Code 时 `tools.primary`
   不显示）也优先返回稳定的阻止原因，避免自动化误判。

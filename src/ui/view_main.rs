@@ -1211,41 +1211,31 @@ fn paint_deck(c: &mut Canvas, vm: &MainVm, g: &MainGeometry, d_bg: u32) {
     // 顶边分隔线（deck 底色已在 paint_workbench 中填好）。
     c.fill_rect(Rect::new(deck.x, deck.y, deck.w, 1.0), BORDER_SOFT);
 
-    // ---- 状态栈：三行，垂直整体居中 ----
+    // ---- 状态栈：两行（上次切换 + Key 检测），垂直整体居中 ----
     let st = g.deck_status;
-    let line_h = 18.6f32; // 12.5 * 1.488：紧凑底栏的三行节奏，字号仍为 12.5
+    let line_h = 18.6f32; // 12.5 * 1.488：紧凑底栏的行节奏，字号仍为 12.5
     let gap = 3.0f32;
-    let stack_h = 3.0 * line_h + 2.0 * gap;
+    let stack_h = 2.0 * line_h + gap;
     // 以 deck_status 矩形的中心为基准（不再假设旧的固定 deck 高度）。
     let top = st.cy() - stack_h / 2.0;
     let sx = st.x;
     let sw = st.w.max(0.0);
     let text_x = sx + 15.0 + 8.0;
     let text_w = (sw - 23.0).max(0.0);
-    let f_primary = Font::new(Family::Body, 12.5, Weight::Medium);
     let f_line = Font::new(Family::Body, 12.5, Weight::Regular);
 
-    // 行 1：守护状态（Shield，tone 色图标，600 字重 FG）。
+    // 行 1：上次切换（History，MUTED 图标，FG2 文字）。
     {
         let ly = top;
-        icons::draw(c, Icon::Shield, Rect::new(sx, ly + 2.0, 15.0, 15.0), vm.guard_tone.icon(), 1.8);
-        if text_w > 0.0 {
-            let r = Rect::new(text_x, ly, text_w, line_h);
-            c.text_ellipsis(&vm.guard_text, r, f_primary, FG, HAlign::Left, VAlign::Middle);
-        }
-    }
-    // 行 2：上次切换（History，MUTED 图标，FG2 文字）。
-    {
-        let ly = top + line_h + gap;
         icons::draw(c, Icon::History, Rect::new(sx, ly + 2.0, 15.0, 15.0), MUTED, 1.8);
         if text_w > 0.0 {
             let r = Rect::new(text_x, ly, text_w, line_h);
             c.text_ellipsis(&vm.last_text, r, f_line, FG2, HAlign::Left, VAlign::Middle);
         }
     }
-    // 行 3：Key 检测（Key，check_tone 图标色与文字色）。
+    // 行 2：Key 检测（Key，check_tone 图标色与文字色）。
     {
-        let ly = top + 2.0 * (line_h + gap);
+        let ly = top + line_h + gap;
         icons::draw(c, Icon::Key, Rect::new(sx, ly + 2.0, 15.0, 15.0), vm.check_tone.icon(), 1.8);
         if text_w > 0.0 {
             let r = Rect::new(text_x, ly, text_w, line_h);
@@ -1433,9 +1423,6 @@ mod tests {
     /// hero 警告与多个可选槽位、完整详情档案。
     fn sample_vm() -> MainVm {
         let mut vm = MainVm {
-            guard_tone: Tone::Success,
-            guard_badge: "会话守护中".to_string(),
-            guard_text: "会话守护已开启，切换期间会自动保护当前会话。".to_string(),
             last_text: "上次切换：MiniMax 官方 · MiniMax-M2".to_string(),
             check_text: "Key 检测通过（延迟 128 ms）".to_string(),
             check_tone: Tone::Success,

@@ -1,21 +1,19 @@
-//! 应用服务：配置检测、供应商库管理、带 guard 与写前日志的切换/撤销、崩溃恢复。
+//! 应用服务：配置检测、供应商库管理、带写前日志的切换/撤销、崩溃恢复。
 //!
-//! 这是 UI 与底层 `settings` / `vault` / `guard` 之间的集成层：
+//! 这是 UI 与底层 `settings` / `vault` 之间的集成层：
 //! - 所有对 Claude 配置的写入都通过 `settings::plan_*` + `settings::apply_plan`；
 //! - 写入前先把 `pending` 写进加密库（写前日志），成功后推进 history 并清 pending；
 //! - 启动时按 `settings::locate_record` 的实际状态恢复未完成操作；
-//! - 运行中的 Claude 会话 / 无法确认的扫描结果一律拒绝写入；
+//! - 写入直接进行，不检测 Claude 是否在运行；正在运行的会话对新写入的地址与凭据热生效，
+//!   被删除的键和模型名要到新会话才生效（见 `research/claude settings文件读取逻辑.md`）；
 //! - 日志只记脱敏摘要，绝不记录 Key 或原始配置。
 
-use std::cell::Cell;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::guard;
 use crate::model::{
-    effective_claude_output_limit, is_hot_unset_key, normalize_base_url, valid_context_window,
-    AppData, AuthMode, PendingOperation, Provider, ProviderDraft, SwitchRecord, Tombstone,
-    MAX_CONTEXT_TOKENS_KEY, MAX_OUTPUT_TOKENS_KEY, TOMBSTONE_TTL_MS,
+    claude_env_model_id, effective_claude_output_limit, normalize_base_url,
+    same_model_ignoring_context_marker, valid_context_window, AppData, AuthMode, PendingOperation,
+    Provider, ProviderDraft, SwitchRecord, MAX_CONTEXT_TOKENS_KEY, MAX_OUTPUT_TOKENS_KEY,
 };
 use crate::settings::{self, ApplyTarget, ChangePosition, DetectedConfig, SettingsInspection};
 use crate::vault::{self, Vault};
@@ -81,7 +79,13 @@ pub fn current_provider_id(
     let model_matches: Vec<&Provider> = candidates
         .iter()
         .copied()
-        .filter(|p| primary.is_some_and(|m| p.models.iter().any(|candidate| candidate == m)))
+        .filter(|p| {
+            primary.is_some_and(|m| {
+                p.models
+                    .iter()
+                    .any(|candidate| same_model_ignoring_context_marker(candidate, m))
+            })
+        })
         .collect();
     let pool = if model_matches.is_empty() { &candidates } else { &model_matches };
     if let Some(last_id) = last_applied_provider_id {
@@ -132,18 +136,14 @@ pub struct ApplyOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ApplyStage {
-    /// 启动后的会话保护检查（含 `claude agents --json` 探测）。
-    CheckingSession = 1,
-    /// 会话空闲，读取并校验当前配置，准备目标字段。
-    Preparing = 2,
-    /// 写前日志已落盘，正在做写入前的第二次会话保护检查。
-    RecheckingSession = 3,
-    /// 正在原子替换 Claude 配置。
-    Writing = 4,
+    /// 读取并校验当前配置，准备目标字段。
+    Preparing = 1,
+    /// 写前日志已落盘，正在原子替换 Claude 配置。
+    Writing = 2,
     /// Claude 配置已写入，正在保存本地历史与清理写前日志。
-    Finalizing = 5,
+    Finalizing = 3,
     /// 后台任务已经返回（成功或失败）。
-    Done = 6,
+    Done = 4,
 }
 
 impl ApplyStage {
@@ -152,39 +152,15 @@ impl ApplyStage {
     }
 }
 
-/// `apply` 失败的类别。UI 只对已确认被会话保护拦下的情况给出面向用户的简短文案，
-/// 其他失败仍保留具体原因，避免错误地声称「未写入」但实际已写入。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ApplyErrorKind {
-    /// 会话忙碌或无法确认空闲：保护检查在写入 Claude 配置前拒绝了操作。
-    SessionNotIdle,
-    /// 其他错误（参数、配置文件、写前日志、写入或本地历史等）。
-    Other,
-}
-
+/// `apply` 失败的结果。保留具体原因，界面直接展示（不声称「未写入」除非确实未写入）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApplyError {
-    pub kind: ApplyErrorKind,
     pub message: String,
 }
 
 impl ApplyError {
     pub fn other(message: impl Into<String>) -> Self {
-        Self { kind: ApplyErrorKind::Other, message: message.into() }
-    }
-
-    fn guard(message: String) -> Self {
-        // `guard_check_from_report` 是这些前缀的唯一生产来源；注入的测试 guard 若返回其他
-        // 文案则仍保留为 Other，不误归类成会话保护。
-        let kind = if message.starts_with("检测到 Claude 会话正在回复或执行任务")
-            || message.starts_with("检测到正在运行的 Claude 会话")
-            || message.starts_with("无法确认 Claude 会话是否空闲")
-        {
-            ApplyErrorKind::SessionNotIdle
-        } else {
-            ApplyErrorKind::Other
-        };
-        Self { kind, message }
+        Self { message: message.into() }
     }
 }
 
@@ -227,9 +203,6 @@ pub struct AppService {
     vault: Vault,
     data: AppData,
     notices: Vec<String>,
-    /// Grace between writing hot-unset `""` placeholders and their conditional physical
-    /// removal. Production uses 10 seconds; tests shorten it.
-    tombstone_grace: Duration,
 }
 
 impl AppService {
@@ -256,30 +229,6 @@ impl AppService {
         vault_path: PathBuf,
         claude_config_path: PathBuf,
     ) -> Result<Self, String> {
-        Self::with_paths_claude_grace(
-            settings_path,
-            vault_path,
-            claude_config_path,
-            Duration::from_millis(TOMBSTONE_TTL_MS),
-        )
-    }
-
-    #[cfg(test)]
-    fn with_paths_and_grace(
-        settings_path: PathBuf,
-        vault_path: PathBuf,
-        tombstone_grace: Duration,
-    ) -> Result<Self, String> {
-        let claude_config_path = derived_claude_config_path(&settings_path);
-        Self::with_paths_claude_grace(settings_path, vault_path, claude_config_path, tombstone_grace)
-    }
-
-    fn with_paths_claude_grace(
-        settings_path: PathBuf,
-        vault_path: PathBuf,
-        claude_config_path: PathBuf,
-        tombstone_grace: Duration,
-    ) -> Result<Self, String> {
         let vault = Vault::new(vault_path.clone());
         let log_path = vault_path
             .parent()
@@ -296,7 +245,6 @@ impl AppService {
             &mut data,
             &mut notices,
             log_path.as_deref(),
-            tombstone_grace,
         )?;
 
         // 仅当供应商库为空时，才尝试从当前 Claude 配置自动导入（只写本地库，不改 Claude）。
@@ -324,7 +272,7 @@ impl AppService {
             }
         }
 
-        let mut service = Self {
+        Ok(Self {
             settings_path,
             claude_config_path,
             vault_path,
@@ -332,12 +280,7 @@ impl AppService {
             vault,
             data,
             notices,
-            tombstone_grace,
-        };
-        // Finish any tombstone grace period interrupted by a previous exit, or retry a sweep
-        // whose target file was temporarily locked. Best effort: failures stay persisted.
-        service.settle_tombstones();
-        Ok(service)
+        })
     }
 
     /// best-effort 业务日志：只写与当前库同目录的日志文件。
@@ -451,8 +394,8 @@ impl AppService {
     /// Merge already-decoded import entries into the provider vault (GUI Tools import).
     /// Validation and merge run on a clone; the encrypted vault is saved once and replaces
     /// memory only on success. A call that adds nothing skips the write entirely. Like the
-    /// CLI import this touches only this tool's vault — never Claude's settings, no session
-    /// guard, no history rewrite — and logs counts only, never names, keys or payload bytes.
+    /// CLI import this touches only this tool's vault — never Claude's settings, no history
+    /// rewrite — and logs counts only, never names, keys or payload bytes.
     pub fn import_providers(
         &mut self,
         entries: Vec<crate::export::ImportEntry>,
@@ -490,9 +433,7 @@ impl AppService {
         Ok(())
     }
 
-    /// 把所选供应商的模型应用到 Claude 配置。
-    ///
-    /// 生产入口：两次 guard 都调用真实 `guard::find_running_claude()`（含官方会话状态探测）。
+    /// 把所选供应商的模型应用到 Claude 配置。直接写入，不检测 Claude 是否在运行。
     pub fn apply(&mut self, provider_id: u64, model: &str) -> Result<ApplyOutcome, ApplyError> {
         self.apply_observed(provider_id, model, &mut |_| {})
     }
@@ -505,93 +446,15 @@ impl AppService {
         model: &str,
         observer: &mut dyn FnMut(ApplyStage),
     ) -> Result<ApplyOutcome, ApplyError> {
-        let claude_running = Cell::new(false);
-        let mut guard_check = || real_guard_check_capturing(&claude_running);
-        self.apply_with_guard_observed_inner(
-            provider_id,
-            model,
-            &mut guard_check,
-            observer,
-            &claude_running,
-        )
+        self.apply_inner(provider_id, model, observer)
     }
 
-    /// Compatibility wrapper for existing service tests that call the observer form directly.
-    #[cfg(test)]
-    fn apply_with_guard_observed<F>(
+    fn apply_inner(
         &mut self,
         provider_id: u64,
         model: &str,
-        guard_check: &mut F,
         observer: &mut dyn FnMut(ApplyStage),
-    ) -> Result<ApplyOutcome, ApplyError>
-    where
-        F: FnMut() -> Result<(), String>,
-    {
-        let claude_running = Cell::new(false);
-        self.apply_with_guard_observed_inner(
-            provider_id,
-            model,
-            guard_check,
-            observer,
-            &claude_running,
-        )
-    }
-
-    /// 与 `apply` 相同，但接受可注入的 guard 判断（仅测试；生产走 `apply_observed`）。
-    #[cfg(test)]
-    pub(crate) fn apply_with_guard<F>(
-        &mut self,
-        provider_id: u64,
-        model: &str,
-        guard_check: &mut F,
-    ) -> Result<ApplyOutcome, ApplyError>
-    where
-        F: FnMut() -> Result<(), String>,
-    {
-        let claude_running = Cell::new(false);
-        self.apply_with_guard_observed_inner(
-            provider_id,
-            model,
-            guard_check,
-            &mut |_| {},
-            &claude_running,
-        )
-    }
-
-    /// Test-only entry that also exercises the running-session tombstone path.
-    #[cfg(test)]
-    pub(crate) fn apply_with_guard_running<F>(
-        &mut self,
-        provider_id: u64,
-        model: &str,
-        guard_check: &mut F,
-    ) -> Result<ApplyOutcome, ApplyError>
-    where
-        F: FnMut() -> Result<(), String>,
-    {
-        let claude_running = Cell::new(true);
-        self.apply_with_guard_observed_inner(
-            provider_id,
-            model,
-            guard_check,
-            &mut |_| {},
-            &claude_running,
-        )
-    }
-
-    fn apply_with_guard_observed_inner<F>(
-        &mut self,
-        provider_id: u64,
-        model: &str,
-        guard_check: &mut F,
-        observer: &mut dyn FnMut(ApplyStage),
-        claude_running: &Cell<bool>,
-    ) -> Result<ApplyOutcome, ApplyError>
-    where
-        F: FnMut() -> Result<(), String>,
-    {
-        observer(ApplyStage::CheckingSession);
+    ) -> Result<ApplyOutcome, ApplyError> {
         if self.data.pending.is_some() {
             return Err(PENDING_BLOCKED_MESSAGE.into());
         }
@@ -608,16 +471,21 @@ impl AppService {
             return Err("所选模型不在该供应商的模型列表中".into());
         }
 
-        // 第一次 guard：确认没有运行中的 Claude 会话、扫描结果可信。
-        guard_check().map_err(ApplyError::guard)?;
-
         observer(ApplyStage::Preparing);
-        let max_context_tokens = provider
+        let verified_context = provider
             .model_context_windows
             .get(model)
             .copied()
             .or_else(|| crate::templates::bundled_context_window(&provider, model))
             .filter(|tokens| valid_context_window(*tokens));
+        // A verified 1M-or-larger window is declared by the `[1m]` marker Claude Code reads;
+        // without it a non-`claude-` ID would be assumed 200K. That marker replaces the numeric
+        // context key for this model, so no `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is written for it.
+        // Smaller verified windows (e.g. 256K) still need the numeric key to override the 1M
+        // default Claude Code assumes for unrecognized IDs.
+        let env_model = claude_env_model_id(model, verified_context);
+        let max_context_tokens = verified_context
+            .filter(|tokens| *tokens < crate::model::ONE_MILLION_CONTEXT_TOKENS);
         let remove_owned_context_value = self
             .data
             .last_record()
@@ -640,19 +508,13 @@ impl AppService {
             base_url: provider.base_url.clone(),
             auth: provider.auth,
             api_key: provider.api_key.clone(),
-            model: model.to_string(),
+            model: env_model.clone(),
             max_context_tokens,
             remove_owned_context_value,
             max_output_tokens,
             remove_owned_output_value,
         };
-        // A running (idle) Claude Code process hot-merges settings and may miss immediate
-        // deletions, so only that case writes `""` tombstones and performs the delayed sweep.
-        let mut plan = if claude_running.get() {
-            settings::plan_apply_with_tombstones(&self.settings_path, &target)?
-        } else {
-            settings::plan_apply(&self.settings_path, &target)?
-        };
+        let plan = settings::plan_apply(&self.settings_path, &target)?;
         if plan.changes.is_empty() {
             self.log_line(
                 "INFO",
@@ -696,37 +558,6 @@ impl AppService {
                 change_key_list(&record.changes)
             ),
         );
-
-        // 第二次 guard：防止在写前日志落盘期间新启动了 Claude。
-        observer(ApplyStage::RecheckingSession);
-        if let Err(err) = guard_check() {
-            let cleanup = self.clear_pending_and_save();
-            self.log_line(
-                "WARN",
-                &format!("apply 第二次 guard 未通过，已取消（provider_id={provider_id}）"),
-            );
-            return Err(ApplyError::guard(join_cleanup_error(err, cleanup)));
-        }
-        // A Claude process may have started (idle) between the first guard and here. The
-        // original plan was built for direct deletion, so rebuild it in tombstone mode before
-        // touching the file; the logical record is unchanged.
-        if claude_running.get()
-            && plan.tombstones.is_empty()
-            && plan.changes.iter().any(|change| change.after.is_none())
-        {
-            match settings::plan_apply_with_tombstones(&self.settings_path, &target) {
-                Ok(tombstoned) => plan = tombstoned,
-                Err(err) => {
-                    let cleanup = self.clear_pending_and_save();
-                    self.log_line(
-                        "ERROR",
-                        &format!("apply 第二次 guard 后重新规划墓碑失败（provider_id={provider_id}）"),
-                    );
-                    let message = format!("无法为运行中的 Claude 规划安全清理：{err}");
-                    return Err(join_cleanup_error(message, cleanup).into());
-                }
-            }
-        }
 
         // 真正写 Claude 配置。失败则清 pending（保存失败也如实说明）。
         observer(ApplyStage::Writing);
@@ -781,7 +612,6 @@ impl AppService {
         let mut finalized = self.data.clone();
         finalized.push_record(record.clone());
         finalized.pending = None;
-        queue_tombstones(&mut finalized, &plan.tombstones, self.tombstone_grace);
         if let Err(err) = self.vault.save(&finalized) {
             // 磁盘仍是 pending 状态，内存也保持 pending，阻止继续写入。
             self.log_line(
@@ -802,7 +632,6 @@ impl AppService {
                 change_key_list(&record.changes)
             ),
         );
-        self.settle_tombstones();
         Ok(ApplyOutcome {
             already_active: false,
             record: Some(record),
@@ -810,45 +639,8 @@ impl AppService {
         })
     }
 
-    /// 撤销最近一次成功切换，恢复到切换前的配置。
-    ///
-    /// 生产入口：两次 guard 都调用真实 `guard::find_running_claude()`（含官方会话状态探测）。
+    /// 撤销最近一次成功切换，恢复到切换前的配置。直接写入，不检测 Claude 是否在运行。
     pub fn undo_last(&mut self) -> Result<SwitchRecord, String> {
-        let claude_running = Cell::new(false);
-        let mut guard_check = || real_guard_check_capturing(&claude_running);
-        self.undo_last_with_guard_inner(&mut guard_check, &claude_running)
-    }
-
-    /// 与 `undo_last` 相同，但接受可注入的 guard 判断（仅用于测试）。
-    #[cfg(test)]
-    pub(crate) fn undo_last_with_guard<F>(&mut self, guard_check: &mut F) -> Result<SwitchRecord, String>
-    where
-        F: FnMut() -> Result<(), String>,
-    {
-        let claude_running = Cell::new(false);
-        self.undo_last_with_guard_inner(guard_check, &claude_running)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn undo_last_with_guard_running<F>(
-        &mut self,
-        guard_check: &mut F,
-    ) -> Result<SwitchRecord, String>
-    where
-        F: FnMut() -> Result<(), String>,
-    {
-        let claude_running = Cell::new(true);
-        self.undo_last_with_guard_inner(guard_check, &claude_running)
-    }
-
-    fn undo_last_with_guard_inner<F>(
-        &mut self,
-        guard_check: &mut F,
-        claude_running: &Cell<bool>,
-    ) -> Result<SwitchRecord, String>
-    where
-        F: FnMut() -> Result<(), String>,
-    {
         if self.data.pending.is_some() {
             return Err(PENDING_BLOCKED_MESSAGE.to_string());
         }
@@ -857,12 +649,7 @@ impl AppService {
             None => return Err("没有可撤销的切换".to_string()),
         };
 
-        guard_check()?;
-        let mut plan = if claude_running.get() {
-            settings::plan_rollback_with_tombstones(&self.settings_path, &record)?
-        } else {
-            settings::plan_rollback(&self.settings_path, &record)?
-        };
+        let plan = settings::plan_rollback(&self.settings_path, &record)?;
 
         let mut pending_data = self.data.clone();
         pending_data.pending = Some(PendingOperation::Undo {
@@ -887,33 +674,6 @@ impl AppService {
             ),
         );
 
-        if let Err(err) = guard_check() {
-            let cleanup = self.clear_pending_and_save();
-            self.log_line(
-                "WARN",
-                &format!("undo 第二次 guard 未通过，已取消（provider_id={}）", record.provider_id),
-            );
-            return Err(join_cleanup_error(err, cleanup));
-        }
-        // A newly started idle Claude process may have loaded the pre-apply config before
-        // our write; rebuild an offline plan with tombstones for keys undo would newly remove.
-        if claude_running.get()
-            && plan.tombstones.is_empty()
-            && record.changes.iter().any(|change| change.before.is_none())
-        {
-            match settings::plan_rollback_with_tombstones(&self.settings_path, &record) {
-                Ok(tombstoned) => plan = tombstoned,
-                Err(err) => {
-                    let cleanup = self.clear_pending_and_save();
-                    self.log_line(
-                        "ERROR",
-                        &format!("undo 第二次 guard 后重新规划墓碑失败（provider_id={}）", record.provider_id),
-                    );
-                    return Err(join_cleanup_error(format!("无法为运行中的 Claude 规划安全恢复：{err}"), cleanup));
-                }
-            }
-        }
-
         if let Err(err) = settings::apply_plan(&plan) {
             let cleanup = self.clear_pending_and_save();
             self.log_line(
@@ -937,7 +697,6 @@ impl AppService {
             );
         }
         finalized.pending = None;
-        queue_tombstones(&mut finalized, &plan.tombstones, self.tombstone_grace);
         if let Err(err) = self.vault.save(&finalized) {
             self.log_line(
                 "ERROR",
@@ -958,68 +717,10 @@ impl AppService {
                 change_key_list(&record.changes)
             ),
         );
-        self.settle_tombstones();
         Ok(record)
     }
 
-    /// Wait out the persisted grace period, then remove only placeholders that are still `""`.
-    /// Runs only when this operation actually wrote tombstones, on the caller's worker thread.
-    fn settle_tombstones(&mut self) {
-        if self.data.tombstones.is_empty() {
-            return;
-        }
-        let now = unix_time_ms();
-        let expiry = self
-            .data
-            .tombstones
-            .iter()
-            .map(|t| t.expires_at_ms)
-            .max()
-            .unwrap_or(now);
-        if expiry > now {
-            std::thread::sleep(Duration::from_millis(expiry - now));
-        }
-        let keys: Vec<String> = self.data.tombstones.iter().map(|t| t.env_key.clone()).collect();
-        let mut last_err = String::new();
-        for attempt in 0..3 {
-            match settings::finish_tombstones(&self.settings_path, &keys) {
-                Ok(completed) => {
-                    let mut next = self.data.clone();
-                    next.tombstones.retain(|t| !completed.iter().any(|key| key == &t.env_key));
-                    match self.vault.save(&next) {
-                        Ok(()) => self.data = next,
-                        Err(err) => {
-                            // Settings are already clean; the persisted tombstones are harmless
-                            // and a later startup will observe the keys absent and drop them.
-                            last_err = format!("保存墓碑清理状态失败：{err}");
-                            break;
-                        }
-                    }
-                    self.log_line(
-                        "INFO",
-                        &format!("环境变量占位已条件清理：keys=[{}]", keys.join(",")),
-                    );
-                    return;
-                }
-                Err(err) => {
-                    last_err = err;
-                    if attempt < 2 {
-                        std::thread::sleep(Duration::from_millis(80));
-                    }
-                }
-            }
-        }
-        self.log_line(
-            "WARN",
-            &format!("环境变量占位暂未清理，将在下次启动或操作时重试：{last_err}"),
-        );
-        let notice = "部分环境变量暂留为空字符串占位，稍后将自动清理；若持续失败请重启应用".to_string();
-        if !self.notices.contains(&notice) {
-            self.notices.push(notice);
-        }
-    }
-
-    /// Fresh live values of the four injectable settings plus this vault's ownership
+    /// Fresh live values of every injectable setting plus this vault's ownership
     /// metadata. Never writes and never logs the file contents.
     pub fn inspect_injector(&self) -> Result<crate::inject::InjectorInspection, String> {
         let values = settings::inspect_injector(&self.settings_path)?;
@@ -1033,36 +734,18 @@ impl AppService {
         )
     }
 
-    /// Explicit, reversible injection of the closed preset set. The same session guard,
-    /// encrypted write-ahead log, atomic replacement and recovery rules as provider writes
-    /// apply. Provider history and all unrelated settings bytes are left untouched.
-    ///
-    /// Production entry points call the real session guard twice. Tests use the injected
-    /// guard variant below with temporary files only.
+    /// Explicit, reversible injection of the closed preset set. The encrypted write-ahead log,
+    /// atomic replacement and recovery rules match provider writes; nothing checks whether
+    /// Claude is running. Provider history and all unrelated settings bytes are left untouched.
     pub fn update_injector(
         &mut self,
         selections: &[(crate::inject::InjectorField, Option<String>)],
         allow_takeover: bool,
         allow_bypass: bool,
     ) -> Result<Vec<crate::inject::InjectorField>, String> {
-        let mut guard_check = real_guard_check;
-        self.update_injector_with_guard(selections, allow_takeover, allow_bypass, &mut guard_check)
-    }
-
-    pub(crate) fn update_injector_with_guard<F>(
-        &mut self,
-        selections: &[(crate::inject::InjectorField, Option<String>)],
-        allow_takeover: bool,
-        allow_bypass: bool,
-        guard_check: &mut F,
-    ) -> Result<Vec<crate::inject::InjectorField>, String>
-    where
-        F: FnMut() -> Result<(), String>,
-    {
         if self.data.pending.is_some() {
             return Err(PENDING_BLOCKED_MESSAGE.to_string());
         }
-        guard_check()?;
         let plan = settings::plan_injector(
             &self.settings_path,
             &self.data.injector,
@@ -1101,11 +784,6 @@ impl AppService {
         }
         self.data = pending_data;
 
-        if let Err(err) = guard_check() {
-            let cleanup = self.clear_pending_and_save();
-            self.log_line("WARN", "配置注入第二次会话检查未通过，已取消");
-            return Err(join_cleanup_error(err, cleanup));
-        }
         if let Err(err) = settings::apply_injector_plan(&plan) {
             let cleanup = self.clear_pending_and_save();
             self.log_line("ERROR", "配置注入写入 Claude 配置失败");
@@ -1148,94 +826,10 @@ fn derived_claude_config_path(settings_path: &Path) -> PathBuf {
     parent.join(".claude.json")
 }
 
-/// 真实环境的 guard 判断（生产入口使用）。Only a completely idle report is accepted; when
-/// that report also saw live Claude processes, remember it so deletions use hot-unset
-/// tombstones. Busy/unknown reports keep the flag false and are rejected as before.
-fn real_guard_check_capturing(claude_running: &Cell<bool>) -> Result<(), String> {
-    let report = guard::find_running_claude();
-    let verdict = guard_check_from_report(&report);
-    if verdict.is_ok() && !report.processes.is_empty() {
-        claude_running.set(true);
-    }
-    verdict
-}
-
-/// Guard used by the injector's own transactional paths (they never use provider tombstones).
-fn real_guard_check() -> Result<(), String> {
-    guard_check_from_report(&guard::find_running_claude())
-}
-
-fn unix_time_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-}
-
-/// Persist placeholders before waiting: the expiry is saved together with the finalized
-/// history so a crash mid-grace resumes cleanup instead of stranding `""` in settings.
-fn queue_tombstones(data: &mut AppData, keys: &[String], grace: Duration) {
-    if keys.is_empty() {
-        return;
-    }
-    let grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
-    let expires_at_ms = unix_time_ms().saturating_add(grace_ms);
-    for key in keys {
-        if !is_hot_unset_key(key) {
-            continue;
-        }
-        if let Some(existing) = data.tombstones.iter_mut().find(|t| t.env_key == *key) {
-            existing.expires_at_ms = existing.expires_at_ms.max(expires_at_ms);
-        } else {
-            data.tombstones.push(Tombstone {
-                env_key: key.clone(),
-                expires_at_ms,
-            });
-        }
-    }
-}
-
 /// best-effort 业务日志：没有注入日志目录时静默跳过，绝不回落到真实用户目录。
 fn log_to_path(path: Option<&Path>, level: &str, message: &str) {
     if let Some(path) = path {
         let _ = crate::log::log_to_file(path, level, message);
-    }
-}
-
-/// 把 `GuardReport` 映射为是否允许写入的中文判断（纯函数，可测试）。
-fn guard_check_from_report(report: &guard::GuardReport) -> Result<(), String> {
-    use guard::SessionActivity;
-    match report.activity {
-        SessionActivity::Idle => Ok(()),
-        SessionActivity::Busy => {
-            let mut pids: Vec<u32> = report
-                .sessions
-                .iter()
-                .filter(|session| session.activity == SessionActivity::Busy)
-                .map(|session| session.pid)
-                .collect();
-            if pids.is_empty() {
-                pids = report.processes.iter().map(|process| process.pid).collect();
-            }
-            pids.sort_unstable();
-            pids.dedup();
-            let pids = pids
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            Err(format!(
-                "检测到 Claude 会话正在回复或执行任务（PID {pids}），请等当前回复结束后再切换或撤销"
-            ))
-        }
-        SessionActivity::Unknown => {
-            let detail = if report.warnings.is_empty() {
-                "请先刷新状态；若仍失败，请结束相关 Claude 会话后再切换或撤销".to_string()
-            } else {
-                report.warnings.join("；")
-            };
-            Err(format!("无法确认 Claude 会话是否空闲，已取消写入：{detail}"))
-        }
     }
 }
 
@@ -1280,7 +874,6 @@ fn recover_pending(
     data: &mut AppData,
     notices: &mut Vec<String>,
     log_path: Option<&Path>,
-    tombstone_grace: Duration,
 ) -> Result<(), String> {
     let log = |level: &str, message: &str| {
         log_to_path(log_path, level, message);
@@ -1330,20 +923,6 @@ fn recover_pending(
     match pending {
         PendingOperation::Apply { .. } => match located {
             Ok(ChangePosition::After) => {
-                // The settings already contain the new state. If it still holds `""`
-                // placeholders, persist their grace period so construction can sweep them.
-                let candidates: Vec<String> = record
-                    .changes
-                    .iter()
-                    .filter(|change| change.after.is_none() && is_hot_unset_key(&change.env_key))
-                    .map(|change| change.env_key.clone())
-                    .collect();
-                // If the live file cannot be re-read after a successful locate, track every
-                // candidate rather than losing a possibly-still-present placeholder. Sweeping
-                // an already-absent key is a harmless no-op.
-                let active = settings::empty_hot_env_keys(settings_path, &candidates)
-                    .unwrap_or_else(|_| candidates.clone());
-                queue_tombstones(data, &active, tombstone_grace);
                 data.push_record(record);
                 data.pending = None;
                 notices.push("已恢复上次已完成的切换记录".to_string());
@@ -1370,18 +949,6 @@ fn recover_pending(
                     .map(|last| records_match(last, &record))
                     .unwrap_or(false);
                 if matches_last {
-                    let candidates: Vec<String> = record
-                        .changes
-                        .iter()
-                        .filter(|change| change.before.is_none() && is_hot_unset_key(&change.env_key))
-                        .map(|change| change.env_key.clone())
-                        .collect();
-                    // If the live file cannot be re-read after a successful locate, track every
-                    // candidate rather than losing a possibly-still-present placeholder. Sweeping
-                    // an already-absent key is a harmless no-op.
-                    let active = settings::empty_hot_env_keys(settings_path, &candidates)
-                        .unwrap_or_else(|_| candidates.clone());
-                    queue_tombstones(data, &active, tombstone_grace);
                     data.pop_record();
                     data.pending = None;
                     notices.push("已恢复上次已完成的撤销记录".to_string());
@@ -1482,13 +1049,11 @@ fn auto_import_draft(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::guard::{AgentSession, ClaudeProcess, GuardReport, SessionActivity};
     use crate::model::{
         FieldChange, API_KEY_KEY, AUTH_TOKEN_KEY, BASE_URL_KEY, MAX_HISTORY, OPTIONAL_MODEL_SLOTS,
-        PRIMARY_MODEL_KEY,
+        PRIMARY_MODEL_KEY, PROACTIVE_MODEL_SLOT_COUNT,
     };
     use crate::settings::{plan_apply, ApplyTarget};
-    use std::cell::Cell;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1778,7 +1343,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // apply / undo 主流程（注入 fake guard）
+    // apply / undo 主流程（直接写入）
     // ------------------------------------------------------------------
 
     #[test]
@@ -1805,13 +1370,7 @@ mod tests {
         .changes;
         assert!(!expected_changes.is_empty());
 
-        let calls = Cell::new(0u32);
-        let mut guard = || -> Result<(), String> {
-            calls.set(calls.get() + 1);
-            Ok(())
-        };
-        let outcome = svc.apply_with_guard(id, NEW_MODEL, &mut guard).unwrap();
-        assert_eq!(calls.get(), 2, "apply 必须走两次 guard");
+        let outcome = svc.apply(id, NEW_MODEL).unwrap();
         assert!(!outcome.already_active);
         let record = outcome.record.clone().expect("record");
         assert_eq!(record.provider_id, id);
@@ -1856,13 +1415,7 @@ mod tests {
         assert!(reloaded_data.pending.is_none());
 
         // 随后 undo：恢复切换前的值并弹出历史。
-        let undo_calls = Cell::new(0u32);
-        let mut guard2 = || -> Result<(), String> {
-            undo_calls.set(undo_calls.get() + 1);
-            Ok(())
-        };
-        let undone = svc.undo_last_with_guard(&mut guard2).unwrap();
-        assert_eq!(undo_calls.get(), 2);
+        let undone = svc.undo_last().unwrap();
         assert_eq!(undone.model, NEW_MODEL);
         let after_undo = svc.inspect_claude().detected.expect("detected after undo");
         assert_eq!(after_undo.base_url.as_deref(), Some("https://old.example.com"));
@@ -1874,8 +1427,7 @@ mod tests {
         assert_eq!(Vault::new(env.vault.clone()).load().unwrap().history.len(), 0);
 
         // 重复 undo：没有可撤销的切换。
-        let mut ok_guard = || -> Result<(), String> { Ok(()) };
-        let err = svc.undo_last_with_guard(&mut ok_guard).unwrap_err();
+        let err = svc.undo_last().unwrap_err();
         assert!(err.contains("没有可撤销的切换"), "err={err}");
     }
 
@@ -1913,8 +1465,7 @@ mod tests {
             Some("https://gateway.example.invalid/openai/v1")
         );
 
-        let mut guard = || -> Result<(), String> { Ok(()) };
-        let outcome = svc.apply_with_guard(id, NEW_MODEL, &mut guard).unwrap();
+        let outcome = svc.apply(id, NEW_MODEL).unwrap();
         assert!(!outcome.already_active);
         assert!(!svc.pending());
 
@@ -1950,15 +1501,9 @@ mod tests {
         let model = provider.models[0].clone();
         let before = fs::read(&env.settings).unwrap();
 
-        let calls = Cell::new(0u32);
-        let mut guard = || -> Result<(), String> {
-            calls.set(calls.get() + 1);
-            Ok(())
-        };
-        let outcome = svc.apply_with_guard(provider.id, &model, &mut guard).unwrap();
+        let outcome = svc.apply(provider.id, &model).unwrap();
         assert!(outcome.already_active);
         assert!(outcome.record.is_none());
-        assert_eq!(calls.get(), 1, "already_active 在第一次 guard + plan 后即返回");
         assert!(svc.last_record().is_none());
         assert!(!svc.pending());
         assert_eq!(fs::read(&env.settings).unwrap(), before);
@@ -2006,8 +1551,7 @@ mod tests {
         let read_env = || -> serde_json::Value {
             serde_json::from_slice::<serde_json::Value>(&fs::read(&env.settings).unwrap()).unwrap()["env"].clone()
         };
-        let mut ok = || -> Result<(), String> { Ok(()) };
-        let first = svc.apply_with_guard(id, "model-a", &mut ok).unwrap();
+        let first = svc.apply(id, "model-a").unwrap();
         let record_a = first.record.expect("record a");
         let output_a = record_a.changes.iter().find(|c| c.env_key == MAX_OUTPUT_TOKENS_KEY).unwrap();
         assert_eq!(output_a.before, None);
@@ -2017,19 +1561,19 @@ mod tests {
         assert_eq!(first_env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "200000");
 
         // Switching to model-b overwrites with its own verified 64000 limit.
-        svc.apply_with_guard(id, "model-b", &mut ok).unwrap();
+        svc.apply(id, "model-b").unwrap();
         assert_eq!(read_env()[MAX_OUTPUT_TOKENS_KEY], "64000");
-        let undone = svc.undo_last_with_guard(&mut ok).unwrap();
+        let undone = svc.undo_last().unwrap();
         assert_eq!(undone.model, "model-b");
         assert_eq!(read_env()[MAX_OUTPUT_TOKENS_KEY], "128000");
 
         // model-c has no verified output metadata. The stale 128000 was written by us and is
-        // still live, so it is removed (directly when no Claude process is running).
-        let third = svc.apply_with_guard(id, "model-c", &mut ok).unwrap();
+        // still live, so it is deleted directly.
+        let third = svc.apply(id, "model-c").unwrap();
         let record_c = third.record.expect("record c");
         assert!(record_c.changes.iter().any(|c| c.env_key == MAX_OUTPUT_TOKENS_KEY && c.before.as_deref() == Some("128000") && c.after.is_none()));
         assert!(read_env().get(MAX_OUTPUT_TOKENS_KEY).is_none());
-        svc.undo_last_with_guard(&mut ok).unwrap();
+        svc.undo_last().unwrap();
         assert_eq!(read_env()[MAX_OUTPUT_TOKENS_KEY], "128000");
 
         // A manual edit to the output setting is not owned by the latest record and survives
@@ -2037,13 +1581,13 @@ mod tests {
         let mut edited: serde_json::Value = serde_json::from_slice(&fs::read(&env.settings).unwrap()).unwrap();
         edited["env"][MAX_OUTPUT_TOKENS_KEY] = serde_json::json!("77777");
         fs::write(&env.settings, serde_json::to_vec(&edited).unwrap()).unwrap();
-        let fourth = svc.apply_with_guard(id, "model-c", &mut ok).unwrap();
+        let fourth = svc.apply(id, "model-c").unwrap();
         assert!(fourth.record.unwrap().changes.iter().all(|c| c.env_key != MAX_OUTPUT_TOKENS_KEY));
         assert_eq!(read_env()[MAX_OUTPUT_TOKENS_KEY], "77777");
     }
 
     #[test]
-    fn bundled_metadata_injects_output_and_context_for_the_observed_unknown_deepseek_model() {
+    fn bundled_metadata_declares_a_1m_model_with_the_marker_and_injects_output_limit() {
         let env = TempEnv::new("bundled-deepseek-metadata");
         env.write_settings(&initial_apply_json());
         let mut svc = env.service();
@@ -2064,194 +1608,72 @@ mod tests {
             .unwrap();
         assert!(svc.provider(id).unwrap().model_output_tokens.is_empty());
         assert!(svc.provider(id).unwrap().model_context_windows.is_empty());
-        let mut ok = || -> Result<(), String> { Ok(()) };
-        let outcome = svc.apply_with_guard(id, model, &mut ok).unwrap();
+        let outcome = svc.apply(id, model).unwrap();
         assert!(!outcome.already_active);
         let stored: serde_json::Value = serde_json::from_slice(&fs::read(&env.settings).unwrap()).unwrap();
-        assert_eq!(stored["env"][PRIMARY_MODEL_KEY], model);
+        let declared = format!("{model}[1m]");
+        assert_eq!(stored["env"][PRIMARY_MODEL_KEY], declared);
+        for slot in &OPTIONAL_MODEL_SLOTS[..PROACTIVE_MODEL_SLOT_COUNT] {
+            assert_eq!(stored["env"][*slot], declared, "slot {slot}");
+        }
+        assert!(stored["env"].get(MAX_CONTEXT_TOKENS_KEY).is_none(), "the [1m] marker replaces the numeric context key");
         assert_eq!(stored["env"][MAX_OUTPUT_TOKENS_KEY], "128000");
-        assert_eq!(stored["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "1000000");
         let record = outcome.record.unwrap();
+        assert_eq!(record.model, model, "history keeps the provider's real model ID");
         assert!(record.changes.iter().any(|c| c.env_key == MAX_OUTPUT_TOKENS_KEY && c.after.as_deref() == Some("128000")));
-    }
+        assert!(record.changes.iter().any(|c| c.env_key == PRIMARY_MODEL_KEY && c.after.as_deref() == Some(declared.as_str())));
 
-    #[test]
-    fn running_apply_writes_tombstone_waits_then_preserves_user_replacement() {
-        let env = TempEnv::new("service-tombstone-apply");
-        env.write_settings(&initial_apply_json());
-        let grace = Duration::from_millis(140);
-        let mut svc = env.service();
-        svc.tombstone_grace = grace;
-        let id = add_test_provider(&mut svc);
+        // Re-applying the same model is a no-op, and the active provider is still detected.
+        let again = svc.apply(id, model).unwrap();
+        assert!(again.already_active && again.record.is_none());
+        let visible = visible_providers(svc.providers());
+        let active = current_provider_id(&svc.inspect_claude(), &visible, svc.last_record().map(|r| r.provider_id));
+        assert_eq!(active, Some(id));
 
-        let settings_path = env.settings.clone();
-        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
-        let editor = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(3);
-            loop {
-                if let Ok(raw) = fs::read(&settings_path) {
-                    if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&raw) {
-                        if value["env"][API_KEY_KEY].as_str() == Some("") {
-                            // Simulate the user setting a real value during the grace period.
-                            value["env"][API_KEY_KEY] = serde_json::json!("user-written-during-grace");
-                            let _ = seen_tx.send(());
-                            fs::write(&settings_path, serde_json::to_vec(&value).unwrap()).unwrap();
-                            return true;
-                        }
-                    }
-                }
-                if std::time::Instant::now() >= deadline {
-                    return false;
-                }
-                std::thread::sleep(Duration::from_millis(4));
-            }
-        });
-        let started = std::time::Instant::now();
-        let mut ok = || -> Result<(), String> { Ok(()) };
-        let outcome = svc.apply_with_guard_running(id, NEW_MODEL, &mut ok).unwrap();
-        let elapsed = started.elapsed();
-        assert!(seen_rx.try_recv().is_ok(), "the running-session path must expose an empty-string tombstone during grace");
-        assert!(editor.join().unwrap());
-        assert!(elapsed >= grace - Duration::from_millis(15), "must wait out the grace period: {elapsed:?}");
-        assert!(elapsed < Duration::from_secs(2), "shortened test grace must be honored: {elapsed:?}");
-        assert!(!outcome.already_active);
-        assert!(svc.data.tombstones.is_empty());
-        assert!(!svc.pending());
-        let final_env: serde_json::Value = serde_json::from_slice::<serde_json::Value>(&fs::read(&env.settings).unwrap()).unwrap()["env"].clone();
-        assert_eq!(final_env[AUTH_TOKEN_KEY], TEST_KEY);
-        assert_eq!(final_env[API_KEY_KEY], "user-written-during-grace", "conditional sweep must not delete a real replacement");
-        assert_eq!(final_env[PRIMARY_MODEL_KEY], NEW_MODEL);
-        assert_eq!(final_env["ANTHROPIC_DEFAULT_FABLE_MODEL"], NEW_MODEL);
-        assert!(final_env.as_object().unwrap().values().all(|v| v.as_str() != Some("")));
-        let reloaded = Vault::new(env.vault.clone()).load().unwrap();
-        assert!(reloaded.tombstones.is_empty());
-        assert!(reloaded.pending.is_none());
-        assert_eq!(reloaded.history.len(), 1);
-    }
-
-    #[test]
-    fn process_starting_between_the_two_guards_triggers_replan_with_tombstones() {
-        let env = TempEnv::new("service-tombstone-second-guard");
-        env.write_settings(&initial_apply_json());
-        let grace = Duration::from_millis(120);
-        let mut svc = env.service();
-        svc.tombstone_grace = grace;
-        let id = add_test_provider(&mut svc);
-        let running = Cell::new(false);
-        let calls = Cell::new(0u32);
-        let mut guard = || -> Result<(), String> {
-            calls.set(calls.get() + 1);
-            // First guard: no Claude process. By the second guard an idle one has appeared.
-            if calls.get() == 2 {
-                running.set(true);
-            }
-            Ok(())
-        };
-        let started = std::time::Instant::now();
-        let outcome = svc
-            .apply_with_guard_observed_inner(id, NEW_MODEL, &mut guard, &mut |_| {}, &running)
-            .unwrap();
-        let elapsed = started.elapsed();
-        assert_eq!(calls.get(), 2);
-        assert!(!outcome.already_active);
-        assert!(elapsed >= grace - Duration::from_millis(15), "replanned tombstones must be waited out: {elapsed:?}");
-        assert!(svc.data.tombstones.is_empty());
-        let stored: serde_json::Value = serde_json::from_slice(&fs::read(&env.settings).unwrap()).unwrap();
-        assert!(stored["env"].get(API_KEY_KEY).is_none(), "placeholder must have been swept");
-        assert_eq!(stored["env"][AUTH_TOKEN_KEY], TEST_KEY);
-        assert!(stored["env"].as_object().unwrap().values().all(|v| v.as_str() != Some("")));
-    }
-
-    #[test]
-    fn running_undo_tombstones_new_keys_then_sweeps_them_to_original_values() {
-        let env = TempEnv::new("service-tombstone-undo");
-        env.write_settings(&initial_apply_json());
-        let grace = Duration::from_millis(140);
-        let mut svc = env.service();
-        svc.tombstone_grace = grace;
-        let id = add_test_provider(&mut svc);
-        let mut ok = || -> Result<(), String> { Ok(()) };
-        svc.apply_with_guard(id, NEW_MODEL, &mut ok).unwrap();
-
-        let settings_path = env.settings.clone();
-        let watcher = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(3);
-            loop {
-                if let Ok(raw) = fs::read(&settings_path) {
-                    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) {
-                        if value["env"][AUTH_TOKEN_KEY].as_str() == Some("")
-                            && value["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"].as_str() == Some("")
-                        {
-                            return true;
-                        }
-                    }
-                }
-                if std::time::Instant::now() >= deadline {
-                    return false;
-                }
-                std::thread::sleep(Duration::from_millis(4));
-            }
-        });
-        let started = std::time::Instant::now();
-        let undone = svc.undo_last_with_guard_running(&mut ok).unwrap();
-        let elapsed = started.elapsed();
-        assert!(watcher.join().unwrap(), "undo must tombstone newly added hot keys while Claude is running");
-        assert!(elapsed >= grace - Duration::from_millis(15), "undo must wait out the grace period: {elapsed:?}");
-        assert_eq!(undone.model, NEW_MODEL);
-        assert!(svc.data.tombstones.is_empty());
-        assert!(svc.last_record().is_none());
-        let final_value: serde_json::Value = serde_json::from_slice(&fs::read(&env.settings).unwrap()).unwrap();
+        // Undo removes every key the switch introduced, including the suffixed model names.
+        svc.undo_last().unwrap();
         let original: serde_json::Value = serde_json::from_str(&initial_apply_json()).unwrap();
-        assert_eq!(final_value, original, "after the sweep only original settings remain");
-        assert!(final_value["env"].as_object().unwrap().values().all(|v| v.as_str() != Some("")));
-        let reloaded = Vault::new(env.vault.clone()).load().unwrap();
-        assert!(reloaded.tombstones.is_empty());
-        assert!(reloaded.pending.is_none());
-        assert!(reloaded.history.is_empty());
+        let after: serde_json::Value = serde_json::from_slice(&fs::read(&env.settings).unwrap()).unwrap();
+        assert_eq!(after, original);
     }
 
     #[test]
-    fn startup_recovery_resumes_apply_tombstones_left_by_a_crash() {
-        let env = TempEnv::new("recover-tombstone-apply");
+    fn startup_recovery_resumes_apply_left_by_a_crash() {
+        let env = TempEnv::new("recover-apply");
         env.write_settings(&initial_apply_json());
         let mut svc = env.service();
         let id = add_test_provider(&mut svc);
         let target = ApplyTarget {
-            base_url: "https://api.example.com".to_string(),
+            base_url: "https://api.example.com".into(),
             auth: AuthMode::Bearer,
-            api_key: TEST_KEY.to_string(),
-            model: NEW_MODEL.to_string(),
+            api_key: TEST_KEY.into(),
+            model: NEW_MODEL.into(),
             max_context_tokens: None,
             remove_owned_context_value: None,
             max_output_tokens: None,
             remove_owned_output_value: None,
         };
-        let plan = settings::plan_apply_with_tombstones(&env.settings, &target).unwrap();
-        assert_eq!(plan.tombstones, vec![API_KEY_KEY.to_string()]);
+        // plan_apply deletes the old API key outright; there is no empty-string placeholder.
+        let plan = settings::plan_apply(&env.settings, &target).unwrap();
+        assert!(plan.changes.iter().any(|c| c.env_key == API_KEY_KEY && c.after.is_none()));
         settings::apply_plan(&plan).unwrap();
         let record = SwitchRecord {
-            created_at: "2026-12-22 10:00:00".to_string(),
+            created_at: "2026-12-22 10:00:00".into(),
             provider_id: id,
-            provider_name: "测试供应商".to_string(),
-            model: NEW_MODEL.to_string(),
+            provider_name: "测试供应商".into(),
+            model: NEW_MODEL.into(),
             changes: plan.changes.clone(),
         };
-        // Simulate a crash after settings.json was written but before the finalized vault
-        // (including tombstone records) was saved: the vault still holds only pending.
+        // Simulate a crash after settings.json was written but before the finalized vault was saved.
         let mut crashed = svc.data.clone();
         crashed.pending = Some(PendingOperation::Apply { record });
-        crashed.tombstones.clear();
         Vault::new(env.vault.clone()).save(&crashed).unwrap();
         let interim: serde_json::Value = serde_json::from_slice::<serde_json::Value>(&fs::read(&env.settings).unwrap()).unwrap();
-        assert_eq!(interim["env"][API_KEY_KEY], "", "fixture must be a real placeholder state");
+        assert!(interim["env"].get(API_KEY_KEY).is_none(), "fixture must already have the direct deletion");
 
-        let grace = Duration::from_millis(40);
-        let started = std::time::Instant::now();
-        let recovered = AppService::with_paths_and_grace(env.settings.clone(), env.vault.clone(), grace).unwrap();
-        assert!(started.elapsed() >= grace - Duration::from_millis(10), "recovery must honor the grace period");
+        let recovered = AppService::with_paths(env.settings.clone(), env.vault.clone()).unwrap();
         assert!(!recovered.pending());
         assert_eq!(recovered.last_record().map(|r| r.model.as_str()), Some(NEW_MODEL));
-        assert!(recovered.data.tombstones.is_empty());
         let final_value: serde_json::Value = serde_json::from_slice(&fs::read(&env.settings).unwrap()).unwrap();
         assert!(final_value["env"].get(API_KEY_KEY).is_none());
         assert_eq!(final_value["env"][AUTH_TOKEN_KEY], TEST_KEY);
@@ -2259,56 +1681,48 @@ mod tests {
         assert!(final_value["env"].as_object().unwrap().values().all(|v| v.as_str() != Some("")));
         let disk = Vault::new(env.vault.clone()).load().unwrap();
         assert!(disk.pending.is_none());
-        assert!(disk.tombstones.is_empty());
         assert_eq!(disk.history.len(), 1);
     }
 
     #[test]
-    fn startup_recovery_resumes_undo_tombstones_left_by_a_crash() {
-        let env = TempEnv::new("recover-tombstone-undo");
+    fn startup_recovery_resumes_undo_left_by_a_crash() {
+        let env = TempEnv::new("recover-undo");
         env.write_settings(&initial_apply_json());
         let mut svc = env.service();
         let id = add_test_provider(&mut svc);
-        let mut ok = || -> Result<(), String> { Ok(()) };
-        svc.apply_with_guard(id, NEW_MODEL, &mut ok).unwrap();
+        svc.apply(id, NEW_MODEL).unwrap();
         let record = svc.last_record().unwrap().clone();
-        let plan = settings::plan_rollback_with_tombstones(&env.settings, &record).unwrap();
-        assert_eq!(plan.tombstones, vec![AUTH_TOKEN_KEY.to_string(), "ANTHROPIC_DEFAULT_FABLE_MODEL".to_string()]);
+        let original: serde_json::Value = serde_json::from_str(&initial_apply_json()).unwrap();
+        let plan = settings::plan_rollback(&env.settings, &record).unwrap();
+        let planned: serde_json::Value = serde_json::from_slice(&plan.replacement).unwrap();
+        assert!(planned["env"].get(AUTH_TOKEN_KEY).is_none(), "rollback deletes the credential introduced by the switch");
+        assert!(planned["env"].get("ANTHROPIC_DEFAULT_FABLE_MODEL").is_none());
         settings::apply_plan(&plan).unwrap();
         let mut crashed = svc.data.clone();
         crashed.pending = Some(PendingOperation::Undo { record });
-        crashed.tombstones.clear();
         Vault::new(env.vault.clone()).save(&crashed).unwrap();
         let interim: serde_json::Value = serde_json::from_slice::<serde_json::Value>(&fs::read(&env.settings).unwrap()).unwrap();
-        assert_eq!(interim["env"][AUTH_TOKEN_KEY], "");
-        assert_eq!(interim["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"], "");
-        assert_eq!(interim["env"][API_KEY_KEY], "test-old-apikey-not-real-000000000000");
+        assert!(interim["env"].get(AUTH_TOKEN_KEY).is_none(), "fixture must already have the direct deletion");
+        assert!(interim["env"].get("ANTHROPIC_DEFAULT_FABLE_MODEL").is_none());
+        assert_eq!(interim["env"][API_KEY_KEY], original["env"][API_KEY_KEY]);
 
-        let grace = Duration::from_millis(40);
-        let started = std::time::Instant::now();
-        let recovered = AppService::with_paths_and_grace(env.settings.clone(), env.vault.clone(), grace).unwrap();
-        assert!(started.elapsed() >= grace - Duration::from_millis(10), "recovery must honor the grace period");
+        let recovered = AppService::with_paths(env.settings.clone(), env.vault.clone()).unwrap();
         assert!(!recovered.pending());
         assert!(recovered.last_record().is_none());
-        assert!(recovered.data.tombstones.is_empty());
         let final_value: serde_json::Value = serde_json::from_slice(&fs::read(&env.settings).unwrap()).unwrap();
-        let original: serde_json::Value = serde_json::from_str(&initial_apply_json()).unwrap();
         assert_eq!(final_value, original);
         assert!(final_value["env"].as_object().unwrap().values().all(|v| v.as_str() != Some("")));
         let disk = Vault::new(env.vault.clone()).load().unwrap();
         assert!(disk.pending.is_none());
-        assert!(disk.tombstones.is_empty());
         assert!(disk.history.is_empty());
     }
-
     #[test]
     fn undo_conflict_leaves_file_and_history_untouched() {
         let env = TempEnv::new("undo-conflict");
         env.write_settings(&initial_apply_json());
         let mut svc = env.service();
         let id = add_test_provider(&mut svc);
-        let mut ok = || -> Result<(), String> { Ok(()) };
-        svc.apply_with_guard(id, NEW_MODEL, &mut ok).unwrap();
+        svc.apply(id, NEW_MODEL).unwrap();
 
         // 其他程序改了配置，apply 的 after 不再完全匹配。
         let changed = fs::read_to_string(&env.settings)
@@ -2318,100 +1732,12 @@ mod tests {
         let before = fs::read(&env.settings).unwrap();
         let history_len = svc.last_record().map(|_| 1).unwrap_or(0);
 
-        let err = svc.undo_last_with_guard(&mut ok).unwrap_err();
+        let err = svc.undo_last().unwrap_err();
         assert!(err.contains("无法安全撤销") || err.contains("已被其他程序修改"), "err={err}");
         assert_eq!(fs::read(&env.settings).unwrap(), before);
         assert!(svc.last_record().is_some());
         assert!(!svc.pending());
         assert_eq!(history_len, 1);
-    }
-
-    fn report_with_process(pid: u32) -> GuardReport {
-        GuardReport {
-            processes: vec![ClaudeProcess {
-                pid,
-                name: "claude.exe".to_string(),
-                path: Some("C:\\temp\\claude.exe".to_string()),
-            }],
-            scan_complete: true,
-            sessions: Vec::new(),
-            activity: SessionActivity::Unknown,
-            warnings: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn guard_report_accepts_only_confirmed_idle_sessions() {
-        let mut busy = report_with_process(4242);
-        busy.sessions = vec![AgentSession {
-            pid: 4242,
-            activity: SessionActivity::Busy,
-        }];
-        busy.activity = SessionActivity::Busy;
-        let err = guard_check_from_report(&busy).unwrap_err();
-        assert!(err.contains("正在回复或执行任务"), "err={err}");
-        assert!(err.contains("4242"), "err={err}");
-        assert!(err.contains("等当前回复结束后再切换或撤销"), "err={err}");
-
-        let mut idle = report_with_process(4343);
-        idle.sessions = vec![AgentSession {
-            pid: 4343,
-            activity: SessionActivity::Idle,
-        }];
-        idle.activity = SessionActivity::Idle;
-        assert!(
-            guard_check_from_report(&idle).is_ok(),
-            "空闲的已运行会话不应阻止切换"
-        );
-
-        let mut missing = report_with_process(4444);
-        missing.activity = SessionActivity::Unknown;
-        missing.warnings = vec!["claude agents --json 未返回 PID 4444 的会话状态".to_string()];
-        let err = guard_check_from_report(&missing).unwrap_err();
-        assert!(err.contains("无法确认 Claude 会话是否空闲，已取消写入"), "err={err}");
-        assert!(err.contains("未返回 PID 4444"), "err={err}");
-
-        let incomplete = GuardReport {
-            processes: Vec::new(),
-            scan_complete: false,
-            sessions: Vec::new(),
-            activity: SessionActivity::Unknown,
-            warnings: vec!["w".to_string()],
-        };
-        let err = guard_check_from_report(&incomplete).unwrap_err();
-        assert!(err.contains("无法确认 Claude 会话是否空闲，已取消写入"), "err={err}");
-
-        let ok = GuardReport {
-            processes: Vec::new(),
-            scan_complete: true,
-            sessions: Vec::new(),
-            activity: SessionActivity::Idle,
-            warnings: Vec::new(),
-        };
-        assert!(guard_check_from_report(&ok).is_ok());
-    }
-
-    #[test]
-    fn guard_refusal_blocks_apply_before_any_write() {
-        let env = TempEnv::new("guard-block");
-        env.write_settings(&bare_env_json());
-        let mut svc = env.service();
-        let id = add_test_provider(&mut svc);
-        let before = fs::read(&env.settings).unwrap();
-
-        let mut report = report_with_process(7777);
-        report.sessions = vec![AgentSession {
-            pid: 7777,
-            activity: SessionActivity::Busy,
-        }];
-        report.activity = SessionActivity::Busy;
-        let mut guard = || guard_check_from_report(&report);
-        let err = svc.apply_with_guard(id, NEW_MODEL, &mut guard).unwrap_err();
-        assert!(err.contains("正在回复或执行任务"), "err={err}");
-        assert_eq!(err.kind, ApplyErrorKind::SessionNotIdle);
-        assert_eq!(fs::read(&env.settings).unwrap(), before);
-        assert!(svc.last_record().is_none());
-        assert!(!svc.pending());
     }
 
     #[test]
@@ -2422,7 +1748,6 @@ mod tests {
         let id = add_test_provider(&mut svc);
         let mut seen = Vec::new();
         let mut saw_written_at_finalizing = false;
-        let mut guard = || -> Result<(), String> { Ok(()) };
         let mut observer = |stage: ApplyStage| {
             seen.push(stage);
             if stage == ApplyStage::Finalizing {
@@ -2435,132 +1760,31 @@ mod tests {
                     == Some(NEW_MODEL);
             }
         };
-        let outcome = svc
-            .apply_with_guard_observed(id, NEW_MODEL, &mut guard, &mut observer)
-            .expect("apply with idle guard");
+        let outcome = svc.apply_observed(id, NEW_MODEL, &mut observer).expect("apply writes directly");
         assert!(!outcome.already_active);
-        assert_eq!(
-            seen,
-            vec![
-                ApplyStage::CheckingSession,
-                ApplyStage::Preparing,
-                ApplyStage::RecheckingSession,
-                ApplyStage::Writing,
-                ApplyStage::Finalizing,
-            ]
-        );
+        assert_eq!(seen, vec![ApplyStage::Preparing, ApplyStage::Writing, ApplyStage::Finalizing]);
         assert!(saw_written_at_finalizing, "Finalizing 必须在真实写入之后上报");
-        assert!(svc.pending() == false);
+        assert!(!svc.pending());
         assert!(svc.last_record().is_some());
     }
 
     #[test]
-    fn apply_error_kinds_distinguish_session_guard_from_other_failures() {
-        let env = TempEnv::new("error-kinds");
-        env.write_settings(&bare_env_json());
-        let mut svc = env.service();
-        let id = add_test_provider(&mut svc);
-
-        let mut unknown = report_with_process(4444);
-        unknown.activity = SessionActivity::Unknown;
-        unknown.warnings = vec!["claude agents --json 未返回 PID 4444 的会话状态".into()];
-        let mut stages = Vec::new();
-        let mut guard = || guard_check_from_report(&unknown);
-        let err = svc
-            .apply_with_guard_observed(id, NEW_MODEL, &mut guard, &mut |s| stages.push(s))
-            .unwrap_err();
-        assert_eq!(err.kind, ApplyErrorKind::SessionNotIdle);
-        assert!(err.contains("未返回 PID 4444"), "err={err}");
-        assert_eq!(stages, vec![ApplyStage::CheckingSession], "失败前不应虚报后续阶段");
-        assert!(!svc.pending());
-        assert!(svc.last_record().is_none());
-
-        // 参数/目标错误不会被误分类成会话保护，因而 UI 不会错误宣称「未写入任何配置」。
-        let mut ok = || -> Result<(), String> { Ok(()) };
-        let err = svc.apply_with_guard(id, "not-a-model-of-this-provider", &mut ok).unwrap_err();
-        assert_eq!(err.kind, ApplyErrorKind::Other);
-        assert!(err.contains("不在该供应商的模型列表"), "err={err}");
-
-        // 第二次 guard 在真实写前日志流程中拒绝：同样归为会话保护，并确实没有改配置。
-        let before = fs::read(&env.settings).unwrap();
-        let calls = Cell::new(0u32);
-        let mut second = || -> Result<(), String> {
-            calls.set(calls.get() + 1);
-            if calls.get() == 2 {
-                guard_check_from_report(&unknown)
-            } else {
-                Ok(())
-            }
-        };
-        let mut stages = Vec::new();
-        let err = svc
-            .apply_with_guard_observed(id, NEW_MODEL, &mut second, &mut |s| stages.push(s))
-            .unwrap_err();
-        assert_eq!(err.kind, ApplyErrorKind::SessionNotIdle);
-        assert_eq!(
-            stages,
-            vec![
-                ApplyStage::CheckingSession,
-                ApplyStage::Preparing,
-                ApplyStage::RecheckingSession,
-            ],
-            "第二次 guard 拒绝时尚未进入 Writing"
-        );
-        assert!(!stages.contains(&ApplyStage::Writing));
-        assert_eq!(fs::read(&env.settings).unwrap(), before);
-        assert!(!svc.pending());
-        assert!(svc.last_record().is_none());
-    }
-
-    #[test]
-    fn idle_running_session_allows_apply_to_complete() {
-        let env = TempEnv::new("guard-idle");
-        env.write_settings(&bare_env_json());
-        let mut svc = env.service();
-        let id = add_test_provider(&mut svc);
-        let mut report = report_with_process(8888);
-        report.sessions = vec![AgentSession {
-            pid: 8888,
-            activity: SessionActivity::Idle,
-        }];
-        report.activity = SessionActivity::Idle;
-        let calls = Cell::new(0u32);
-        let mut guard = || -> Result<(), String> {
-            calls.set(calls.get() + 1);
-            guard_check_from_report(&report)
-        };
-        let outcome = svc.apply_with_guard(id, NEW_MODEL, &mut guard).unwrap();
-        assert_eq!(calls.get(), 2, "idle 会话仍须经过两次实时 guard");
-        assert!(!outcome.already_active);
-        assert!(svc.last_record().is_some());
-    }
-
-    #[test]
-    fn second_guard_failure_clears_pending_and_writes_no_claude_change() {
-        let env = TempEnv::new("second-guard");
+    fn apply_failure_keeps_the_real_reason_and_writes_nothing() {
+        let env = TempEnv::new("apply-failure");
         env.write_settings(&bare_env_json());
         let mut svc = env.service();
         let id = add_test_provider(&mut svc);
         let before = fs::read(&env.settings).unwrap();
-
-        let calls = Cell::new(0u32);
-        let mut guard = || -> Result<(), String> {
-            calls.set(calls.get() + 1);
-            if calls.get() == 2 {
-                Err("检测到正在运行的 Claude 会话（PID 1），请等待会话结束后再切换或撤销".to_string())
-            } else {
-                Ok(())
-            }
-        };
-        let err = svc.apply_with_guard(id, NEW_MODEL, &mut guard).unwrap_err();
-        assert_eq!(calls.get(), 2);
-        assert!(err.contains("检测到正在运行的 Claude 会话"));
+        let mut stages: Vec<ApplyStage> = Vec::new();
+        let err = svc
+            .apply_observed(id, "not-a-model-of-this-provider", &mut |s| stages.push(s))
+            .unwrap_err();
+        assert!(err.contains("不在该供应商的模型列表中"), "err={err}");
+        assert!(stages.is_empty(), "参数校验失败前不虚报任何写入阶段");
         assert_eq!(fs::read(&env.settings).unwrap(), before);
-        assert!(svc.last_record().is_none());
         assert!(!svc.pending());
-        assert!(Vault::new(env.vault.clone()).load().unwrap().pending.is_none());
+        assert!(svc.last_record().is_none());
     }
-
     // ------------------------------------------------------------------
     // 写前日志 / pending 恢复
     // ------------------------------------------------------------------
@@ -2685,10 +1909,9 @@ mod tests {
         assert!(svc.last_record().is_none());
         assert!(svc.startup_notices().iter().any(|n| n.contains(PENDING_BLOCKED_MESSAGE)));
 
-        let mut ok = || -> Result<(), String> { Ok(()) };
-        let err = svc.apply_with_guard(1, NEW_MODEL, &mut ok).unwrap_err();
+        let err = svc.apply(1, NEW_MODEL).unwrap_err();
         assert!(err.contains(PENDING_BLOCKED_MESSAGE), "err={err}");
-        let err = svc.undo_last_with_guard(&mut ok).unwrap_err();
+        let err = svc.undo_last().unwrap_err();
         assert!(err.contains(PENDING_BLOCKED_MESSAGE), "err={err}");
         // 未改动 vault 里的 pending。
         let loaded = Vault::new(env.vault.clone()).load().unwrap();
@@ -2822,8 +2045,7 @@ mod tests {
         // 用目录占位原 vault 文件路径，让 vault.save 失败。
         fs::remove_file(&env.vault).unwrap();
         fs::create_dir(&env.vault).unwrap();
-        let mut ok = || -> Result<(), String> { Ok(()) };
-        let err = svc.apply_with_guard(id, NEW_MODEL, &mut ok).unwrap_err();
+        let err = svc.apply(id, NEW_MODEL).unwrap_err();
         assert!(err.contains("写前日志") || err.contains("本地数据"), "err={err}");
         assert_eq!(fs::read(&env.settings).unwrap(), before, "Claude 配置绝不能改");
         assert!(svc.last_record().is_none());
@@ -2838,19 +2060,18 @@ mod tests {
         let mut svc = env.service();
         let id = add_test_provider(&mut svc);
 
-        // 在第二次 guard 调用时把 vault 文件换成目录（此时 pending 已成功落盘）。
+        // 到 Finalizing（配置已写入、即将保存最终库）时把 vault 文件换成目录，让最终保存失败。
         let vault_path = env.vault.clone();
-        let calls = Cell::new(0u32);
-        let mut guard = || -> Result<(), String> {
-            calls.set(calls.get() + 1);
-            if calls.get() == 2 {
+        let mut swapped = false;
+        let mut observer = |stage: ApplyStage| {
+            if stage == ApplyStage::Finalizing {
                 fs::remove_file(&vault_path).unwrap();
                 fs::create_dir(&vault_path).unwrap();
+                swapped = true;
             }
-            Ok(())
         };
-        let err = svc.apply_with_guard(id, NEW_MODEL, &mut guard).unwrap_err();
-        assert_eq!(calls.get(), 2);
+        let err = svc.apply_observed(id, NEW_MODEL, &mut observer).unwrap_err();
+        assert!(swapped, "the vault must have been swapped at Finalizing");
         assert!(err.contains("Claude 配置已更新，但本地历史保存失败，请重启应用核对状态"), "err={err}");
         assert!(svc.pending(), "最终保存失败后内存必须保持 pending 阻止继续写入");
         assert!(svc.last_record().is_none());
@@ -2894,75 +2115,13 @@ mod tests {
         let id = svc
             .save_provider(None, draft("上限测试", "https://api.example.com", AuthMode::Bearer, TEST_KEY, &refs))
             .unwrap();
-        let mut ok = || -> Result<(), String> { Ok(()) };
         for model in &models {
-            let outcome = svc.apply_with_guard(id, model, &mut ok).unwrap();
+            let outcome = svc.apply(id, model).unwrap();
             assert!(!outcome.already_active);
         }
         assert_eq!(svc.last_record().unwrap().model, models[models.len() - 1]);
         let loaded = Vault::new(env.vault.clone()).load().unwrap();
         assert_eq!(loaded.history.len(), MAX_HISTORY);
-    }
-
-    // ------------------------------------------------------------------
-    // 真实的 guard 阻止路径：临时启动一个名为 claude.exe 的无害进程
-    // ------------------------------------------------------------------
-
-    #[cfg(windows)]
-    #[test]
-    fn real_guard_blocks_apply_while_a_claude_named_process_runs() {
-        use std::os::windows::process::CommandExt;
-        use std::process::{Command, Stdio};
-
-        let Some(comspec) = std::env::var_os("COMSPEC") else {
-            return;
-        };
-        let env = TempEnv::new("real-guard");
-        let fake = env.dir.join("claude.exe");
-        if fs::copy(&comspec, &fake).is_err() {
-            return;
-        }
-        let mut child = match Command::new(&fake)
-            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(_) => return,
-        };
-        let pid = child.id();
-
-        let mut seen = false;
-        for _ in 0..50 {
-            let report = guard::find_running_claude();
-            if report.processes.iter().any(|p| p.pid == pid) {
-                seen = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        assert!(seen, "guard 必须能识别临时 claude.exe（pid={pid}）");
-
-        env.write_settings(&bare_env_json());
-        let mut svc = env.service();
-        let id = add_test_provider(&mut svc);
-        let before = fs::read(&env.settings).unwrap();
-        let err = svc.apply(id, NEW_MODEL).unwrap_err();
-        // 测试机可能同时有真实 Claude 会话：真实会话忙时返回 Busy，否则临时
-        // claude.exe 没有官方会话状态而返回 Unknown；两者都必须拒绝写入。
-        assert!(
-            err.contains("无法确认 Claude 会话是否空闲")
-                || err.contains("检测到 Claude 会话正在回复或执行任务"),
-            "err={err}"
-        );
-        assert_eq!(fs::read(&env.settings).unwrap(), before);
-        assert!(svc.last_record().is_none());
-        assert!(!svc.pending());
-
-        let _ = child.kill();
-        let _ = child.wait();
     }
 
     // ------------------------------------------------------------------
@@ -3002,8 +2161,7 @@ mod tests {
         let mut svc = env.service();
         assert_eq!(svc.claude_config_path(), trust.as_path());
         let id = add_test_provider(&mut svc);
-        let mut ok = || -> Result<(), String> { Ok(()) };
-        let outcome = svc.apply_with_guard(id, NEW_MODEL, &mut ok).unwrap();
+        let outcome = svc.apply(id, NEW_MODEL).unwrap();
         assert_eq!(outcome.key_trust, KeyTrustOutcome::Approved);
         assert!(!outcome.already_active);
 
@@ -3026,7 +2184,7 @@ mod tests {
         assert!(!log.contains(&suffix), "日志不得含 Key 后缀");
 
         // 撤销只恢复 settings.json，不触碰信任文件，保留已有批准。
-        svc.undo_last_with_guard(&mut ok).unwrap();
+        svc.undo_last().unwrap();
         assert_eq!(fs::read(&trust).unwrap(), after_apply);
         let value: serde_json::Value = serde_json::from_slice(&fs::read(&trust).unwrap()).unwrap();
         assert_eq!(
@@ -3055,8 +2213,7 @@ mod tests {
                 ),
             )
             .unwrap();
-        let mut ok = || -> Result<(), String> { Ok(()) };
-        let outcome = svc.apply_with_guard(id, NEW_MODEL, &mut ok).unwrap();
+        let outcome = svc.apply(id, NEW_MODEL).unwrap();
         assert_eq!(outcome.key_trust, KeyTrustOutcome::Approved);
         let detected = svc.inspect_claude().detected.expect("detected");
         assert_eq!(detected.api_key.as_deref(), Some(TEST_KEY_2));
@@ -3078,8 +2235,7 @@ mod tests {
         fs::write(&trust, &malformed).unwrap();
         let mut svc = env.service();
         let id = add_test_provider(&mut svc);
-        let mut ok = || -> Result<(), String> { Ok(()) };
-        let outcome = svc.apply_with_guard(id, NEW_MODEL, &mut ok).unwrap();
+        let outcome = svc.apply(id, NEW_MODEL).unwrap();
         assert!(!outcome.already_active);
         assert!(matches!(outcome.key_trust, KeyTrustOutcome::Failed(_)));
         assert_eq!(fs::read(&trust).unwrap(), malformed.as_bytes());
@@ -3103,7 +2259,7 @@ mod tests {
         fs::create_dir(&trust2).unwrap();
         let mut svc2 = env2.service();
         let id2 = add_test_provider(&mut svc2);
-        let outcome2 = svc2.apply_with_guard(id2, NEW_MODEL, &mut ok).unwrap();
+        let outcome2 = svc2.apply(id2, NEW_MODEL).unwrap();
         assert!(!outcome2.already_active);
         assert!(matches!(outcome2.key_trust, KeyTrustOutcome::Failed(_)));
         assert_eq!(
@@ -3132,8 +2288,7 @@ mod tests {
                 ),
             )
             .unwrap();
-        let mut ok = || -> Result<(), String> { Ok(()) };
-        let outcome = svc.apply_with_guard(id, NEW_MODEL, &mut ok).unwrap();
+        let outcome = svc.apply(id, NEW_MODEL).unwrap();
         assert_eq!(outcome.key_trust, KeyTrustOutcome::SkippedShortKey);
         assert!(!outcome.already_active);
         assert!(!trust.exists());
@@ -3156,14 +2311,13 @@ mod tests {
         let mut svc = env.service();
         let provider = svc.providers()[0].clone();
         let model = provider.models[0].clone();
-        let mut ok = || -> Result<(), String> { Ok(()) };
-        let outcome = svc.apply_with_guard(provider.id, &model, &mut ok).unwrap();
+        let outcome = svc.apply(provider.id, &model).unwrap();
         assert!(outcome.already_active);
         assert_eq!(outcome.key_trust, KeyTrustOutcome::NotAttempted);
         assert!(!trust.exists());
     }
 
-    // ---- Settings injector: real temp files, injected guard only ----
+    // ---- Settings injector: real temp files, direct writes without run detection ----
 
     fn inject_choices(pairs: &[(crate::inject::InjectorField, Option<&str>)]) -> Vec<(crate::inject::InjectorField, Option<String>)> {
         use crate::inject::InjectorField;
@@ -3184,83 +2338,85 @@ mod tests {
         let original = b"{\n  \"theme\": \"dark\",\n  \"env\": {\n    \"KEEP_ME\": \"exact\"\n  },\n  \"permissions\": {\"allow\": [\"Read\"]}\n}\n";
         fs::write(&env.settings, original).unwrap();
         let mut svc = env.service();
-        let calls = Cell::new(0u32);
-        let mut guard = || -> Result<(), String> { calls.set(calls.get() + 1); Ok(()) };
-        let changed = svc.update_injector_with_guard(&inject_choices(&[
-            (F::AutoCompactWindow, Some("400000")),
+        let changed = svc.update_injector(&inject_choices(&[
             (F::DisableArtifact, Some("1")),
             (F::DefaultMode, Some("default")),
             (F::DisableNonessentialTraffic, Some("1")),
-        ]), false, false, &mut guard).unwrap();
-        assert_eq!(changed.len(), 4);
-        assert_eq!(calls.get(), 2, "guard runs before planning and again before writing");
+        ]), false, false).unwrap();
+        assert_eq!(changed.len(), 3);
         let v = json_value(&env.settings);
-        assert_eq!(v["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "400000");
+        assert!(v["env"].get("CLAUDE_CODE_AUTO_COMPACT_WINDOW").is_none(), "the retired compact-window preset is never written");
         assert_eq!(v["env"]["CLAUDE_CODE_DISABLE_ARTIFACT"], "1");
         assert_eq!(v["permissions"]["defaultMode"], "default");
         assert_eq!(v["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1");
         assert_eq!(v["env"]["KEEP_ME"], "exact");
         assert_eq!(v["permissions"]["allow"][0], "Read");
         assert!(svc.inspect_injector().unwrap().meta.entries.iter().all(|e| e.original.is_none()));
-        assert_eq!(vault::Vault::new(env.vault.clone()).load().unwrap().injector.entries.len(), 4);
+        assert_eq!(vault::Vault::new(env.vault.clone()).load().unwrap().injector.entries.len(), 3);
         // Raw vault bytes are DPAPI ciphertext, never plaintext settings.
         let vault_bytes = fs::read(&env.vault).unwrap();
         assert!(!vault_bytes.windows(20).any(|w| w == b"CLAUDE_CODE_DISABLE_" || w == b"bypassPermissions"));
 
-        // Change two presets; the first captured originals stay untouched.
-        let mut guard = || -> Result<(), String> { calls.set(calls.get() + 1); Ok(()) };
-        let changed = svc.update_injector_with_guard(&inject_choices(&[
-            (F::AutoCompactWindow, Some("1000000")),
+        // Change one preset; the first captured originals stay untouched.
+        let changed = svc.update_injector(&inject_choices(&[
             (F::DisableArtifact, Some("1")),
             (F::DefaultMode, Some("plan")),
             (F::DisableNonessentialTraffic, Some("1")),
-        ]), false, false, &mut guard).unwrap();
-        assert_eq!(changed.len(), 2);
+        ]), false, false).unwrap();
+        assert_eq!(changed, vec![F::DefaultMode]);
         let meta = svc.inspect_injector().unwrap().meta;
-        assert_eq!(meta.owned(F::AutoCompactWindow).unwrap().written, "1000000");
-        assert!(meta.owned(F::AutoCompactWindow).unwrap().original.is_none());
+        assert_eq!(meta.entries.len(), 3);
+        assert!(meta.owned(F::AutoCompactWindow).is_none());
         assert_eq!(meta.owned(F::DefaultMode).unwrap().written, "plan");
-        assert_eq!(json_value(&env.settings)["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "1000000");
+        assert!(meta.owned(F::DefaultMode).unwrap().original.is_none());
+        assert!(json_value(&env.settings)["env"].get("CLAUDE_CODE_AUTO_COMPACT_WINDOW").is_none());
 
         // Restore all: original values were absent, so members are removed and the original
         // formatting/bytes of the pre-existing env and permissions objects return exactly.
-        let mut guard = || -> Result<(), String> { calls.set(calls.get() + 1); Ok(()) };
-        let restored = svc.update_injector_with_guard(&inject_choices(&[]), false, false, &mut guard).unwrap();
-        assert_eq!(restored.len(), 4);
+        let restored = svc.update_injector(&inject_choices(&[]), false, false).unwrap();
+        assert_eq!(restored.len(), 3);
         assert_eq!(fs::read(&env.settings).unwrap(), original);
         let insp = svc.inspect_injector().unwrap();
         assert!(insp.meta.entries.is_empty());
         assert!(!insp.meta.created_env && !insp.meta.created_permissions);
-        assert_eq!(calls.get(), 6);
     }
 
     #[test]
     fn injector_takes_over_existing_values_only_when_confirmed_and_prunes_only_owned_containers() {
         use crate::inject::InjectorField as F;
         let env = TempEnv::new("inject-takeover");
-        let original = br#"{"theme":"dark","env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"800000"}}"#;
+        let original = br#"{"theme":"dark","env":{"CLAUDE_CODE_DISABLE_ARTIFACT":"0","CLAUDE_CODE_AUTO_COMPACT_WINDOW":"800000"}}"#;
         fs::write(&env.settings, original).unwrap();
         let mut svc = env.service();
-        let mut ok = || -> Result<(), String> { Ok(()) };
+
+        // Retired preset: rejected even if explicitly requested; nothing is written.
+        let retired = svc.update_injector(&[
+            (F::AutoCompactWindow, Some("400000".into())),
+            (F::DisableArtifact, None),
+            (F::DefaultMode, None),
+            (F::DisableNonessentialTraffic, None),
+        ], true, true).unwrap_err();
+        assert!(retired.contains("不再由本工具注入"), "err={retired}");
+        assert_eq!(fs::read(&env.settings).unwrap(), original);
+        assert!(svc.inspect_injector().unwrap().meta.entries.is_empty());
 
         // Different existing value: invisible overwrite is forbidden.
-        let err = svc.update_injector_with_guard(&inject_choices(&[(F::AutoCompactWindow, Some("400000"))]), false, false, &mut ok).unwrap_err();
-        assert!(err.contains("接管") && err.contains("CLAUDE_CODE_AUTO_COMPACT_WINDOW"), "err={err}");
+        let err = svc.update_injector(&inject_choices(&[(F::DisableArtifact, Some("1"))]), false, false).unwrap_err();
+        assert!(err.contains("接管") && err.contains("CLAUDE_CODE_DISABLE_ARTIFACT"), "err={err}");
         assert_eq!(fs::read(&env.settings).unwrap(), original);
         assert!(svc.inspect_injector().unwrap().meta.entries.is_empty());
 
         // bypassPermissions requires its own explicit confirmation even when takeover is allowed.
-        let err = svc.update_injector_with_guard(&inject_choices(&[(F::DefaultMode, Some("bypassPermissions"))]), true, false, &mut ok).unwrap_err();
+        let err = svc.update_injector(&inject_choices(&[(F::DefaultMode, Some("bypassPermissions"))]), true, false).unwrap_err();
         assert!(err.contains("bypassPermissions"), "err={err}");
         assert_eq!(fs::read(&env.settings).unwrap(), original);
 
-        // Missing env is not created for fields left at "do not inject"; existing external
-        // auto-compact value is preserved. Missing permissions is created for defaultMode.
-        let changed = svc.update_injector_with_guard(&inject_choices(&[
-            (F::AutoCompactWindow, None),
+        // The leftover external compact-window value is neither managed nor touched. Missing
+        // permissions is created for defaultMode; the existing artifact value is taken over.
+        let changed = svc.update_injector(&inject_choices(&[
             (F::DisableArtifact, Some("1")),
             (F::DefaultMode, Some("bypassPermissions")),
-        ]), true, true, &mut ok).unwrap();
+        ]), true, true).unwrap();
         assert_eq!(changed.len(), 2);
         let v = json_value(&env.settings);
         assert_eq!(v["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "800000");
@@ -3269,12 +2425,14 @@ mod tests {
         let meta = svc.inspect_injector().unwrap().meta;
         assert!(!meta.created_env, "env already existed and stays");
         assert!(meta.created_permissions);
-        assert!(meta.owned(F::AutoCompactWindow).is_none(), "external value was never taken over");
+        assert!(meta.owned(F::AutoCompactWindow).is_none(), "the retired value was never managed");
         assert_eq!(meta.owned(F::DefaultMode).unwrap().original, None);
+        assert_eq!(meta.owned(F::DisableArtifact).unwrap().original.as_deref(), Some("0"));
         assert!(!svc.pending());
 
-        // Restoring removes only what we added; the external auto value stays untouched.
-        svc.update_injector_with_guard(&inject_choices(&[]), false, false, &mut ok).unwrap();
+        // Restoring puts the taken-over value back, removes only what we added, and the
+        // leftover external compact-window value stays untouched.
+        svc.update_injector(&inject_choices(&[]), false, false).unwrap();
         let expected: serde_json::Value = serde_json::from_slice(original).unwrap();
         assert_eq!(json_value(&env.settings), expected);
         assert!(svc.inspect_injector().unwrap().meta.entries.is_empty());
@@ -3287,10 +2445,9 @@ mod tests {
         let original = br#"{"env":{},"permissions":{"defaultMode":"manual","allow":["Read"]}}"#;
         fs::write(&env.settings, original).unwrap();
         let mut svc = env.service();
-        let mut ok = || -> Result<(), String> { Ok(()) };
         // Fresh UI sends None for every unowned field: an existing explicit defaultMode is
         // not silently adopted, removed, or reported as ours.
-        svc.update_injector_with_guard(&inject_choices(&[(F::DefaultMode, Some("dontAsk"))]), true, false, &mut ok).unwrap();
+        svc.update_injector(&inject_choices(&[(F::DefaultMode, Some("dontAsk"))]), true, false).unwrap();
         let v = json_value(&env.settings);
         assert_eq!(v["permissions"]["defaultMode"], "dontAsk");
         assert_eq!(v["permissions"]["allow"][0], "Read");
@@ -3298,7 +2455,7 @@ mod tests {
         assert_eq!(meta.owned(F::DefaultMode).unwrap().original.as_deref(), Some("manual"));
         assert!(meta.entries.iter().all(|e| e.field == F::DefaultMode));
         // A metadata-only restore path still works.
-        svc.update_injector_with_guard(&inject_choices(&[]), false, false, &mut ok).unwrap();
+        svc.update_injector(&inject_choices(&[]), false, false).unwrap();
         assert_eq!(json_value(&env.settings)["permissions"]["defaultMode"], "manual");
         assert!(svc.inspect_injector().unwrap().meta.entries.is_empty());
     }
@@ -3320,28 +2477,28 @@ mod tests {
 "#;
         fs::write(&env.settings, original).unwrap();
         let mut svc = env.service();
-        let calls = Cell::new(0u32);
-        let mut guard = || -> Result<(), String> { calls.set(calls.get() + 1); Ok(()) };
 
         // Choosing exactly one field whose current on-disk value already equals the preset
         // is an explicit adoption, not a no-op: it is recorded as managed and Apply is real.
-        let adopted = svc.update_injector_with_guard(&inject_choices(&[(F::DisableArtifact, Some("1"))]), false, false, &mut guard).unwrap();
+        let adopted = svc.update_injector(&inject_choices(&[(F::DisableArtifact, Some("1"))]), false, false).unwrap();
         assert!(adopted.is_empty(), "no byte change is needed for an equal value");
-        assert_eq!(calls.get(), 1, "the idle-session guard still gates recording ownership");
         assert_eq!(fs::read(&env.settings).unwrap(), original, "settings.json bytes are not rewritten");
         assert!(!svc.pending());
         let inspected = svc.inspect_injector().unwrap();
         assert_eq!(inspected.meta.entries.len(), 1, "only the explicitly selected field is taken over");
         let entry = inspected.meta.owned(F::DisableArtifact).unwrap();
         assert_eq!((entry.written.as_str(), entry.original.as_deref()), ("1", Some("1")));
-        assert!(inspected.meta.owned(F::AutoCompactWindow).is_none());
-        assert_eq!(inspected.value(F::AutoCompactWindow), &InjectorValue::Text("400000".into()));
+        assert_eq!(inspected.values.len(), F::ALL.len());
+        assert!(inspected.values.iter().all(|(field, _)| *field != F::AutoCompactWindow));
+        assert_eq!(inspected.value(F::AutoCompactWindow), &InjectorValue::Unsupported, "the retired key is not inspected or shown");
         assert_eq!(inspected.value(F::DefaultMode), &InjectorValue::Text("bypassPermissions".into()));
         assert_eq!(inspected.value(F::DisableNonessentialTraffic), &InjectorValue::Absent);
+        assert_eq!(inspected.value(F::HideAttribution), &InjectorValue::Absent);
+        assert_eq!(inspected.value(F::DisableAutoUpdater), &InjectorValue::Absent);
 
         // Restoring an adopted value has nothing to rewrite either. Ownership is released,
         // while every pre-existing value stays exactly where it was.
-        let restored = svc.update_injector_with_guard(&inject_choices(&[]), false, false, &mut guard).unwrap();
+        let restored = svc.update_injector(&inject_choices(&[]), false, false).unwrap();
         assert!(restored.is_empty());
         assert_eq!(fs::read(&env.settings).unwrap(), original);
         assert!(!svc.pending());
@@ -3349,18 +2506,18 @@ mod tests {
 
         // Taking over an already-present bypassPermissions still needs its explicit danger
         // confirmation. A refused attempt leaves both the file and ownership metadata alone.
-        let refused = svc.update_injector_with_guard(&inject_choices(&[(F::DefaultMode, Some("bypassPermissions"))]), false, false, &mut guard);
+        let refused = svc.update_injector(&inject_choices(&[(F::DefaultMode, Some("bypassPermissions"))]), false, false);
         assert!(refused.is_err());
         assert_eq!(fs::read(&env.settings).unwrap(), original);
         assert!(svc.inspect_injector().unwrap().meta.entries.is_empty());
-        let bypass = svc.update_injector_with_guard(&inject_choices(&[(F::DefaultMode, Some("bypassPermissions"))]), false, true, &mut guard).unwrap();
+        let bypass = svc.update_injector(&inject_choices(&[(F::DefaultMode, Some("bypassPermissions"))]), false, true).unwrap();
         assert!(bypass.is_empty());
         assert_eq!(fs::read(&env.settings).unwrap(), original);
         let inspected = svc.inspect_injector().unwrap();
         assert_eq!(inspected.meta.entries.len(), 1);
         let entry = inspected.meta.owned(F::DefaultMode).unwrap();
         assert_eq!((entry.written.as_str(), entry.original.as_deref()), ("bypassPermissions", Some("bypassPermissions")));
-        svc.update_injector_with_guard(&inject_choices(&[]), false, false, &mut guard).unwrap();
+        svc.update_injector(&inject_choices(&[]), false, false).unwrap();
         assert_eq!(fs::read(&env.settings).unwrap(), original);
         assert!(svc.inspect_injector().unwrap().meta.entries.is_empty());
     }
@@ -3371,11 +2528,10 @@ mod tests {
         let env = TempEnv::new("inject-conflict");
         env.write_settings(r#"{"theme":"dark"}"#);
         let mut svc = env.service();
-        let mut ok = || -> Result<(), String> { Ok(()) };
-        svc.update_injector_with_guard(&inject_choices(&[
+        svc.update_injector(&inject_choices(&[
             (F::DisableArtifact, Some("1")),
             (F::DisableNonessentialTraffic, Some("1")),
-        ]), false, false, &mut ok).unwrap();
+        ]), false, false).unwrap();
         let after_inject = fs::read(&env.settings).unwrap();
         let external = String::from_utf8(after_inject.clone()).unwrap().replace(
             "\"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\":\"1\"",
@@ -3383,12 +2539,12 @@ mod tests {
         );
         assert_ne!(external.as_bytes(), after_inject.as_slice());
         fs::write(&env.settings, &external).unwrap();
-        let err = svc.update_injector_with_guard(&inject_choices(&[]), false, false, &mut ok).unwrap_err();
+        let err = svc.update_injector(&inject_choices(&[]), false, false).unwrap_err();
         assert!(err.contains("已被其他程序修改"), "err={err}");
         assert_eq!(fs::read(&env.settings).unwrap(), external.as_bytes(), "not even the still-matching sibling is restored partially");
         assert_eq!(svc.inspect_injector().unwrap().meta.entries.len(), 2);
         // Updating the conflicting field is likewise blocked unless the user reconciles it.
-        let err = svc.update_injector_with_guard(&inject_choices(&[(F::DisableNonessentialTraffic, Some("1"))]), false, false, &mut ok).unwrap_err();
+        let err = svc.update_injector(&inject_choices(&[(F::DisableNonessentialTraffic, Some("1"))]), false, false).unwrap_err();
         assert!(err.contains("已被其他程序修改"), "err={err}");
         assert_eq!(fs::read(&env.settings).unwrap(), external.as_bytes());
         // A pending provider transaction also blocks the injector before any plan is made.
@@ -3398,11 +2554,10 @@ mod tests {
             created_at: crate::log::local_timestamp(), provider_id: 1, provider_name: "x".into(), model: "m".into(),
             changes: vec![FieldChange { env_key: BASE_URL_KEY.into(), before: None, after: Some("https://x.example".into()) }],
         }});
-        let err = blocked.update_injector_with_guard(&inject_choices(&[(F::DisableArtifact, Some("1"))]), false, false, &mut ok).unwrap_err();
+        let err = blocked.update_injector(&inject_choices(&[(F::DisableArtifact, Some("1"))]), false, false).unwrap_err();
         assert!(err.contains("pending") || err.contains("未完成"), "err={err}");
         assert_eq!(fs::read(&blocked.settings_path()).unwrap(), before);
     }
-
     #[test]
     fn injector_pending_recovery_installs_metadata_only_after_verified_after_state() {
         use crate::inject::{InjectorMeta, InjectorRecord, InjectorField as F};
@@ -3440,7 +2595,45 @@ mod tests {
     }
 
     #[test]
-    fn injector_mixed_pending_keeps_guard_closed_and_never_guesses_metadata() {
+    fn injector_pending_recovery_matches_object_and_updater_values_by_type() {
+        use crate::inject::{InjectorMeta, InjectorRecord, InjectorField as F, HIDDEN_ATTRIBUTION_JSON};
+        let env = TempEnv::new("inject-recovery-object");
+        let original = br#"{"theme":"dark"}"#;
+        fs::write(&env.settings, original).unwrap();
+        let _initial = env.service();
+        let selections = inject_choices(&[(F::HideAttribution, Some(HIDDEN_ATTRIBUTION_JSON)), (F::DisableAutoUpdater, Some("1"))]);
+        let plan = settings::plan_injector(&env.settings, &InjectorMeta::default(), &selections, false, false).unwrap();
+        let record = InjectorRecord { created_at: crate::log::local_timestamp(), changes: plan.changes.clone() };
+        let mut data = vault::Vault::new(env.vault.clone()).load().unwrap();
+        data.pending = Some(PendingOperation::InjectorApply { record: record.clone(), next_meta: plan.next_meta.clone() });
+        vault::Vault::new(env.vault.clone()).save(&data).unwrap();
+
+        // A third-party value for either managed field is Mixed: never guesses metadata.
+        for altered in [
+            br#"{"theme":"dark","env":{"DISABLE_AUTOUPDATER":"1"},"attribution":{"commit":"someone else"}}"#.as_slice(),
+            br#"{"theme":"dark","env":{"DISABLE_AUTOUPDATER":"0"},"attribution":{"commit":"","pr":"","sessionUrl":false}}"#,
+        ] {
+            fs::write(&env.settings, altered).unwrap();
+            let recovered = AppService::with_paths(env.settings.clone(), env.vault.clone()).unwrap();
+            assert!(recovered.pending() && recovered.injector_pending(), "mixed state stays pending");
+            assert!(recovered.inspect_injector().unwrap().meta.entries.is_empty());
+        }
+
+        // Reformatting the same semantic object still counts as After: recovery installs both
+        // ownership records without rewriting the file a second time.
+        let pretty_after = b"{\n  \"theme\": \"dark\",\n  \"env\": {\"DISABLE_AUTOUPDATER\": \"1\"},\n  \"attribution\": {\n    \"sessionUrl\": false,\n    \"pr\": \"\",\n    \"commit\": \"\"\n  }\n}\n";
+        fs::write(&env.settings, pretty_after).unwrap();
+        let recovered = AppService::with_paths(env.settings.clone(), env.vault.clone()).unwrap();
+        assert!(!recovered.pending());
+        let insp = recovered.inspect_injector().unwrap();
+        assert_eq!(insp.meta.entries.len(), 2);
+        assert!(insp.meta.owned(F::HideAttribution).is_some_and(|e| e.written == HIDDEN_ATTRIBUTION_JSON && e.original.is_none()));
+        assert!(insp.meta.owned(F::DisableAutoUpdater).is_some_and(|e| e.written == "1" && e.original.is_none()));
+        assert_eq!(fs::read(&env.settings).unwrap(), pretty_after);
+    }
+
+    #[test]
+    fn injector_mixed_pending_keeps_writes_closed_and_never_guesses_metadata() {
         use crate::inject::{InjectorMeta, InjectorRecord, InjectorField as F};
         let env = TempEnv::new("inject-recovery-mixed");
         fs::write(&env.settings, br#"{"theme":"dark"}"#).unwrap();
@@ -3460,9 +2653,225 @@ mod tests {
         assert!(recovered.inspect_injector().unwrap().meta.entries.is_empty(), "metadata never advanced");
         assert!(recovered.startup_notices().iter().any(|n| n.contains("无法确认")));
         let before = fs::read(&env.settings).unwrap();
-        let mut ok = || -> Result<(), String> { Ok(()) };
-        assert!(recovered.update_injector_with_guard(&inject_choices(&[]), false, false, &mut ok).is_err());
+        assert!(recovered.update_injector(&inject_choices(&[]), false, false).is_err());
         assert_eq!(fs::read(&env.settings).unwrap(), before);
+    }
+
+    #[test]
+    fn injector_restore_all_returns_retired_owned_compact_window_to_its_original() {
+        use crate::inject::{InjectorField as F, InjectorOwnership};
+        // Injected by an older version into an existing env: original was absent.
+        let env = TempEnv::new("inject-legacy-compact-absent");
+        let original = br#"{"env":{"KEEP_ME":"exact","CLAUDE_CODE_AUTO_COMPACT_WINDOW":"400000"}}"#;
+        fs::write(&env.settings, original).unwrap();
+        let mut svc = env.service();
+        svc.data.injector.entries.push(InjectorOwnership { field: F::AutoCompactWindow, written: "400000".into(), original: None });
+        Vault::new(env.vault.clone()).save(&svc.data).unwrap();
+        // Reopen: the legacy record still validates and loads, but the retired field is not shown.
+        let mut svc = env.service();
+        let insp = svc.inspect_injector().unwrap();
+        assert_eq!(insp.meta.owned(F::AutoCompactWindow).unwrap().written, "400000");
+        assert!(insp.values.iter().all(|(f, _)| *f != F::AutoCompactWindow));
+        // A targeted update does not touch the retired key or its ownership.
+        svc.update_injector(&inject_choices(&[(F::DisableArtifact, Some("1"))]), false, false).unwrap();
+        assert_eq!(json_value(&env.settings)["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "400000");
+        assert!(svc.inspect_injector().unwrap().meta.owned(F::AutoCompactWindow).is_some());
+        // Explicit restore-all deletes the legacy injection and releases its ownership.
+        let restored = svc.update_injector(&inject_choices(&[]), false, false).unwrap();
+        assert!(restored.contains(&F::AutoCompactWindow));
+        let after = json_value(&env.settings);
+        assert!(after["env"].get("CLAUDE_CODE_AUTO_COMPACT_WINDOW").is_none());
+        assert_eq!(after["env"]["KEEP_ME"], "exact");
+        assert!(after["env"].get("CLAUDE_CODE_DISABLE_ARTIFACT").is_none());
+        assert_eq!(fs::read(&env.settings).unwrap(), br#"{"env":{"KEEP_ME":"exact"}}"#.as_slice(), "other bytes return exactly");
+        assert!(svc.inspect_injector().unwrap().meta.entries.is_empty());
+
+        // The remembered original was present: restore-all puts that value back instead of deleting.
+        let env = TempEnv::new("inject-legacy-compact-original");
+        fs::write(&env.settings, br#"{"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"400000"}}"#).unwrap();
+        let mut svc = env.service();
+        svc.data.injector.entries.push(InjectorOwnership { field: F::AutoCompactWindow, written: "400000".into(), original: Some("200000".into()) });
+        Vault::new(env.vault.clone()).save(&svc.data).unwrap();
+        let mut svc = env.service();
+        svc.update_injector(&inject_choices(&[]), false, false).unwrap();
+        assert_eq!(json_value(&env.settings)["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "200000");
+        assert!(svc.inspect_injector().unwrap().meta.entries.is_empty());
+
+        // A live value that no longer matches the old record is a conflict: never clobbered.
+        let env = TempEnv::new("inject-legacy-compact-conflict");
+        fs::write(&env.settings, br#"{"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"600000"}}"#).unwrap();
+        let mut svc = env.service();
+        svc.data.injector.entries.push(InjectorOwnership { field: F::AutoCompactWindow, written: "400000".into(), original: None });
+        Vault::new(env.vault.clone()).save(&svc.data).unwrap();
+        let mut svc = env.service();
+        let err = svc.update_injector(&inject_choices(&[]), false, false).unwrap_err();
+        assert!(err.contains("已被其他程序修改"), "err={err}");
+        assert_eq!(json_value(&env.settings)["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "600000");
+        assert!(svc.inspect_injector().unwrap().meta.owned(F::AutoCompactWindow).is_some());
+    }
+
+    #[test]
+    fn injector_hides_attribution_and_disables_auto_updater_then_restores_exact_bytes() {
+        use crate::inject::{InjectorField as F, InjectorValue, HIDDEN_ATTRIBUTION_JSON};
+        let env = TempEnv::new("inject-attribution-updater");
+        let original = b"{\r\n  \"theme\": \"dark\",\r\n  \"env\": {\r\n    \"KEEP_ME\": \"exact\"\r\n  },\r\n  \"permissions\": {\"allow\": [\"Read\"]}\r\n}\r\n";
+        fs::write(&env.settings, original).unwrap();
+        let mut svc = env.service();
+        let changed = svc.update_injector(&inject_choices(&[
+            (F::HideAttribution, Some(HIDDEN_ATTRIBUTION_JSON)),
+            (F::DisableAutoUpdater, Some("1")),
+        ]), false, false).unwrap();
+        assert_eq!(changed, vec![F::HideAttribution, F::DisableAutoUpdater]);
+        let v = json_value(&env.settings);
+        assert_eq!(v["attribution"], serde_json::json!({"commit": "", "pr": "", "sessionUrl": false}));
+        assert_eq!(v["env"]["DISABLE_AUTOUPDATER"], "1");
+        assert_eq!(v["env"]["KEEP_ME"], "exact");
+        assert_eq!(v["permissions"]["allow"][0], "Read");
+        assert!(v["env"].get("CLAUDE_CODE_AUTO_COMPACT_WINDOW").is_none(), "new presets never revive the retired compact key");
+        let insp = svc.inspect_injector().unwrap();
+        assert_eq!(insp.value(F::HideAttribution), &InjectorValue::Object(HIDDEN_ATTRIBUTION_JSON.into()));
+        assert_eq!(insp.value(F::DisableAutoUpdater), &InjectorValue::Text("1".into()));
+        assert!(insp.meta.entries.iter().all(|e| e.original.is_none()));
+        assert!(insp.meta.entries.iter().any(|e| e.field == F::HideAttribution && e.written == HIDDEN_ATTRIBUTION_JSON));
+        assert!(!insp.meta.created_env && !insp.meta.created_permissions, "env and permissions already existed");
+        // Neither the display-name-like attribution contents nor the new env key may appear in
+        // the vault's DPAPI ciphertext. (Their field ids/written presets are encrypted too.)
+        let sealed = fs::read(&env.vault).unwrap();
+        for plain in [b"sessionUrl".as_slice(), b"DISABLE_AUTOUPDATER", HIDDEN_ATTRIBUTION_JSON.as_bytes()] {
+            assert!(!sealed.windows(plain.len()).any(|w| w == plain), "vault ciphertext leaked preset plaintext");
+        }
+
+        // Restoring removes the whole inserted attribution member and the env member. The
+        // original CRLF layout and all unrelated bytes come back exactly.
+        let restored = svc.update_injector(&inject_choices(&[]), false, false).unwrap();
+        assert_eq!(restored, vec![F::HideAttribution, F::DisableAutoUpdater]);
+        let after = json_value(&env.settings);
+        assert!(after.get("attribution").is_none());
+        assert!(after["env"].get("DISABLE_AUTOUPDATER").is_none());
+        assert_eq!(after["env"]["KEEP_ME"], "exact");
+        assert_eq!(fs::read(&env.settings).unwrap(), original);
+        let insp = svc.inspect_injector().unwrap();
+        assert!(insp.meta.entries.is_empty());
+        assert_eq!(insp.value(F::HideAttribution), &InjectorValue::Absent);
+        assert_eq!(insp.value(F::DisableAutoUpdater), &InjectorValue::Absent);
+    }
+
+    #[test]
+    fn injector_auto_updater_prunes_only_the_env_container_it_created() {
+        use crate::inject::InjectorField as F;
+        let env = TempEnv::new("inject-updater-created-env");
+        let original = br#"{"theme":"dark"}"#;
+        fs::write(&env.settings, original).unwrap();
+        let mut svc = env.service();
+        assert_eq!(svc.update_injector(&inject_choices(&[(F::DisableAutoUpdater, Some("1"))]), false, false).unwrap(), vec![F::DisableAutoUpdater]);
+        let v = json_value(&env.settings);
+        assert_eq!(v["env"]["DISABLE_AUTOUPDATER"], "1");
+        assert_eq!(v.as_object().unwrap().len(), 2, "only theme and the created env object exist");
+        let insp = svc.inspect_injector().unwrap();
+        assert!(insp.meta.created_env);
+        assert!(insp.meta.entries.iter().all(|e| e.field == F::DisableAutoUpdater));
+        svc.update_injector(&inject_choices(&[]), false, false).unwrap();
+        assert_eq!(fs::read(&env.settings).unwrap(), original, "the env object created for this preset is pruned with it");
+        assert!(!svc.inspect_injector().unwrap().meta.created_env);
+    }
+
+    #[test]
+    fn injector_attribution_adopts_semantically_equal_objects_without_rewriting() {
+        use crate::inject::{InjectorField as F, InjectorValue, HIDDEN_ATTRIBUTION_JSON};
+        let env = TempEnv::new("inject-attribution-adopt");
+        // Same object value, different member order and whitespace than the canonical preset.
+        let original = br#"{"attribution": { "sessionUrl": false, "pr": "", "commit": "" }, "env": {"KEEP": "yes"}}"#;
+        fs::write(&env.settings, original).unwrap();
+        let mut svc = env.service();
+        let adopted = svc.update_injector(&inject_choices(&[(F::HideAttribution, Some(HIDDEN_ATTRIBUTION_JSON))]), false, false).unwrap();
+        assert!(adopted.is_empty(), "semantically equal object needs no rewrite and no takeover confirmation");
+        assert_eq!(fs::read(&env.settings).unwrap(), original);
+        let insp = svc.inspect_injector().unwrap();
+        assert_eq!(insp.value(F::HideAttribution), &InjectorValue::Object(HIDDEN_ATTRIBUTION_JSON.into()));
+        let entry = insp.meta.owned(F::HideAttribution).unwrap();
+        assert_eq!(entry.written, HIDDEN_ATTRIBUTION_JSON);
+        assert_eq!(entry.original.as_deref(), Some(HIDDEN_ATTRIBUTION_JSON), "original is the canonical pre-injection value");
+        assert!(svc.update_injector(&inject_choices(&[]), false, false).unwrap().is_empty(), "original already equals live: release is metadata-only");
+        assert_eq!(fs::read(&env.settings).unwrap(), original);
+        assert!(svc.inspect_injector().unwrap().meta.entries.is_empty());
+    }
+
+    #[test]
+    fn injector_attribution_takeover_requires_confirmation_and_restores_the_original_object() {
+        use crate::inject::{InjectorField as F, InjectorValue, HIDDEN_ATTRIBUTION_JSON};
+        let env = TempEnv::new("inject-attribution-takeover");
+        let original = br#"{
+  "theme": "dark",
+  "attribution": {
+    "sessionUrl": true,
+    "pr": "https://example.invalid/pr/1",
+    "commit": "Co-Authored-By: Example <bot@example.invalid>",
+    "extra": {"b": 2, "a": 1}
+  },
+  "env": {"KEEP": "yes"}
+}
+"#;
+        fs::write(&env.settings, original).unwrap();
+        let original_value: serde_json::Value = serde_json::from_slice(original).unwrap();
+        let original_attribution = serde_json::to_string(&original_value["attribution"]).unwrap();
+        let mut svc = env.service();
+
+        // An existing different object is never overwritten silently.
+        let err = svc.update_injector(&inject_choices(&[(F::HideAttribution, Some(HIDDEN_ATTRIBUTION_JSON))]), false, false).unwrap_err();
+        assert!(err.contains("attribution") && err.contains("接管"), "err={err}");
+        assert_eq!(fs::read(&env.settings).unwrap(), original);
+        assert!(svc.inspect_injector().unwrap().meta.entries.is_empty());
+
+        // Confirmed takeover replaces the whole top-level attribution value, not a merge of
+        // its members; unrelated top-level settings and env stay exactly as they were.
+        let changed = svc.update_injector(&inject_choices(&[(F::HideAttribution, Some(HIDDEN_ATTRIBUTION_JSON))]), true, false).unwrap();
+        assert_eq!(changed, vec![F::HideAttribution]);
+        let taken_over_bytes = fs::read(&env.settings).unwrap();
+        let taken_over = json_value(&env.settings);
+        assert_eq!(taken_over["attribution"], serde_json::json!({"commit": "", "pr": "", "sessionUrl": false}));
+        assert!(taken_over["attribution"].get("extra").is_none(), "old custom attribution members are not left behind");
+        assert_eq!(taken_over["theme"], "dark");
+        assert_eq!(taken_over["env"]["KEEP"], "yes");
+        let insp = svc.inspect_injector().unwrap();
+        assert_eq!(insp.value(F::HideAttribution), &InjectorValue::Object(HIDDEN_ATTRIBUTION_JSON.into()));
+        let entry = insp.meta.owned(F::HideAttribution).unwrap();
+        assert_eq!(entry.written, HIDDEN_ATTRIBUTION_JSON);
+        assert_eq!(entry.original.as_deref(), Some(original_attribution.as_str()), "original remembers the complete old object semantically");
+
+        // A third-party edit of the managed object blocks every write, including unrelated fields.
+        let mut edited = taken_over.clone();
+        edited["attribution"]["sessionUrl"] = serde_json::json!(true);
+        fs::write(&env.settings, serde_json::to_vec_pretty(&edited).unwrap()).unwrap();
+        let edited_bytes = fs::read(&env.settings).unwrap();
+        let err = svc.update_injector(&inject_choices(&[(F::DisableAutoUpdater, Some("1"))]), false, false).unwrap_err();
+        assert!(err.contains("attribution") && err.contains("已被其他程序修改"), "err={err}");
+        assert_eq!(fs::read(&env.settings).unwrap(), edited_bytes, "whole transaction refused, nothing written");
+        assert!(svc.inspect_injector().unwrap().meta.owned(F::HideAttribution).is_some());
+        assert!(json_value(&env.settings)["env"].get("DISABLE_AUTOUPDATER").is_none());
+
+        // Once the managed value is back to what we wrote, restore returns the old object value.
+        fs::write(&env.settings, &taken_over_bytes).unwrap();
+        svc.update_injector(&inject_choices(&[]), false, false).unwrap();
+        assert_eq!(json_value(&env.settings), original_value, "original attribution value restored; no owned members remain");
+        assert!(svc.inspect_injector().unwrap().meta.entries.is_empty());
+    }
+
+    #[test]
+    fn injector_attribution_never_overwrites_a_non_object_value() {
+        use crate::inject::{InjectorField as F, InjectorValue, HIDDEN_ATTRIBUTION_JSON};
+        for literal in [br#"{"attribution":null,"env":{}}"#.as_slice(), br#"{"attribution":"none","env":{}}"#, br#"{"attribution":[],"env":{}}"#] {
+            let env = TempEnv::new("inject-attribution-unsupported");
+            fs::write(&env.settings, literal).unwrap();
+            let mut svc = env.service();
+            let insp = svc.inspect_injector().unwrap();
+            assert_eq!(insp.value(F::HideAttribution), &InjectorValue::Unsupported);
+            for allow_takeover in [false, true] {
+                let err = svc.update_injector(&inject_choices(&[(F::HideAttribution, Some(HIDDEN_ATTRIBUTION_JSON))]), allow_takeover, false).unwrap_err();
+                assert!(err.contains("attribution") && err.contains("不是JSON 对象"), "err={err}");
+                assert_eq!(fs::read(&env.settings).unwrap(), literal);
+                assert!(svc.inspect_injector().unwrap().meta.entries.is_empty());
+            }
+        }
     }
 
     fn env_map(path: &std::path::Path) -> serde_json::Map<String, serde_json::Value> {
@@ -3475,39 +2884,67 @@ mod tests {
         let env = TempEnv::new("ctx-apply-undo");
         env.write_settings(r#"{"env": {}}"#);
         let mut svc = env.service();
+        let second = "claude-test-second-model";
         let mut windows = std::collections::BTreeMap::new();
-        windows.insert(NEW_MODEL.to_string(), 1_000_000u64);
-        windows.insert("claude-test-second-model".to_string(), 200_000);
+        windows.insert(NEW_MODEL.into(), 1_000_000u64);
+        windows.insert(second.into(), 200_000);
         let id = svc.save_provider_with_context(
             None,
-            draft("测试供应商", "https://api.example.com", AuthMode::Bearer, TEST_KEY, &[NEW_MODEL, "claude-test-second-model"]),
+            draft("测试供应商", "https://api.example.com", AuthMode::Bearer, TEST_KEY, &[NEW_MODEL, second]),
             Some(windows.clone()),
         ).unwrap();
         assert_eq!(svc.providers().iter().find(|p| p.id == id).unwrap().model_context_windows, windows);
         // A plain service save (CLI-style edit) preserves metadata for models still listed.
-        svc.save_provider(Some(id), draft("测试供应商", "https://api.example.com", AuthMode::Bearer, TEST_KEY, &[NEW_MODEL])).unwrap();
-        assert_eq!(svc.providers().iter().find(|p| p.id == id).unwrap().model_context_windows.get(NEW_MODEL), Some(&1_000_000));
-        assert!(!svc.providers().iter().find(|p| p.id == id).unwrap().model_context_windows.contains_key("claude-test-second-model"));
+        svc.save_provider(Some(id), draft("测试供应商", "https://api.example.com", AuthMode::Bearer, TEST_KEY, &[NEW_MODEL, second])).unwrap();
+        assert_eq!(svc.providers().iter().find(|p| p.id == id).unwrap().model_context_windows, windows);
 
-        let mut guard = || -> Result<(), String> { Ok(()) };
-        let outcome = svc.apply_with_guard(id, NEW_MODEL, &mut guard).unwrap();
+        // Verified 1M window: every model slot gets the `[1m]` marker, no numeric context key.
+        let declared = format!("{NEW_MODEL}[1m]");
+        let outcome = svc.apply(id, NEW_MODEL).unwrap();
         let record = outcome.record.expect("apply record");
         let record_changes = change_map(&record);
-        let max = record_changes.get(MAX_CONTEXT_TOKENS_KEY).expect("MAX context field recorded");
-        assert_eq!(max.before, None);
-        assert_eq!(max.after.as_deref(), Some("1000000"));
-        assert_eq!(env_map(&env.settings).get(MAX_CONTEXT_TOKENS_KEY).and_then(|v| v.as_str()), Some("1000000"));
+        let primary = record_changes.get(PRIMARY_MODEL_KEY).expect("primary model recorded");
+        assert_eq!(primary.after.as_deref(), Some(declared.as_str()));
+        assert!(!record_changes.contains_key(MAX_CONTEXT_TOKENS_KEY), "1M is declared by the marker, not the numeric key");
+        for slot in &OPTIONAL_MODEL_SLOTS[..PROACTIVE_MODEL_SLOT_COUNT] {
+            assert_eq!(env_map(&env.settings).get(*slot).and_then(|v| v.as_str()), Some(declared.as_str()), "slot {slot}");
+        }
+        assert!(!env_map(&env.settings).contains_key(MAX_CONTEXT_TOKENS_KEY));
+        // Re-applying is a no-op; the suffixed ID still identifies the active provider.
+        let again = svc.apply(id, NEW_MODEL).unwrap();
+        assert!(again.already_active && again.record.is_none());
+        let visible = visible_providers(svc.providers());
+        assert_eq!(current_provider_id(&svc.inspect_claude(), &visible, svc.last_record().map(|r| r.provider_id)), Some(id));
 
         // Reopening from the encrypted vault keeps verified metadata alongside the provider.
         let reloaded = AppService::with_paths(env.settings.clone(), env.vault.clone()).unwrap();
         assert_eq!(reloaded.providers().iter().find(|p| p.id == id).unwrap().model_context_windows.get(NEW_MODEL), Some(&1_000_000));
         drop(reloaded);
 
-        let undone = svc.undo_last_with_guard(&mut guard).unwrap();
-        assert!(undone.changes.iter().any(|c| c.env_key == MAX_CONTEXT_TOKENS_KEY && c.after.as_deref() == Some("1000000")), "undo returns the forward record and accepts the new key");
-        assert!(!env_map(&env.settings).contains_key(MAX_CONTEXT_TOKENS_KEY), "undo removes the tool-added variable it created");
-    }
+        // A verified window below 1M still uses the numeric key (Claude Code would otherwise
+        // assume 1M for an unknown ID) and no suffix.
+        let sub = svc.apply(id, second).unwrap();
+        let sub_record = sub.record.expect("sub-1m record");
+        let sub_changes = change_map(&sub_record);
+        assert_eq!(sub_changes[PRIMARY_MODEL_KEY].after.as_deref(), Some(second));
+        assert_eq!(sub_changes[MAX_CONTEXT_TOKENS_KEY].after.as_deref(), Some("200000"));
+        assert_eq!(env_map(&env.settings).get(MAX_CONTEXT_TOKENS_KEY).and_then(|v| v.as_str()), Some("200000"));
+        assert_eq!(env_map(&env.settings).get(PRIMARY_MODEL_KEY).and_then(|v| v.as_str()), Some(second));
+        svc.undo_last().unwrap();
+        assert_eq!(env_map(&env.settings).get(MAX_CONTEXT_TOKENS_KEY), None);
+        assert_eq!(env_map(&env.settings).get(PRIMARY_MODEL_KEY).and_then(|v| v.as_str()), Some(declared.as_str()), "undo returns to the 1M model state");
 
+        let undone = svc.undo_last().unwrap();
+        assert!(undone.changes.iter().any(|c| c.env_key == PRIMARY_MODEL_KEY && c.after.as_deref() == Some(declared.as_str())), "undo returns the forward record");
+        assert!(env_map(&env.settings).is_empty(), "undo removes every key introduced by the first switch");
+        assert!(svc.last_record().is_none());
+
+        // Dropping a model from the provider drops metadata that no longer applies to it.
+        svc.save_provider(Some(id), draft("测试供应商", "https://api.example.com", AuthMode::Bearer, TEST_KEY, &[NEW_MODEL])).unwrap();
+        let kept = svc.providers().iter().find(|p| p.id == id).unwrap().model_context_windows.clone();
+        assert_eq!(kept.get(NEW_MODEL), Some(&1_000_000));
+        assert!(!kept.contains_key(second));
+    }
     #[test]
     fn owned_context_value_is_cleared_when_next_model_has_no_metadata_but_manual_value_is_preserved() {
         // Path 1: settings still equal the value recorded by the last apply -> owned, safe to clear
@@ -3519,10 +2956,9 @@ mod tests {
         windows.insert(NEW_MODEL.to_string(), 262_144u64);
         let a = svc.save_provider_with_context(None, draft("A", "https://a.example.com", AuthMode::Bearer, TEST_KEY, &[NEW_MODEL]), Some(windows)).unwrap();
         let b = svc.save_provider_with_context(None, draft("B", "https://b.example.com", AuthMode::Bearer, TEST_KEY_2, &["custom-unknown-model"]), None).unwrap();
-        let mut guard = || -> Result<(), String> { Ok(()) };
-        svc.apply_with_guard(a, NEW_MODEL, &mut guard).unwrap();
+        svc.apply(a, NEW_MODEL).unwrap();
         assert_eq!(env_map(&env.settings).get(MAX_CONTEXT_TOKENS_KEY).and_then(|v| v.as_str()), Some("262144"));
-        let switched = svc.apply_with_guard(b, "custom-unknown-model", &mut guard).unwrap();
+        let switched = svc.apply(b, "custom-unknown-model").unwrap();
         let record = switched.record.expect("switch record");
         let record_changes = change_map(&record);
         let max = record_changes.get(MAX_CONTEXT_TOKENS_KEY).expect("owned removal recorded for undo");
@@ -3539,11 +2975,11 @@ mod tests {
         windows.insert(NEW_MODEL.to_string(), 262_144u64);
         let a = manual.save_provider_with_context(None, draft("A", "https://a.example.com", AuthMode::Bearer, TEST_KEY, &[NEW_MODEL]), Some(windows)).unwrap();
         let b = manual.save_provider_with_context(None, draft("B", "https://b.example.com", AuthMode::Bearer, TEST_KEY_2, &["custom-unknown-model"]), None).unwrap();
-        manual.apply_with_guard(a, NEW_MODEL, &mut guard).unwrap();
+        manual.apply(a, NEW_MODEL).unwrap();
         let mut document: serde_json::Value = serde_json::from_slice(&fs::read(&manual_env.settings).unwrap()).unwrap();
         document["env"][MAX_CONTEXT_TOKENS_KEY] = serde_json::Value::String("999999".into());
         fs::write(&manual_env.settings, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
-        let switched = manual.apply_with_guard(b, "custom-unknown-model", &mut guard).unwrap();
+        let switched = manual.apply(b, "custom-unknown-model").unwrap();
         assert!(!change_map(&switched.record.expect("switch record")).contains_key(MAX_CONTEXT_TOKENS_KEY));
         assert_eq!(env_map(&manual_env.settings).get(MAX_CONTEXT_TOKENS_KEY).and_then(|v| v.as_str()), Some("999999"));
         assert!(String::from_utf8_lossy(&fs::read(&manual_env.settings).unwrap()).contains("999999"));

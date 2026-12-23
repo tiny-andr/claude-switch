@@ -33,33 +33,42 @@ pub const MAX_OUTPUT_LIMIT_TOKENS: u64 = 100_000_000;
 pub const CLAUDE_UNKNOWN_MODEL_MAX_OUTPUT_TOKENS: u64 = 128_000;
 pub const MAX_HISTORY: usize = 20;
 pub const DATA_VERSION: u32 = 1;
-/// Grace period for empty-string env tombstones written while Claude Code is running.
-pub const TOMBSTONE_TTL_MS: u64 = 10_000;
-
-/// Env keys whose deletion is first written as `""` so a running Claude Code process replaces
-/// its hot-merged value, then physically removed after the grace period if still `""`.
-pub const HOT_UNSET_ENV_KEYS: [&str; 12] = [
-    BASE_URL_KEY,
-    AUTH_TOKEN_KEY,
-    API_KEY_KEY,
-    PRIMARY_MODEL_KEY,
-    "ANTHROPIC_DEFAULT_OPUS_MODEL",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-    "CLAUDE_CODE_SUBAGENT_MODEL",
-    "ANTHROPIC_DEFAULT_FABLE_MODEL",
-    "ANTHROPIC_SMALL_FAST_MODEL",
-    MAX_CONTEXT_TOKENS_KEY,
-    MAX_OUTPUT_TOKENS_KEY,
-];
-
-pub fn is_hot_unset_key(key: &str) -> bool {
-    HOT_UNSET_ENV_KEYS.contains(&key)
-}
 
 /// Context-window values come from remote model catalogs. Only accept plausible whole token counts.
 pub fn valid_context_window(value: u64) -> bool {
     (MIN_CONTEXT_WINDOW_TOKENS..=MAX_CONTEXT_WINDOW_TOKENS).contains(&value)
+}
+
+/// At or above this window, Claude Code assumes 1M context only when the model ID carries the
+/// `[1m]` suffix; without it, a non-`claude-` ID defaults to 200K.
+pub const ONE_MILLION_CONTEXT_TOKENS: u64 = 1_000_000;
+
+/// The model ID actually written to Claude env. A verified window of 1M or more appends the
+/// lowercase `[1m]` marker Claude Code reads (an existing marker is never doubled). This is what
+/// makes Claude Code give the session the full 1M window instead of its 200K default.
+pub fn claude_env_model_id(model: &str, context_window: Option<u64>) -> String {
+    let model = model.trim();
+    if context_window.is_some_and(|tokens| tokens >= ONE_MILLION_CONTEXT_TOKENS)
+        && !model.to_ascii_lowercase().ends_with("[1m]")
+    {
+        format!("{model}[1m]")
+    } else {
+        model.to_string()
+    }
+}
+
+/// Whether a detected model ID is `base` or `base[1m]`, ignoring the marker. Used so an applied
+/// `[1m]` ID still matches the provider's stored base model when detecting the current config.
+pub fn same_model_ignoring_context_marker(detected: &str, candidate: &str) -> bool {
+    let strip = |value: &str| {
+        let value = value.trim();
+        value
+            .get(..value.len().saturating_sub(4))
+            .filter(|_| value.to_ascii_lowercase().ends_with("[1m]"))
+            .unwrap_or(value)
+            .to_string()
+    };
+    strip(detected) == strip(candidate)
 }
 
 /// A verified maximum-output value captured from a vendor catalog or bundled snapshot.
@@ -496,10 +505,10 @@ impl fmt::Debug for SwitchRecord {
 pub enum PendingOperation {
     Apply { record: SwitchRecord },
     Undo { record: SwitchRecord },
-    /// A guarded write made by the settings injector. `next_meta` is installed only after
+    /// A tracked write made by the settings injector. `next_meta` is installed only after
     /// recovery confirms the file reached the After state. Provider history is untouched.
     InjectorApply { record: crate::inject::InjectorRecord, next_meta: crate::inject::InjectorMeta },
-    /// A guarded restore/update that returns one or more managed fields toward their captured
+    /// A tracked restore/update that returns one or more managed fields toward their captured
     /// originals (or removes them when originally absent).
     InjectorRestore { record: crate::inject::InjectorRecord, next_meta: crate::inject::InjectorMeta },
 }
@@ -511,14 +520,6 @@ impl PendingOperation {
             Self::InjectorApply { .. } | Self::InjectorRestore { .. } => None,
         }
     }
-}
-
-/// A hot-unset deletion waiting to be swept after Claude Code has observed the empty value.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Tombstone {
-    pub env_key: String,
-    /// Unix epoch milliseconds after which the empty placeholder may be removed.
-    pub expires_at_ms: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -536,10 +537,6 @@ pub struct AppData {
     /// write. Defaulted so provider vaults created by older versions load unchanged.
     #[serde(default)]
     pub injector: crate::inject::InjectorMeta,
-    /// Empty-string placeholders awaiting a conditional cleanup. Persisted before the grace
-    /// wait so a crash or timeout can resume instead of leaving a permanent `""` env value.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tombstones: Vec<Tombstone>,
 }
 
 impl Default for AppData {
@@ -551,7 +548,6 @@ impl Default for AppData {
             history: Vec::new(),
             pending: None,
             injector: crate::inject::InjectorMeta::default(),
-            tombstones: Vec::new(),
         }
     }
 }
@@ -710,15 +706,6 @@ impl AppData {
             validate_output_tokens(&provider.models, &provider.model_output_tokens).map_err(|e| {
                 format!("本地数据损坏：{e}")
             })?;
-        }
-        if self.tombstones.len() > HOT_UNSET_ENV_KEYS.len() {
-            return Err("本地数据损坏：墓碑记录过多".to_string());
-        }
-        let mut tombstoned = HashSet::new();
-        for tombstone in &self.tombstones {
-            if !is_hot_unset_key(&tombstone.env_key) || !tombstoned.insert(&tombstone.env_key) {
-                return Err("本地数据损坏：墓碑字段无效或重复".to_string());
-            }
         }
         for record in &self.history {
             validate_record(record)?;
@@ -1058,5 +1045,35 @@ mod tests {
             .unwrap()
             .models_url = Some("https://api.minimax.cn/v1/models/".into());
         assert!(tampered.validate_integrity().is_err());
+    }
+
+    #[test]
+    fn one_million_windows_declare_the_marker_and_never_double_it() {
+        assert_eq!(claude_env_model_id("glm-5", None), "glm-5");
+        assert_eq!(claude_env_model_id("glm-5", Some(200_000)), "glm-5");
+        assert_eq!(claude_env_model_id("glm-5", Some(999_999)), "glm-5");
+        assert_eq!(claude_env_model_id("glm-5", Some(1_000_000)), "glm-5[1m]");
+        assert_eq!(claude_env_model_id("glm-5", Some(2_000_000)), "glm-5[1m]");
+        assert_eq!(claude_env_model_id(" glm-5 ", Some(1_048_576)), "glm-5[1m]");
+        // Already-marked IDs are left as-is in any letter case.
+        for marked in ["glm-5[1m]", "glm-5[1M]", "vendor/model-x[1m]"] {
+            assert_eq!(claude_env_model_id(marked, Some(1_000_000)), marked);
+            assert_eq!(claude_env_model_id(marked, None), marked);
+        }
+        // Native claude-* IDs are declared the same way; the marker is what Claude Code reads.
+        assert_eq!(claude_env_model_id("claude-sonnet-5-5", Some(1_000_000)), "claude-sonnet-5-5[1m]");
+    }
+
+    #[test]
+    fn context_marker_is_ignored_when_matching_the_active_model() {
+        assert!(same_model_ignoring_context_marker("glm-5[1m]", "glm-5"));
+        assert!(same_model_ignoring_context_marker("glm-5", "glm-5[1m]"));
+        assert!(same_model_ignoring_context_marker("glm-5[1M]", " glm-5[1m] "));
+        assert!(same_model_ignoring_context_marker("glm-5", "glm-5"));
+        assert!(same_model_ignoring_context_marker("中文模型[1m]", "中文模型[1M]"));
+        assert!(!same_model_ignoring_context_marker("glm-5-air", "glm-5"));
+        assert!(!same_model_ignoring_context_marker("glm-5[1m]", "glm-5-air"));
+        assert!(!same_model_ignoring_context_marker("glm-5[1m]x", "glm-5"), "only an exact trailing marker is stripped");
+        assert!(!same_model_ignoring_context_marker("glm-5[2m]", "glm-5"));
     }
 }
