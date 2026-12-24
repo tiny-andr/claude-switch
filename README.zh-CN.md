@@ -34,6 +34,8 @@
 
 Windows 安装包：下载 Release 里的 `ClaudeSwitch-v*-win-x64.exe`（标准 Inno Setup 安装器），双击按向导为当前用户安装，不需要管理员权限。默认装到 `%LOCALAPPDATA%\Programs\ClaudeSwitch`，包含唯一的 `ClaudeSwitch.exe`（同一程序既是图形界面也是命令行入口）、英文 `README.md` 和卸载程序；创建开始菜单快捷方式，桌面快捷方式可选，并在 Windows「已安装的应用」登记名称、版本和卸载入口。安装后可直接启动；没有后台服务，窗口关闭后会留在托盘，需要退出时用托盘图标右键菜单里的「退出」，卸载时也会先请运行中的程序优雅退出。覆盖安装会原地升级并保留 `%LOCALAPPDATA%\ClaudeSwitch` 下的供应商库、界面偏好、代理和更新缓存；卸载默认保留这些用户数据，只移除程序、快捷方式和本工具自己的登录自启登记。不再提供单独的 CLI 可执行文件；从旧版覆盖安装时会删除安装目录里遗留的独立 CLI 副本。不需要另装 Visual C++ 运行库：Windows 的 exe 静态链接 C 运行库（`.cargo/config.toml`）。
 
+Linux x64 命令行版：从 Release 下载 `ClaudeSwitch-v<ver>-linux-x64`，执行 `chmod +x ClaudeSwitch-v<ver>-linux-x64` 后运行。它是静态链接的纯 CLI 可执行文件；无参数运行时打印 CLI 帮助。
+
 从源码构建（Rust 1.85+，edition 2024）：
 
 ```bash

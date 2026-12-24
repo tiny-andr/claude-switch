@@ -34,6 +34,8 @@ Provider switching expects Claude Code (`claude`). On Windows, **Tools** can ins
 
 Windows installer: download `ClaudeSwitch-v*-win-x64.exe` from Releases and follow the standard Inno Setup wizard to install for the current user; no administrator rights are required. It installs to `%LOCALAPPDATA%\Programs\ClaudeSwitch` by default with the single `ClaudeSwitch.exe` (both the GUI and the CLI), the English `README.md` and an uninstaller, creates a Start Menu shortcut and an optional desktop shortcut, and registers the app and its version under Windows Installed apps. You can start it right after setup. No background service is installed; closing the window leaves the app in the tray, and to quit right-click the tray icon and choose **Exit**. Installing over an existing version upgrades in place and keeps the provider vault, interface preferences, proxy settings and update cache in `%LOCALAPPDATA%\ClaudeSwitch`. Uninstalling keeps that user data by default and removes only the program files, shortcuts and the app's own sign-in launch registration; a running tray copy is asked to exit cleanly first. There is no separate CLI executable any more; installing over an older build removes the retired side-by-side CLI copy from the install directory. The Windows executable links the C runtime statically (`.cargo/config.toml`), so no separate Visual C++ Redistributable is needed.
 
+Linux x64 CLI: download `ClaudeSwitch-v<ver>-linux-x64` from Releases, run `chmod +x ClaudeSwitch-v<ver>-linux-x64`, and execute it. It is a statically linked CLI-only executable; with no arguments it prints the CLI help.
+
 Build from source (Rust 1.85+, edition 2024):
 
 ```bash
