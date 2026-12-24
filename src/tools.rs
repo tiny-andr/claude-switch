@@ -1094,10 +1094,14 @@ fn run_official_installer() -> Result<(), InstallError> {
 /// 仅当没有健康安装且不存在“别家来源但已损坏”的安装时调用官方安装器。
 /// 原生文件存在但无法运行时允许重跑官方安装器修复（也用于中断后的恢复）。
 pub fn install_latest_claude() -> Result<InstallOutcome, InstallError> {
-    if !cfg!(windows) {
-        return Err(InstallError::new(InstallErrorKind::UnsupportedPlatform));
+    #[cfg(windows)]
+    {
+        install_latest_claude_with(&mut || inspect_claude(), &mut |dir| ensure_user_path_includes(dir))
     }
-    install_latest_claude_with(&mut || inspect_claude(), &mut |dir| ensure_user_path_includes(dir))
+    #[cfg(not(windows))]
+    {
+        Err(InstallError::new(InstallErrorKind::UnsupportedPlatform))
+    }
 }
 
 /// 安装流程的可注入版本；`rescan` 同时承担安装前检测和安装后复核，`ensure_path`
@@ -1105,6 +1109,7 @@ pub fn install_latest_claude() -> Result<InstallOutcome, InstallError> {
 ///
 /// 健康安装已存在时不运行安装器。唯一的附带动作是：若它是官方原生版却不在 PATH，
 /// 补登记一次；初次安装后 PATH 登记失败时，重试也走这条路径而不是误报为 no-op。
+#[cfg(any(windows, test))]
 fn install_latest_claude_with(
     rescan: &mut dyn FnMut() -> ClaudeStatus,
     ensure_path: &mut dyn FnMut(&Path) -> Result<bool, ()>,
