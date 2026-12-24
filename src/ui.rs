@@ -2940,11 +2940,16 @@ impl UiState {
             let owned_written = row.owned.as_ref().map(|o| o.written.as_str());
             match row.staged.as_deref() {
                 Some("bypassPermissions") => {
-                    // An unowned value, even if it already equals bypassPermissions, is only
-                    // being adopted now: still require the explicit high-risk confirmation.
-                    let already_managed_same = owned_written == Some("bypassPermissions");
-                    if !already_managed_same {
-                        allow_bypass = true;
+                    // The GUI applies bypassPermissions directly, like every other preset; the
+                    // explicit CLI flag still gates the shared backend transaction. A different
+                    // unowned value on disk is still a takeover and keeps its confirmation.
+                    allow_bypass = true;
+                    if owned_written.is_none() {
+                        if let Some(existing) = row.observed.stored_text() {
+                            if existing != "bypassPermissions" {
+                                allow_takeover = true;
+                            }
+                        }
                     }
                 }
                 Some(target) => {
@@ -2959,25 +2964,18 @@ impl UiState {
                 None => {}
             }
         }
-        if allow_bypass || allow_takeover {
-            let mut parts: Vec<String> = Vec::new();
-            if allow_bypass {
-                parts.push(t("inject.warn.bypass").to_string());
-            }
-            if allow_takeover {
-                parts.push(t("inject.warn.takeover").to_string());
-            }
+        if allow_takeover {
             let vm_modal = ModalVm {
                 icon: Icon::Alert,
                 danger: true,
                 title: t("inject.confirm.title").to_string(),
-                message: parts.join("\n\n"),
+                message: t("inject.warn.takeover").to_string(),
                 buttons: vec![
                     ModalButtonVm { label: t("btn.cancel").to_string(), icon: None, style: ButtonStyle::Ghost, focused: true },
                     ModalButtonVm {
                         label: t("inject.confirm.button").to_string(),
-                        icon: if allow_bypass { Some(Icon::Alert) } else { Some(Icon::Check) },
-                        style: if allow_bypass { ButtonStyle::Danger } else { ButtonStyle::Primary },
+                        icon: Some(Icon::Check),
+                        style: ButtonStyle::Primary,
                         focused: false,
                     },
                 ],
@@ -2995,7 +2993,7 @@ impl UiState {
             self.invalidate();
             return;
         }
-        self.execute_injector_update(false, false);
+        self.execute_injector_update(false, allow_bypass);
     }
 
     fn on_inject_restore_all_clicked(&mut self) {
@@ -5239,13 +5237,6 @@ impl UiState {
             view_overlay::paint_toast(c, &t.vm, tr, close, self.toast_hover_close);
         }
 
-        // Generic confirmation/error modal (existing workflow).
-        if let Some(m) = self.modal.as_ref() {
-            let g = modal_layout(w, h, &m.vm);
-            view_overlay::paint_modal_dim(c, w, h);
-            view_overlay::paint_modal(c, &m.vm, &g, m.hover, m.pressed);
-        }
-
         // Settings is a centred modal over the main page; it replaces the retired toolbar.
         if self.settings_open {
             let vm = self.make_settings_vm();
@@ -5262,6 +5253,14 @@ impl UiState {
                 let rg = settings_reader_layout(w, h, reader);
                 view_tools::paint_reader(c, &vm, reader, &rg, w, h);
             }
+        }
+
+        // Generic confirmation/error modal, painted above Settings/Tools so its buttons remain
+        // visible and clickable while the injector (or any other tool) is open.
+        if let Some(m) = self.modal.as_ref() {
+            let g = modal_layout(w, h, &m.vm);
+            view_overlay::paint_modal_dim(c, w, h);
+            view_overlay::paint_modal(c, &m.vm, &g, m.hover, m.pressed);
         }
 
         // Connection-test result (raw upstream HTTP response). Topmost modal.
@@ -5927,6 +5926,14 @@ impl UiState {
             if self.hover != next { self.hover = next; self.invalidate(); }
             return;
         }
+        if self.modal.is_some() {
+            // The modal is painted above Tools/Settings; pointer hover belongs to its buttons.
+            let hov = self.modal_button_at(x, y);
+            let changed = self.modal.as_ref().map_or(false, |m| m.hover != hov);
+            if let Some(m) = self.modal.as_mut() { m.hover = hov; }
+            if changed { self.invalidate(); }
+            return;
+        }
         if self.tools_open {
             // Route through hit_at: when the read-only reader is topmost it owns the hit map
             // (its X and Copy all buttons), never the installer/injector underneath.
@@ -5963,13 +5970,6 @@ impl UiState {
             } else if pointer_changed {
                 self.invalidate_hover_move(old);
             }
-            return;
-        }
-        if self.modal.is_some() {
-            let hov = self.modal_button_at(x, y);
-            let changed = self.modal.as_ref().map_or(false, |m| m.hover != hov);
-            if let Some(m) = self.modal.as_mut() { m.hover = hov; }
-            if changed { self.invalidate(); }
             return;
         }
         if let Some((ax, ay)) = self.ctx_menu {
@@ -6037,6 +6037,21 @@ impl UiState {
             self.pressed = hit.then_some(Hit::TestResultButton);
             self.hover = hit.then_some(Hit::TestResultButton);
             if hit { unsafe { SetCapture(self.hwnd); } }
+            self.invalidate();
+            return;
+        }
+        if self.modal.is_some() {
+            // The modal sits above Tools/Settings; route presses to its buttons first.
+            let idx = self.modal_button_at(x, y);
+            if let Some(m) = self.modal.as_mut() {
+                m.pressed = idx;
+                m.hover = idx;
+            }
+            if idx.is_some() {
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            }
             self.invalidate();
             return;
         }
@@ -6210,20 +6225,6 @@ impl UiState {
             self.hover = Some(h);
             unsafe {
                 SetCapture(self.hwnd);
-            }
-            self.invalidate();
-            return;
-        }
-        if self.modal.is_some() {
-            let idx = self.modal_button_at(x, y);
-            if let Some(m) = self.modal.as_mut() {
-                m.pressed = idx;
-                m.hover = idx;
-            }
-            if idx.is_some() {
-                unsafe {
-                    SetCapture(self.hwnd);
-                }
             }
             self.invalidate();
             return;
@@ -8172,6 +8173,10 @@ impl UiState {
             if self.check.is_some() { self.on_cancel_check_clicked(); } else { self.close_test_result(); }
             return true;
         }
+        if self.modal.is_some() {
+            self.close_modal();
+            return true;
+        }
         if self.settings_open { self.close_settings(); return true; }
         if self.tools_open {
             if self.tools_install.is_none() {
@@ -8181,10 +8186,6 @@ impl UiState {
         }
         if self.tpl_menu_open {
             self.close_template_menu();
-            return true;
-        }
-        if self.modal.is_some() {
-            self.close_modal();
             return true;
         }
         if self.toast.is_some() {
@@ -8600,6 +8601,21 @@ impl UiState {
             }
             return true;
         }
+        // Confirmation dialogs can sit above the Tools overlay; they own keys until dismissed.
+        if self.modal.is_some() {
+            match vk {
+                VK_ESCAPE => self.close_modal(),
+                VK_TAB => self.cycle_modal_focus(if shift { -1 } else { 1 }),
+                VK_LEFT | VK_UP => self.cycle_modal_focus(-1),
+                VK_RIGHT | VK_DOWN => self.cycle_modal_focus(1),
+                VK_RETURN | VK_SPACE => {
+                    let i = self.modal.as_ref().map(|m| m.focus).unwrap_or(0);
+                    self.activate_modal(i);
+                }
+                _ => {}
+            }
+            return true;
+        }
         // The read-only reader is topmost. When its native EDIT has focus, let the EDIT handle
         // arrows, Home/End/PgUp/PgDn, Ctrl+A and Ctrl+C (selection copy); intercept only Esc.
         if self.tools_reader.is_some() {
@@ -8631,21 +8647,6 @@ impl UiState {
                         }
                     }).unwrap_or(0.0);
                     self.scroll_reader(delta);
-                }
-                _ => {}
-            }
-            return true;
-        }
-        // Confirmation dialogs can sit above the Tools overlay; they own keys until dismissed.
-        if self.modal.is_some() {
-            match vk {
-                VK_ESCAPE => self.close_modal(),
-                VK_TAB => self.cycle_modal_focus(if shift { -1 } else { 1 }),
-                VK_LEFT | VK_UP => self.cycle_modal_focus(-1),
-                VK_RIGHT | VK_DOWN => self.cycle_modal_focus(1),
-                VK_RETURN | VK_SPACE => {
-                    let i = self.modal.as_ref().map(|m| m.focus).unwrap_or(0);
-                    self.activate_modal(i);
                 }
                 _ => {}
             }
@@ -12798,16 +12799,19 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         // Nothing has touched settings.json yet.
         assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), r#"{"env":{}}"#);
 
-        // Apply with bypass staged opens a high-risk confirmation, defaulting focus to Cancel.
+        // Apply with bypass staged writes directly like every other preset: no confirmation
+        // modal, even though the backend still requires the explicit allow_bypass flag.
         st.perform_click(Hit::ToolsInjectApply);
-        let m = st.modal.as_ref().expect("bypass confirmation");
-        assert_eq!(m.action, ModalAction::InjectorConfirm { allow_takeover: false, allow_bypass: true });
-        assert_eq!(m.focus, 0);
-        assert!(m.vm.danger && m.vm.title == t("inject.confirm.title"));
-        st.activate_modal(0);
-        assert!(st.modal.is_none());
-        assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), r#"{"env":{}}"#, "cancel never writes");
-        assert_eq!(st.tools_inject_staged[1].as_deref(), Some("bypassPermissions"), "cancel keeps the staged choice for review");
+        assert!(st.modal.is_none(), "bypassPermissions applies without a confirmation modal");
+        let bypass_raw = std::fs::read_to_string(dir.join("settings.json")).unwrap();
+        let written: serde_json::Value = serde_json::from_str(&bypass_raw).unwrap();
+        assert_eq!(written["permissions"]["defaultMode"], "bypassPermissions");
+        let vm = st.make_tools_vm();
+        let inj = vm.injector.as_ref().unwrap();
+        assert!(inj.has_owned && !inj.dirty);
+        assert_eq!(inj.rows[1].owned.as_ref().map(|o| o.written.as_str()), Some("bypassPermissions"));
+        assert_eq!(st.tools_inject_staged[1].as_deref(), Some("bypassPermissions"));
+        assert_eq!(st.tools_inject_notice, Some(tf("inject.notice.applied", &[("count", "1")])));
 
         // Choosing safe canonical "default" removes the bypass warning; it is still opt-in.
         st.perform_click(Hit::ToolsInjectOpen(1));
@@ -12831,7 +12835,7 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         st.perform_click(Hit::ToolsInjectApply);
         assert_eq!(st.modal.as_ref().unwrap().action, ModalAction::InjectorConfirm { allow_takeover: true, allow_bypass: false });
         st.activate_modal(0);
-        assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), r#"{"env":{}}"#);
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), bypass_raw, "cancel preserves the previous direct bypass write");
 
         // Dropdown dismissal/Escape never changes or applies a staged value.
         st.perform_click(Hit::ToolsInjectOpen(0));
@@ -12842,6 +12846,76 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         st.perform_click(Hit::ToolsItem(0));
         assert_eq!(st.tools_selected, 0);
         assert!(st.tools_inject_open.is_none() && st.tools_inject_error.is_none() && st.tools_inject_notice.is_none());
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn injector_modal_paints_and_routes_input_above_the_tools_panel() {
+        let (mut st, dir) = settings_test_state(1.0);
+        st.settings_open = false;
+        st.tools_open = true;
+        st.tools_status = Some(tools_test_status(vec![], None));
+        let vm = ModalVm {
+            icon: Icon::Alert,
+            danger: true,
+            title: t("inject.confirm.title").to_string(),
+            message: t("inject.warn.takeover").to_string(),
+            buttons: vec![
+                ModalButtonVm { label: t("btn.cancel").to_string(), icon: None, style: ButtonStyle::Ghost, focused: true },
+                ModalButtonVm { label: t("inject.confirm.button").to_string(), icon: Some(Icon::Check), style: ButtonStyle::Primary, focused: false },
+            ],
+        };
+        let make_modal = || ModalState {
+            vm: vm.clone(),
+            action: ModalAction::Error,
+            focus: 0,
+            hover: None,
+            pressed: None,
+        };
+        st.modal = Some(make_modal());
+        let (cw, ch) = (1252usize, 920usize);
+        let render = |st: &mut UiState| -> Vec<u32> {
+            let mut c = Canvas::new(cw as i32, ch as i32, st.scale);
+            st.render_frame(&mut c);
+            unsafe { windows_sys::Win32::Graphics::Gdi::GdiFlush(); }
+            c.pixels().to_vec()
+        };
+        // Compare the modal panel pixels with the modal painted over the page alone. The panel
+        // is opaque, so only paint order can make the Tools panel leak through it.
+        let over_tools = render(&mut st);
+        st.tools_open = false;
+        let modal_only = render(&mut st);
+        let g = modal_layout(cw as f32, ch as f32, &vm);
+        let p = g.panel;
+        let mut diff = None;
+        // Inset past the 24 px rounded corners and 1 px border so only opaque modal pixels
+        // inside the panel are compared; the area outside the panel intentionally differs.
+        for y in (p.y.ceil() as usize + 26)..(p.bottom().floor() as usize - 26) {
+            for x in (p.x.ceil() as usize + 26)..(p.right().floor() as usize - 26) {
+                let i = y * cw + x;
+                if over_tools[i] != modal_only[i] {
+                    diff = Some((x, y, over_tools[i], modal_only[i]));
+                    break;
+                }
+            }
+            if diff.is_some() { break; }
+        }
+        assert_eq!(diff, None, "the modal panel must paint above the Tools panel");
+
+        // Pointer and keyboard routing still belong to the modal while Tools stays open.
+        st.tools_open = true;
+        let b = g.button_rects[1];
+        st.on_mouse_move(b.cx(), b.cy());
+        assert_eq!(st.modal.as_ref().unwrap().hover, Some(1));
+        st.on_lbutton_down(b.cx(), b.cy());
+        assert_eq!(st.modal.as_ref().unwrap().pressed, Some(1));
+        st.on_lbutton_up(b.cx(), b.cy());
+        assert!(st.modal.is_none(), "modal button clicks win over the Tools panel");
+        assert!(st.tools_open);
+        st.modal = Some(make_modal());
+        assert!(st.handle_pre_key(VK_ESCAPE, false));
+        assert!(st.modal.is_none() && st.tools_open, "Esc dismisses the modal before closing Tools");
         drop(st);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -12878,7 +12952,7 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
     }
 
     #[test]
-    fn injector_controller_enables_apply_for_one_existing_value_and_keeps_bypass_guarded() {
+    fn injector_controller_enables_apply_for_one_existing_value_and_applies_bypass_directly() {
         use claude_switch::inject::InjectorField as F;
         let (mut st, dir) = settings_test_state(1.0);
         st.settings_open = false;
@@ -12927,8 +13001,8 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), original);
         assert!(st.service.inspect_injector().unwrap().meta.entries.is_empty());
 
-        // Explicitly choosing the already-present bypassPermissions is also a valid single
-        // selection, but adopting it still opens the separate high-risk confirmation.
+        // Explicitly choosing the already-present bypassPermissions is also valid and is
+        // adopted directly without a confirmation modal; the live file bytes stay untouched.
         let bypass = 1 + F::DefaultMode.allowed().iter().position(|v| *v == "bypassPermissions").unwrap();
         st.perform_click(Hit::ToolsInjectOpen(1));
         st.perform_click(Hit::ToolsInjectOption(1, bypass));
@@ -12938,12 +13012,13 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
         assert_eq!(inj.message, t("inject.warn.bypass"));
         assert_eq!(inj.message_tone, Tone::Error);
         st.perform_click(Hit::ToolsInjectApply);
-        let m = st.modal.as_ref().expect("existing bypassPermissions still needs explicit confirmation");
-        assert_eq!(m.action, ModalAction::InjectorConfirm { allow_takeover: false, allow_bypass: true });
-        st.activate_modal(0);
-        assert!(st.modal.is_none());
+        assert!(st.modal.is_none(), "existing bypassPermissions adopts without a confirmation modal");
         assert_eq!(std::fs::read_to_string(dir.join("settings.json")).unwrap(), original);
-        assert!(st.service.inspect_injector().unwrap().meta.entries.is_empty(), "cancel records no ownership");
+        let inspection = st.service.inspect_injector().unwrap();
+        let bypass_owned = inspection.meta.owned(F::DefaultMode).expect("bypass adoption records ownership");
+        assert_eq!(bypass_owned.written, "bypassPermissions");
+        assert_eq!(bypass_owned.original.as_deref(), Some("bypassPermissions"));
+        assert_eq!(st.tools_inject_notice, Some(t("inject.notice.adopted").to_string()));
 
         // Removing bypass from the staged set leaves only the one safe adoption staged; its
         // Apply stays enabled and requires no confirmation modal.
