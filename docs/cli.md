@@ -1,4 +1,4 @@
-# ClaudeSwitch CLI（v1.2.2）
+# ClaudeSwitch CLI（v1.2.3）
 
 同一个 `ClaudeSwitch` 可执行文件既是 Windows 图形界面，也是给 agent / 脚本用的无窗口命令行入口；不再单独构建或发布独立的 CLI 可执行文件。GUI 与 CLI 共用供应商库、Claude 配置、写前日志、崩溃恢复和撤销历史。CLI 可自行新增/编辑/删除供应商、在线拉取模型列表并检测 Key，也可选择已保存的供应商与模型应用/撤销，并在 Windows 与 Linux 上导出/导入供应商。Windows 上还可用 `tools status` / `tools install` 检测或安装官方原生 Claude Code（与 GUI 工具面板共用后端）。`injector status` / `injector apply` / `injector restore` 在 Windows 与 Linux 上都可用，和 GUI 的 Claude 配置注入器共用同一套封闭预设、加密归属记录、写前日志与恢复规则。
 

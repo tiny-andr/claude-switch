@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "claude-switch"
-version = "1.2.2"
+version = "1.2.3"
 dependencies = [
  "base64",
  "flate2",
