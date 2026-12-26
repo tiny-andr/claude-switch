@@ -454,23 +454,23 @@ fn reader_view_bg() -> u32 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DefaultAutostart {
-    AlreadyHandled,
-    Preserve,
-    Enable,
+enum StartupRegistrationAction {
+    AlreadySettled,
+    KeepRegistryState,
     RetryLater,
 }
 
-/// Pure one-time default decision. Registry state wins over the new default: an explicit
-/// Task Manager/settings disable is never overridden, and unavailable registry is retried.
-fn default_autostart_action(applied: bool, status: Option<&autostart::StartupStatus>) -> DefaultAutostart {
+/// Pure startup reconciliation decision. Autostart is opt-in: a fresh setup without a Run
+/// entry is left off, so only the installer's autostart task or an explicit Settings toggle
+/// writes one. An existing registration, a deliberate Windows disable record, or an entry
+/// written by the installer is kept as-is and only its path is calibrated by the caller.
+fn startup_registration_action(applied: bool, status: Option<&autostart::StartupStatus>) -> StartupRegistrationAction {
     if applied {
-        return DefaultAutostart::AlreadyHandled;
+        return StartupRegistrationAction::AlreadySettled;
     }
     match status {
-        None => DefaultAutostart::RetryLater,
-        Some(s) if s.enabled || s.disabled_by_user || s.approval_present => DefaultAutostart::Preserve,
-        Some(_) => DefaultAutostart::Enable,
+        None => StartupRegistrationAction::RetryLater,
+        Some(_) => StartupRegistrationAction::KeepRegistryState,
     }
 }
 
@@ -5358,28 +5358,24 @@ impl UiState {
         self.repaint_after_toggle_changed(ToggleKind::Tray);
     }
 
-    /// Startup: keep a registered path pointed at this exe. On the first launch after this
-    /// preference exists, enable autostart by default unless Windows already records an
-    /// explicit user disable. The marker only records that the one-time default was handled;
-    /// the live on/off state is always read back from the registry.
+    /// Startup: keep a registered path pointed at this exe. Autostart is opt-in: never create
+    /// a Run entry here. The installer task or the Settings toggle is the only writer that
+    /// turns it on, while an existing Run entry (including one written by the installer), an
+    /// enabled state, or a Windows Task Manager disable record is preserved untouched. The
+    /// live on/off state is always read back from the registry; the legacy prefs marker only
+    /// records that startup reconciliation has settled and never mirrors registry state.
     fn init_autostart(&mut self) {
         let _ = autostart::sync_current_exe();
         let status = autostart::status();
-        match default_autostart_action(self.autostart_default_applied, status.as_ref().ok()) {
-            DefaultAutostart::AlreadyHandled => {}
-            DefaultAutostart::Preserve => {
+        match startup_registration_action(self.autostart_default_applied, status.as_ref().ok()) {
+            StartupRegistrationAction::AlreadySettled => {}
+            StartupRegistrationAction::KeepRegistryState => {
                 self.autostart_default_applied = true;
                 self.persist_prefs();
             }
-            DefaultAutostart::Enable => {
-                if autostart::enable_current().is_ok() {
-                    self.autostart_default_applied = true;
-                    self.persist_prefs();
-                }
-            }
-            DefaultAutostart::RetryLater => {}
+            StartupRegistrationAction::RetryLater => {}
         }
-        self.autostart_on = autostart::status().map(|s| s.enabled).unwrap_or(false);
+        self.autostart_on = status.map(|s| s.enabled).unwrap_or(false);
     }
 
     /// 从注册表重新读取「系统登录时是否会启动」，返回是否与当前绘制状态不同。
@@ -11516,15 +11512,17 @@ mod tests {
         }
     }
     #[test]
-    fn default_autostart_action_enables_once_but_respects_windows_disabled_state() {
+    fn startup_registration_action_never_enables_autostart_but_preserves_existing_state() {
         let st = |registered, enabled, disabled_by_user, approval_present| autostart::StartupStatus { registered, enabled, disabled_by_user, approval_present, command: None };
-        assert_eq!(default_autostart_action(true, Some(&st(false, false, false, false))), DefaultAutostart::AlreadyHandled);
-        assert_eq!(default_autostart_action(false, None), DefaultAutostart::RetryLater);
-        assert_eq!(default_autostart_action(false, Some(&st(false, false, false, false))), DefaultAutostart::Enable);
-        assert_eq!(default_autostart_action(false, Some(&st(true, true, false, false))), DefaultAutostart::Preserve);
+        assert_eq!(startup_registration_action(true, Some(&st(false, false, false, false))), StartupRegistrationAction::AlreadySettled);
+        assert_eq!(startup_registration_action(false, None), StartupRegistrationAction::RetryLater);
+        // Fresh install with no Run entry: settle the marker without writing autostart.
+        assert_eq!(startup_registration_action(false, Some(&st(false, false, false, false))), StartupRegistrationAction::KeepRegistryState);
+        // Existing opt-in (Settings toggle or the installer's autostart task).
+        assert_eq!(startup_registration_action(false, Some(&st(true, true, false, false))), StartupRegistrationAction::KeepRegistryState);
         // Task Manager / Startup settings may keep the Run value but mark StartupApproved disabled.
-        assert_eq!(default_autostart_action(false, Some(&st(true, false, true, true))), DefaultAutostart::Preserve);
-        assert_eq!(default_autostart_action(false, Some(&st(false, false, true, true))), DefaultAutostart::Preserve, "explicit OS approval must never be overridden");
+        assert_eq!(startup_registration_action(false, Some(&st(true, false, true, true))), StartupRegistrationAction::KeepRegistryState);
+        assert_eq!(startup_registration_action(false, Some(&st(false, false, true, true))), StartupRegistrationAction::KeepRegistryState, "explicit OS approval must never be overridden");
     }
 
     #[test]
@@ -11727,7 +11725,8 @@ mod tests {
         assert!(!should_start_in_tray(true, true, false), "autostart off greys out and disables hidden sign-in startup");
         assert!(!should_start_in_tray(true, false, true), "unchecked tray option shows the window at sign-in");
         assert!(!should_start_in_tray(true, false, false));
-        // Both switches are on by default for a fresh installation.
+        // The subordinate tray option and key masking stay on by default; autostart is opt-in
+        // and only affects hiding when the registry confirms an enabled Run entry.
         let prefs = i18n::UiPrefs::default();
         assert!(prefs.minimize_to_tray && prefs.mask_keys);
         assert!(should_start_in_tray(true, prefs.minimize_to_tray, true));
@@ -14190,10 +14189,10 @@ fn pointer_focused_toggle_keeps_track_size_and_keyboard_focus_reveals_ring() {
                 notes: "Faster provider switching\nSecond note line".to_string(),
                 asset: claude_switch::upgrade::Asset {
                     platform: claude_switch::upgrade::PLATFORM.to_string(),
-                    name: format!("ClaudeSwitch-v{version}-win-x64.exe"),
+                    name: claude_switch::upgrade::installer_file_name(version),
                     size: 2_500_000,
                     sha256: "a".repeat(64),
-                    url: format!("https://github.com/tiny-andr/claude-switch/releases/download/v{version}/ClaudeSwitch-v{version}-win-x64.exe"),
+                    url: claude_switch::upgrade::release_asset_url(version),
                 },
             }),
             current_version: env!("CARGO_PKG_VERSION"),

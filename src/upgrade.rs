@@ -3,8 +3,9 @@
 //! copy and starts the new version.
 //!
 //! The manifest is fetched from GitHub's fixed `releases/latest/download/latest.json` URL (an
-//! ordinary file download, not the rate-limited REST API). Only HTTPS endpoints are accepted;
-//! loopback HTTP is allowed for tests. No credentials are ever attached. Installer bytes are
+//! ordinary file download, not the rate-limited REST API). Production accepts only HTTPS
+//! endpoints, including every redirect and asset URL; HTTP for loopback is compiled into
+//! unit tests only. No credentials are ever attached. Installer bytes are
 //! streamed to disk with a bounded buffer and are never executed until both the declared size
 //! and SHA-256 match. The installer itself is the same per-user EXE published with each
 //! release; there is no separate portable update payload or replacement helper mode.
@@ -15,12 +16,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::model::is_local_or_private_host;
 use crate::proxy::{self, ProxyConfig, ProxyRoute};
 
-pub const MANIFEST_URL: &str =
-    "https://github.com/tiny-andr/claude-switch/releases/latest/download/latest.json";
-pub const PLATFORM: &str = "windows-x64";
+// Release identity comes from the repository's single machine-readable source
+// (`release-identity.json`) via build.rs, shared with installer/build.ps1 and the Inno script.
+pub const PRODUCT_NAME: &str = env!("CLAUDE_SWITCH_PRODUCT_NAME");
+pub const PUBLISHER: &str = env!("CLAUDE_SWITCH_PUBLISHER");
+pub const PROJECT_URL: &str = env!("CLAUDE_SWITCH_PROJECT_URL");
+pub const EXECUTABLE_NAME: &str = env!("CLAUDE_SWITCH_EXECUTABLE_NAME");
+pub const WINDOWS_PLATFORM_TAG: &str = env!("CLAUDE_SWITCH_WINDOWS_PLATFORM");
+pub const WINDOWS_ARCH_TAG: &str = env!("CLAUDE_SWITCH_WINDOWS_ARCH");
+pub const MANIFEST_URL: &str = concat!(env!("CLAUDE_SWITCH_PROJECT_URL"), "/releases/latest/download/latest.json");
+/// Platform identifier stored in the update manifest (the filename uses the `win-x64` tags).
+pub const PLATFORM: &str = env!("CLAUDE_SWITCH_MANIFEST_PLATFORM");
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 pub const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_NOTES_BYTES: usize = 16 * 1024;
@@ -29,8 +37,20 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const READ_CHUNK: usize = 64 * 1024;
 
+/// Canonical Windows installer artifact name:
+/// `<product_name>-v<major>.<minor>.<patch>-<platform>-<arch>.exe`.
+/// The leading `v` is filename syntax only; version metadata stays numeric without it.
+pub fn installer_file_name(version: &str) -> String {
+    format!("{PRODUCT_NAME}-v{version}-{WINDOWS_PLATFORM_TAG}-{WINDOWS_ARCH_TAG}.exe")
+}
+
+/// Expected GitHub release download URL for the canonical installer of `version`.
+pub fn release_asset_url(version: &str) -> String {
+    format!("{PROJECT_URL}/releases/download/v{version}/{}", installer_file_name(version))
+}
+
 fn user_agent() -> String {
-    format!("ClaudeSwitch/{} upgrade", env!("CARGO_PKG_VERSION"))
+    format!("{PRODUCT_NAME}/{} upgrade", env!("CARGO_PKG_VERSION"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,10 +131,15 @@ pub fn check_with_proxy(config: &ProxyConfig, cancel: &AtomicBool, timeout: Dura
     check_at_with_proxy(MANIFEST_URL, config, cancel, timeout)
 }
 
+/// Check an explicit endpoint. Production code only accepts HTTPS URLs here.
 pub fn check_at_with_proxy(endpoint: &str, config: &ProxyConfig, cancel: &AtomicBool, timeout: Duration) -> CheckResult {
+    check_at_with_url_policy(endpoint, config, cancel, timeout, UrlPolicy::HttpsOnly)
+}
+
+fn check_at_with_url_policy(endpoint: &str, config: &ProxyConfig, cancel: &AtomicBool, timeout: Duration, policy: UrlPolicy) -> CheckResult {
     let started = Instant::now();
     if cancel.load(Ordering::SeqCst) { return failure(UpgradeStatus::Cancelled, started); }
-    if validate_url(endpoint, false).is_none() { return failure(UpgradeStatus::InvalidInput, started); }
+    if validate_url_with_policy(endpoint, false, policy).is_none() { return failure(UpgradeStatus::InvalidInput, started); }
     let route = match ProxyRoute::from_config(config) {
         Ok(route) => route,
         Err(_) => return failure(UpgradeStatus::ProxyInvalid, started),
@@ -123,14 +148,21 @@ pub fn check_at_with_proxy(endpoint: &str, config: &ProxyConfig, cancel: &Atomic
         Ok(builder) => builder.build(),
         Err(()) => return failure(UpgradeStatus::Network, started),
     };
-    let body = match fetch_small(&agent, endpoint, Some(&route), MAX_MANIFEST_BYTES, cancel, started, timeout) {
+    let body = match fetch_small(&agent, endpoint, Some(&route), MAX_MANIFEST_BYTES, cancel, started, timeout, policy) {
         Ok(body) => body,
         Err(err) => return failure(map_fetch_error(err), started),
     };
-    match evaluate_manifest(env!("CARGO_PKG_VERSION"), &body) {
+    match evaluate_manifest_with_url_policy(env!("CARGO_PKG_VERSION"), &body, policy) {
         Ok(status) => CheckResult { status, current_version: env!("CARGO_PKG_VERSION"), elapsed_ms: elapsed_ms(started) },
         Err(reason) => failure(UpgradeStatus::InvalidManifest(reason), started),
     }
+}
+
+/// Loopback HTTP is available only to this crate's unit tests; release builds contain
+/// `UrlPolicy::HttpsOnly` and no way to construct this policy.
+#[cfg(test)]
+fn check_loopback_at_for_tests(endpoint: &str, config: &ProxyConfig, cancel: &AtomicBool, timeout: Duration) -> CheckResult {
+    check_at_with_url_policy(endpoint, config, cancel, timeout, UrlPolicy::LoopbackHttpForTests)
 }
 
 fn map_fetch_error(err: FetchError) -> UpgradeStatus {
@@ -144,18 +176,61 @@ fn map_fetch_error(err: FetchError) -> UpgradeStatus {
     }
 }
 
+/// Production URL policy: absolute HTTPS only. HTTP for loopback is compiled into unit tests
+/// only so the real application and integration-linked library cannot be pointed at insecure
+/// or private-network mirrors through a manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UrlPolicy {
+    HttpsOnly,
+    #[cfg(test)]
+    LoopbackHttpForTests,
+}
+
+impl UrlPolicy {
+    #[cfg(test)]
+    fn allows_loopback_http(self) -> bool {
+        self == Self::LoopbackHttpForTests
+    }
+
+    #[cfg(not(test))]
+    fn allows_loopback_http(self) -> bool {
+        let _ = self;
+        false
+    }
+}
+
+/// Release versions are exactly three canonical ASCII numeric components, with no `v` prefix,
+/// whitespace, prerelease or build suffix. This is stricter than the general SemVer comparator
+/// used elsewhere; a manifest cannot smuggle a prerelease tag into installer selection.
+pub fn valid_numeric_release(version: &str) -> bool {
+    let mut parts = version.split('.');
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && (part == "0" || !part.starts_with('0'))
+            && part.parse::<u64>().is_ok()
+    };
+    parts.next().is_some_and(valid_part)
+        && parts.next().is_some_and(valid_part)
+        && parts.next().is_some_and(valid_part)
+        && parts.next().is_none()
+}
+
 /// Parse and validate a manifest body against the current version. The `windows-x64` asset
 /// must be the release's Windows installer EXE. Portable ZIPs are intentionally refused so
 /// an old manifest can never start the removed helper-based update path.
 pub fn evaluate_manifest(current: &str, body: &[u8]) -> Result<UpgradeStatus, &'static str> {
+    evaluate_manifest_with_url_policy(current, body, UrlPolicy::HttpsOnly)
+}
+
+fn evaluate_manifest_with_url_policy(current: &str, body: &[u8], policy: UrlPolicy) -> Result<UpgradeStatus, &'static str> {
     let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| "json")?;
     let object = value.as_object().ok_or("shape")?;
     if object.get("schema").and_then(|v| v.as_u64()) != Some(1) {
         return Err("schema");
     }
-    let raw_version = object.get("version").and_then(|v| v.as_str()).ok_or("version")?.trim();
-    let version = raw_version.strip_prefix('v').unwrap_or(raw_version);
-    if version.is_empty() || version.len() > 128 || !version.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+')) {
+    let version = object.get("version").and_then(|v| v.as_str()).ok_or("version")?;
+    if version.len() > 128 || !valid_numeric_release(version) {
         return Err("version");
     }
     let notes = object.get("notes").and_then(|v| v.as_str()).ok_or("notes")?;
@@ -167,13 +242,22 @@ pub fn evaluate_manifest(current: &str, body: &[u8]) -> Result<UpgradeStatus, &'
     if ordering != std::cmp::Ordering::Greater {
         return Ok(UpgradeStatus::UpToDate { latest: version.to_string() });
     }
-    let Some(raw) = assets.iter().filter_map(|v| v.as_object()).find(|a| a.get("platform").and_then(|v| v.as_str()) == Some(PLATFORM)) else {
+    let mut matching = assets.iter().filter(|value| {
+        value.as_object().and_then(|asset| asset.get("platform")).and_then(|v| v.as_str()) == Some(PLATFORM)
+    });
+    let Some(first) = matching.next() else {
+        return Ok(UpgradeStatus::NotInstallable { latest: version.to_string(), reason: "missing_platform" });
+    };
+    if matching.next().is_some() {
+        return Ok(UpgradeStatus::NotInstallable { latest: version.to_string(), reason: "ambiguous_platform" });
+    }
+    let Some(raw) = first.as_object() else {
         return Ok(UpgradeStatus::NotInstallable { latest: version.to_string(), reason: "missing_platform" });
     };
     let Some(name) = raw.get("name").and_then(|v| v.as_str()) else {
         return Ok(UpgradeStatus::NotInstallable { latest: version.to_string(), reason: "missing_name" });
     };
-    if !valid_asset_name(name) {
+    if !valid_asset_name(version, name) {
         return Ok(UpgradeStatus::NotInstallable { latest: version.to_string(), reason: "invalid_name" });
     }
     let Some(size) = raw.get("size").and_then(|v| v.as_u64()) else {
@@ -191,7 +275,7 @@ pub fn evaluate_manifest(current: &str, body: &[u8]) -> Result<UpgradeStatus, &'
     let Some(url) = raw.get("url").and_then(|v| v.as_str()) else {
         return Ok(UpgradeStatus::NotInstallable { latest: version.to_string(), reason: "missing_url" });
     };
-    let Some(url) = validate_url(url, false) else {
+    let Some(url) = validate_url_with_policy(url, false, policy) else {
         return Ok(UpgradeStatus::NotInstallable { latest: version.to_string(), reason: "invalid_url" });
     };
     Ok(UpgradeStatus::Available(ReleaseInfo {
@@ -201,62 +285,74 @@ pub fn evaluate_manifest(current: &str, body: &[u8]) -> Result<UpgradeStatus, &'
     }))
 }
 
-/// Only a plain installer file name ending in `.exe` is accepted. It is later joined below
-/// our own staging directory; separators and other path syntax are refused up front.
-fn valid_asset_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 200
-        && name.ends_with(".exe")
-        && !name.contains(['/', '\\', ':'])
-        && name != "."
-        && name != ".."
-        && !name.chars().any(|c| c.is_control() || c.is_whitespace())
+/// The Windows asset must be exactly this release's canonical installer file name derived from
+/// the shared release identity and the manifest's numeric version. This rejects path syntax,
+/// whitespace and legacy or merely similar names such as `ClaudeSwitch-Setup-<ver>.exe`,
+/// names without the `v` prefix, wrong platform/architecture tags or another version's file.
+fn valid_asset_name(version: &str, name: &str) -> bool {
+    valid_numeric_release(version) && name == installer_file_name(version)
 }
 
-/// Accept absolute HTTPS URLs. Plain HTTP is only for loopback/private test or LAN mirrors.
+#[cfg(test)]
 fn validate_url(raw: &str, reject_downgrade_from_https: bool) -> Option<String> {
-    let url = raw.trim();
+    validate_url_with_policy(raw, reject_downgrade_from_https, UrlPolicy::HttpsOnly)
+}
+
+/// Accept absolute HTTPS URLs with no credentials, whitespace, control characters or
+/// backslashes. Only the unit-test policy may additionally accept plain HTTP to `127.0.0.1`
+/// or `[::1]`; private-network and ULA hosts are never allowed.
+fn validate_url_with_policy(raw: &str, reject_downgrade_from_https: bool, policy: UrlPolicy) -> Option<String> {
+    let url = raw;
     if url.is_empty() || url.len() > 2048 || url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') {
         return None;
     }
     let lower = url.to_ascii_lowercase();
-    let (scheme, rest) = if let Some(rest) = lower.strip_prefix("https://") {
-        let _ = rest;
+    let (scheme, rest) = if lower.starts_with("https://") {
         ("https", &url[8..])
-    } else if let Some(rest) = lower.strip_prefix("http://") {
-        let _ = rest;
-        if reject_downgrade_from_https { return None; }
+    } else if lower.starts_with("http://") {
+        if reject_downgrade_from_https || !policy.allows_loopback_http() { return None; }
         ("http", &url[7..])
     } else {
         return None;
     };
-    let authority = rest.split(['/', '#']).next().unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') { return None; }
     let host = if let Some(stripped) = authority.strip_prefix('[') {
-        stripped.split(']').next()?
+        let end = stripped.find(']')?;
+        let after_bracket = &stripped[end + 1..];
+        if !after_bracket.is_empty() && !after_bracket.starts_with(':') { return None; }
+        &stripped[..end]
     } else {
-        authority.split(':').next().unwrap_or("")
+        let host = authority.split(':').next().unwrap_or("");
+        if host.contains('[') || host.contains(']') { return None; }
+        host
     };
     if host.is_empty() { return None; }
-    if scheme == "http" && !is_local_or_private_host(host) { return None; }
+    if scheme == "http" && !matches!(host.to_ascii_lowercase().as_str(), "127.0.0.1" | "::1") { return None; }
     Some(url.to_string())
 }
 
+#[cfg(test)]
 fn resolve_redirect(current: &str, location: &str) -> Option<String> {
+    resolve_redirect_with_policy(current, location, UrlPolicy::HttpsOnly)
+}
+
+fn resolve_redirect_with_policy(current: &str, location: &str, policy: UrlPolicy) -> Option<String> {
     let location = location.trim();
     if location.is_empty() { return None; }
+    let lower = location.to_ascii_lowercase();
     let joined = if location.starts_with('/') {
         let scheme_end = current.find("://")?;
         let after = &current[scheme_end + 3..];
-        let authority = after.split('/').next().unwrap_or("");
+        let authority = after.split(['/', '?', '#']).next().unwrap_or("");
         format!("{}://{}{}", &current[..scheme_end], authority, location)
-    } else if location.starts_with("https://") || location.starts_with("http://") {
+    } else if lower.starts_with("https://") || lower.starts_with("http://") {
         location.to_string()
     } else {
         return None;
     };
     let was_https = current.to_ascii_lowercase().starts_with("https://");
-    validate_url(&joined, was_https)
+    validate_url_with_policy(&joined, was_https, policy)
 }
 
 fn transport_error(err: &ureq::Transport) -> FetchError {
@@ -286,14 +382,14 @@ fn request_headers(agent: &ureq::Agent, url: &str, accept: Option<&str>, route: 
     req
 }
 
-fn open_following(agent: &ureq::Agent, start: &str, accept: Option<&str>, route: Option<&ProxyRoute>) -> Result<ureq::Response, FetchError> {
+fn open_following(agent: &ureq::Agent, start: &str, accept: Option<&str>, route: Option<&ProxyRoute>, policy: UrlPolicy) -> Result<ureq::Response, FetchError> {
     let mut url = start.to_string();
     for _hop in 0..=MAX_REDIRECTS {
         let response = match request_headers(agent, &url, accept, route).call() {
             Ok(response) => response,
             Err(ureq::Error::Status(code, response)) if (300..400).contains(&code) => {
                 let location = response.header("location").ok_or(FetchError::BadRedirect)?;
-                url = resolve_redirect(&url, location).ok_or(FetchError::BadRedirect)?;
+                url = resolve_redirect_with_policy(&url, location, policy).ok_or(FetchError::BadRedirect)?;
                 continue;
             }
             Err(ureq::Error::Status(407, _)) => return Err(FetchError::ProxyAuth),
@@ -303,7 +399,7 @@ fn open_following(agent: &ureq::Agent, start: &str, accept: Option<&str>, route:
         let code = response.status();
         if (300..400).contains(&code) {
             let location = response.header("location").ok_or(FetchError::BadRedirect)?;
-            url = resolve_redirect(&url, location).ok_or(FetchError::BadRedirect)?;
+            url = resolve_redirect_with_policy(&url, location, policy).ok_or(FetchError::BadRedirect)?;
             continue;
         }
         if code == 407 { return Err(FetchError::ProxyAuth); }
@@ -313,8 +409,8 @@ fn open_following(agent: &ureq::Agent, start: &str, accept: Option<&str>, route:
     Err(FetchError::BadRedirect)
 }
 
-fn fetch_small(agent: &ureq::Agent, url: &str, route: Option<&ProxyRoute>, limit: usize, cancel: &AtomicBool, started: Instant, timeout: Duration) -> Result<Vec<u8>, FetchError> {
-    let response = open_following(agent, url, Some("application/json"), route)?;
+fn fetch_small(agent: &ureq::Agent, url: &str, route: Option<&ProxyRoute>, limit: usize, cancel: &AtomicBool, started: Instant, timeout: Duration, policy: UrlPolicy) -> Result<Vec<u8>, FetchError> {
+    let response = open_following(agent, url, Some("application/json"), route, policy)?;
     let mut reader = response.into_reader().take(limit as u64 + 1);
     let mut out = Vec::new();
     let mut buf = [0u8; READ_CHUNK];
@@ -373,7 +469,7 @@ pub fn default_updates_dir() -> PathBuf {
     #[cfg(windows)]
     {
         if let Some(base) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            return PathBuf::from(base).join("ClaudeSwitch").join("updates");
+            return PathBuf::from(base).join(PRODUCT_NAME).join("updates");
         }
     }
     std::env::temp_dir().join("claude-switch-updates")
@@ -398,15 +494,37 @@ pub fn download_and_stage_at(
     cancel: &AtomicBool,
     progress: &dyn Fn(u64, u64),
 ) -> Result<StagedInstaller, UpgradeError> {
+    download_and_stage_at_with_policy(info, config, updates_root, cancel, progress, UrlPolicy::HttpsOnly)
+}
+
+#[cfg(test)]
+fn download_and_stage_loopback_for_tests(
+    info: &ReleaseInfo,
+    config: &ProxyConfig,
+    updates_root: &Path,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(u64, u64),
+) -> Result<StagedInstaller, UpgradeError> {
+    download_and_stage_at_with_policy(info, config, updates_root, cancel, progress, UrlPolicy::LoopbackHttpForTests)
+}
+
+fn download_and_stage_at_with_policy(
+    info: &ReleaseInfo,
+    config: &ProxyConfig,
+    updates_root: &Path,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(u64, u64),
+    policy: UrlPolicy,
+) -> Result<StagedInstaller, UpgradeError> {
     if cancel.load(Ordering::SeqCst) { return Err(UpgradeError::Cancelled); }
     let asset = &info.asset;
-    if asset.platform != PLATFORM || !valid_asset_name(&asset.name)
+    if asset.platform != PLATFORM || !valid_asset_name(&info.version, &asset.name)
         || asset.sha256.len() != 64 || !asset.sha256.bytes().all(|b| b.is_ascii_hexdigit())
         || asset.size == 0 || asset.size > MAX_PACKAGE_BYTES
     {
         return Err(UpgradeError::InvalidAsset("asset"));
     }
-    let url = validate_url(&asset.url, false).ok_or(UpgradeError::InvalidAsset("url"))?;
+    let url = validate_url_with_policy(&asset.url, false, policy).ok_or(UpgradeError::InvalidAsset("url"))?;
     let route = ProxyRoute::from_config(config).map_err(|_| UpgradeError::ProxyInvalid)?;
     let agent = proxy::configure_agent(ureq::AgentBuilder::new(), Some(&route), false, &user_agent(), DOWNLOAD_TIMEOUT)
         .map_err(|_| UpgradeError::Network)?
@@ -418,7 +536,7 @@ pub fn download_and_stage_at(
     let installer = staging.join(&asset.name);
     let part = staging.join(format!("{}.part", asset.name));
     let result = (|| -> Result<(), UpgradeError> {
-        let response = open_following(&agent, &url, Some("application/octet-stream"), Some(&route)).map_err(upgrade_error)?;
+        let response = open_following(&agent, &url, Some("application/octet-stream"), Some(&route), policy).map_err(upgrade_error)?;
         let mut reader = response.into_reader();
         let mut file = File::create(&part).map_err(|_| UpgradeError::Io)?;
         let mut hash = Sha256::new();
@@ -632,7 +750,7 @@ mod tests {
             "schema": 1,
             "version": version,
             "notes": "Installer build notes\nSecond line",
-            "assets": [{"platform": PLATFORM, "name": format!("ClaudeSwitch-v{version}-win-x64.exe"), "size": size, "sha256": sha, "url": asset_url}]
+            "assets": [{"platform": PLATFORM, "name": installer_file_name(version), "size": size, "sha256": sha, "url": asset_url}]
         }).to_string().into_bytes()
     }
 
@@ -711,9 +829,17 @@ mod tests {
     fn manifest_validation_requires_an_installer_exe_and_refuses_unsafe_or_incomplete_inputs() {
         let sha = "a".repeat(64);
         let url = "https://github.com/tiny-andr/claude-switch/releases/download/v9.9.9/ClaudeSwitch-v9.9.9-win-x64.exe";
+        // The production constants and canonical name come from release-identity.json, not
+        // from literals repeated in each layer; this asserts the externally required result.
+        assert_eq!(PRODUCT_NAME, "ClaudeSwitch");
+        assert_eq!((WINDOWS_PLATFORM_TAG, WINDOWS_ARCH_TAG), ("win", "x64"));
+        assert_eq!(installer_file_name("9.9.9"), "ClaudeSwitch-v9.9.9-win-x64.exe");
+        assert_eq!(release_asset_url("9.9.9"), url);
+        assert_eq!(MANIFEST_URL, "https://github.com/tiny-andr/claude-switch/releases/latest/download/latest.json");
         let available = evaluate_manifest("1.1.1", &manifest("9.9.9", url, 1234, &sha)).unwrap();
         let UpgradeStatus::Available(info) = available else { panic!("expected available") };
         assert_eq!(info.version, "9.9.9");
+        assert_eq!(info.asset.name, installer_file_name("9.9.9"));
         assert_eq!(info.asset.name, "ClaudeSwitch-v9.9.9-win-x64.exe");
         assert_eq!(info.asset.size, 1234);
         assert!(info.notes.contains("Second line"));
@@ -734,28 +860,89 @@ mod tests {
         assert_eq!(evaluate_manifest("1.1.1", huge.to_string().as_bytes()).unwrap(), UpgradeStatus::NotInstallable { latest: "9.9.9".into(), reason: "invalid_size" });
         let mut no_platform = value.clone(); no_platform["assets"][0]["platform"] = "linux-x64".into();
         assert_eq!(evaluate_manifest("1.1.1", no_platform.to_string().as_bytes()).unwrap(), UpgradeStatus::NotInstallable { latest: "9.9.9".into(), reason: "missing_platform" });
-        for bad_name in ["../ClaudeSwitch.exe", "sub/ClaudeSwitch.exe", "C:ClaudeSwitch.exe", "ClaudeSwitch.zip", "ClaudeSwitch.exe.msi", "ClaudeSwitch.v9.exe.bak", "a b.exe", ""] {
+        for bad_name in [
+            "../ClaudeSwitch.exe", "sub/ClaudeSwitch.exe", "C:ClaudeSwitch.exe", "ClaudeSwitch.zip",
+            "ClaudeSwitch.exe.msi", "ClaudeSwitch.v9.exe.bak", "a b.exe", "",
+            // Merely ending in .exe is not enough: the full identity/version/platform/arch
+            // pattern is part of the update trust boundary.
+            "ClaudeSwitch-Setup-9.9.9-win-x64.exe", "Windows-SMSBridge-Client-Setup-9.9.9-win-x64.exe",
+            "ClaudeSwitch-9.9.9-win-x64.exe", "claude-switch-v9.9.9-win-x64.exe",
+            "ClaudeSwitch-v9.9.9-win64.exe", "ClaudeSwitch-v9.9.9-win-x86.exe",
+            "ClaudeSwitch-v9.9.9-windows-x64.exe", "ClaudeSwitch-v9.9.9-win-x86_64.exe",
+            "ClaudeSwitch-v9.9.9-WIN-X64.exe", "ClaudeSwitch-v9.9.9-win-x64.EXE",
+            "ClaudeSwitch-v9.9.9-win-x64.exe.bak", "ClaudeSwitch-v9.9.9-extra-win-x64.exe",
+            "ClaudeSwitch-v9.9.8-win-x64.exe", "ClaudeSwitch-v9.9.10-win-x64.exe",
+            "ClaudeSwitch-vv9.9.9-win-x64.exe", "ClaudeSwitch-v9.9.9-win-x64.zip",
+            "ClaudeSwitch-v9.9.9-linux-x64", "ClaudeSwitch-v9.9.9-linux-x64.exe",
+        ] {
             let mut named = value.clone(); named["assets"][0]["name"] = bad_name.into();
             let status = evaluate_manifest("1.1.1", named.to_string().as_bytes()).unwrap();
-            assert!(matches!(status, UpgradeStatus::NotInstallable { .. }), "{bad_name}");
+            assert_eq!(status, UpgradeStatus::NotInstallable { latest: "9.9.9".into(), reason: "invalid_name" }, "{bad_name}");
         }
-        for bad_url in ["http://github.com/a.exe", "file:///C:/a.exe", "https://user:pass@github.com/a.exe", "https://github.com/a b.exe", "javascript:alert(1)"] {
+        // Production accepts only HTTPS asset URLs: plain HTTP, credentials, whitespace/control
+        // characters, loopback, private LAN and ULA targets are all refused.
+        for bad_url in [
+            "http://github.com/a.exe",
+            "http://127.0.0.1:8080/a.exe",
+            "http://[::1]:8080/a.exe",
+            "http://192.168.1.10/a.exe",
+            "http://10.0.0.8/a.exe",
+            "http://[fd00::1]/a.exe",
+            "file:///C:/a.exe",
+            "https://user:pass@github.com/a.exe",
+            "https://github.com/a b.exe",
+            "https://github.com/a\tb.exe",
+            "javascript:alert(1)",
+        ] {
             let mut u = value.clone(); u["assets"][0]["url"] = bad_url.into();
             assert_eq!(evaluate_manifest("1.1.1", u.to_string().as_bytes()).unwrap(), UpgradeStatus::NotInstallable { latest: "9.9.9".into(), reason: "invalid_url" }, "{bad_url}");
         }
+        // Only canonical numeric dot versions are accepted; no v prefix, prerelease, build
+        // metadata, whitespace, signs or missing/extra components.
+        for bad_version in ["v9.9.9", "V9.9.9", "9.9.9-beta", "9.9.9+build", "09.9.9", "9.09.9", "9.9.09", "9.9", "9.9.9.0", "9..9", "9.9.x", " 9.9.9", "9.9.9 ", "9.9.9\n", "../9.9.9", "99999999999999999999.9.9"] {
+            assert_eq!(evaluate_manifest("1.1.1", &manifest(bad_version, url, 1234, &sha)), Err("version"), "{bad_version:?}");
+        }
+        // Duplicate entries for our platform are ambiguous and must never be picked by order.
+        let mut duplicate = value.clone();
+        duplicate["assets"].as_array_mut().unwrap().push(value["assets"][0].clone());
+        assert_eq!(evaluate_manifest("1.1.1", duplicate.to_string().as_bytes()).unwrap(), UpgradeStatus::NotInstallable { latest: "9.9.9".into(), reason: "ambiguous_platform" });
+        let mut other_entries = value.clone();
+        other_entries["assets"].as_array_mut().unwrap().push(serde_json::json!({"platform":"linux-x64","name":"ClaudeSwitch-v9.9.9-linux-x64","size":1,"sha256":sha,"url":url}));
+        other_entries["assets"].as_array_mut().unwrap().push(serde_json::json!({"platform":"linux-x64","name":"ClaudeSwitch-v9.9.9-linux-x64-copy","size":1,"sha256":sha,"url":url}));
+        assert!(matches!(evaluate_manifest("1.1.1", other_entries.to_string().as_bytes()).unwrap(), UpgradeStatus::Available(_)), "duplicates of another platform do not make the Windows asset ambiguous");
         assert_eq!(evaluate_manifest("1.1.1", b"not json"), Err("json"));
         assert_eq!(evaluate_manifest("1.1.1", br#"{"schema":2,"version":"9.9.9","notes":"","assets":[]}"#), Err("schema"));
         assert_eq!(evaluate_manifest("1.1.1", br#"{"schema":1,"version":"../9.9.9","notes":"","assets":[]}"#), Err("version"));
         let mut bad_notes = value.clone(); bad_notes["notes"] = "x".repeat(MAX_NOTES_BYTES + 1).into();
         assert_eq!(evaluate_manifest("1.1.1", bad_notes.to_string().as_bytes()), Err("notes"));
-        // HTTP is confined to loopback/private hosts (test and LAN mirrors); HTTPS redirects may not downgrade.
-        assert!(validate_url("http://127.0.0.1:8080/a", false).is_some());
+        // Production URL validation is HTTPS-only. Loopback HTTP exists only behind the
+        // test-only policy; even there private networks, downgrade redirects and other hosts fail.
+        assert!(validate_url("http://127.0.0.1:8080/a", false).is_none());
         assert!(validate_url("http://127.0.0.1:8080/a", true).is_none());
         assert!(validate_url("http://example.com/a", false).is_none());
+        assert!(validate_url("https://github.com/a", false).is_some());
+        assert!(validate_url_with_policy("http://127.0.0.1:8080/a", false, UrlPolicy::LoopbackHttpForTests).is_some());
+        assert!(validate_url_with_policy("http://[::1]:8080/a", false, UrlPolicy::LoopbackHttpForTests).is_some());
+        assert!(validate_url_with_policy("http://127.0.0.1:8080/a", true, UrlPolicy::LoopbackHttpForTests).is_none());
+        for rejected in ["http://localhost/a", "http://192.168.1.2/a", "http://10.0.0.1/a", "http://[fd00::1]/a", "http://[::ffff:127.0.0.1]/a", "http://example.com/a", "http://2130706433/a"] {
+            assert!(validate_url_with_policy(rejected, false, UrlPolicy::LoopbackHttpForTests).is_none(), "{rejected}");
+        }
         assert_eq!(resolve_redirect("https://github.com/a", "/b/c").as_deref(), Some("https://github.com/b/c"));
         assert_eq!(resolve_redirect("https://github.com/a", "https://release-assets.githubusercontent.com/x"), Some("https://release-assets.githubusercontent.com/x".into()));
         assert_eq!(resolve_redirect("https://github.com/a", "http://127.0.0.1/x"), None);
-        assert_eq!(resolve_redirect("http://127.0.0.1:9/a", "/b").as_deref(), Some("http://127.0.0.1:9/b"));
+        assert_eq!(resolve_redirect_with_policy("https://github.com/a", "http://127.0.0.1/x", UrlPolicy::LoopbackHttpForTests), None, "HTTPS must never downgrade even in test downloads");
+        assert_eq!(resolve_redirect_with_policy("http://127.0.0.1:9/a", "/b", UrlPolicy::LoopbackHttpForTests).as_deref(), Some("http://127.0.0.1:9/b"));
+        assert_eq!(resolve_redirect_with_policy("http://127.0.0.1:9/a", "http://192.168.1.2/b", UrlPolicy::LoopbackHttpForTests), None);
+    }
+
+    #[test]
+    fn numeric_release_version_accepts_only_canonical_ascii_triples() {
+        for good in ["0.0.0", "1.2.3", "10.20.30", "18446744073709551615.0.1"] {
+            assert!(valid_numeric_release(good), "{good}");
+        }
+        for bad in ["", "1", "1.2", "1.2.3.4", "1.2.-3", "v1.2.3", "1.2.3-beta", "1.2.3+meta", "01.2.3", "1.02.3", "1.2.03", " 1.2.3", "1.2.3 ", "１.２.３"] {
+            assert!(!valid_numeric_release(bad), "{bad:?}");
+        }
     }
 
     #[test]
@@ -784,20 +971,20 @@ mod tests {
             ("/asset.exe", Reply::ok(installer.clone())),
         ]);
         let cancel = AtomicBool::new(false);
-        let checked = check_at_with_proxy(&format!("{base}/latest.json"), &direct(), &cancel, Duration::from_secs(5));
+        let checked = check_loopback_at_for_tests(&format!("{base}/latest.json"), &direct(), &cancel, Duration::from_secs(5));
         let info = checked.available().expect("available manifest").clone();
         assert_eq!(info.version, "9.9.9");
         assert_eq!(info.asset.size, installer.len() as u64);
         let root = std::env::temp_dir().join(format!("claude-switch-upgrade-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let progress = Mutex::new(Vec::new());
-        let staged = download_and_stage_at(&info, &direct(), &root, &cancel, &|done, total| progress.lock().unwrap().push((done, total))).unwrap();
-        let expected = root.join("v9.9.9").join("ClaudeSwitch-v9.9.9-win-x64.exe");
+        let staged = download_and_stage_loopback_for_tests(&info, &direct(), &root, &cancel, &|done, total| progress.lock().unwrap().push((done, total))).unwrap();
+        let expected = root.join("v9.9.9").join(installer_file_name("9.9.9"));
         assert_eq!(staged.version, "9.9.9");
         assert_eq!(staged.installer_path, expected);
         assert_eq!(staged.staging_dir, root.join("v9.9.9"));
         assert_eq!(fs::read(&staged.installer_path).unwrap(), installer);
-        assert!(!staged.staging_dir.join("ClaudeSwitch-v9.9.9-win-x64.exe.part").exists());
+        assert!(!staged.staging_dir.join(format!("{}.part", installer_file_name("9.9.9"))).exists());
         assert_eq!(fs::read_dir(&staged.staging_dir).unwrap().count(), 1, "only the verified installer is kept");
         let samples = progress.into_inner().unwrap();
         assert!(!samples.is_empty());
@@ -821,13 +1008,13 @@ mod tests {
         let installer = b"MZ tampered installer".to_vec();
         let info = ReleaseInfo {
             version: "9.9.9".into(), notes: "notes".into(),
-            asset: Asset { platform: PLATFORM.into(), name: "ClaudeSwitch-v9.9.9-win-x64.exe".into(), size: installer.len() as u64, sha256: "0".repeat(64), url: format!("{base}/asset.exe") },
+            asset: Asset { platform: PLATFORM.into(), name: installer_file_name("9.9.9"), size: installer.len() as u64, sha256: "0".repeat(64), url: format!("{base}/asset.exe") },
         };
         let (log, server) = serve_on(listener, vec![("/asset.exe", Reply::ok(installer.clone()))]);
         let root = std::env::temp_dir().join(format!("claude-switch-upgrade-corrupt-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let cancel = AtomicBool::new(false);
-        assert_eq!(download_and_stage_at(&info, &direct(), &root, &cancel, &|_, _| {}).unwrap_err(), UpgradeError::HashMismatch);
+        assert_eq!(download_and_stage_loopback_for_tests(&info, &direct(), &root, &cancel, &|_, _| {}).unwrap_err(), UpgradeError::HashMismatch);
         assert!(!root.join("v9.9.9").exists(), "failed verification removes the staging directory and the unverified EXE with it");
         server.join().unwrap();
         assert_eq!(log.lock().unwrap().len(), 1);
@@ -841,30 +1028,45 @@ mod tests {
         let (log, server) = serve_on(listener, vec![("/asset.exe", Reply::ok(body.clone()))]);
         let info = ReleaseInfo {
             version: "9.9.9".into(), notes: "notes".into(),
-            asset: Asset { platform: PLATFORM.into(), name: "ClaudeSwitch-v9.9.9-win-x64.exe".into(), size: body.len() as u64 + 3, sha256: sha256_hex(&body), url: format!("{base}/asset.exe") },
+            asset: Asset { platform: PLATFORM.into(), name: installer_file_name("9.9.9"), size: body.len() as u64 + 3, sha256: sha256_hex(&body), url: format!("{base}/asset.exe") },
         };
         let root = std::env::temp_dir().join(format!("claude-switch-upgrade-size-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let cancel = AtomicBool::new(false);
-        assert_eq!(download_and_stage_at(&info, &direct(), &root, &cancel, &|_, _| {}).unwrap_err(), UpgradeError::SizeMismatch);
+        assert_eq!(download_and_stage_loopback_for_tests(&info, &direct(), &root, &cancel, &|_, _| {}).unwrap_err(), UpgradeError::SizeMismatch);
         assert!(!root.join("v9.9.9").exists());
         server.join().unwrap();
         assert_eq!(log.lock().unwrap().len(), 1);
         cancel.store(true, Ordering::SeqCst);
-        assert_eq!(download_and_stage_at(&info, &direct(), &root, &cancel, &|_, _| {}).unwrap_err(), UpgradeError::Cancelled);
-        assert!(matches!(check_at_with_proxy(&format!("{base}/never"), &direct(), &cancel, Duration::from_secs(1)).status, UpgradeStatus::Cancelled));
+        assert_eq!(download_and_stage_loopback_for_tests(&info, &direct(), &root, &cancel, &|_, _| {}).unwrap_err(), UpgradeError::Cancelled);
+        assert!(matches!(check_loopback_at_for_tests(&format!("{base}/never"), &direct(), &cancel, Duration::from_secs(1)).status, UpgradeStatus::Cancelled));
 
         // An asset that claims to be a folder or a non-installer is rejected before any request.
         let live = AtomicBool::new(false);
-        for (name, platform) in [("nested/Setup.exe", PLATFORM), ("ClaudeSwitch.zip", PLATFORM), ("ClaudeSwitch.exe", "linux-x64")] {
+        let canonical = installer_file_name("9.9.9");
+        for (name, platform) in [
+            ("nested/Setup.exe", PLATFORM), ("ClaudeSwitch.zip", PLATFORM), ("ClaudeSwitch.exe", PLATFORM),
+            ("ClaudeSwitch-Setup-9.9.9-win-x64.exe", PLATFORM), ("ClaudeSwitch-9.9.9-win-x64.exe", PLATFORM),
+            ("ClaudeSwitch-v9.9.9-windows-x64.exe", PLATFORM), ("ClaudeSwitch-v9.9.9-win-x86.exe", PLATFORM),
+            ("claude-switch-v9.9.9-win-x64.exe", PLATFORM), ("ClaudeSwitch-v9.9.8-win-x64.exe", PLATFORM),
+            (canonical.as_str(), "linux-x64"), (canonical.as_str(), "win-x64"),
+        ] {
             let bad = ReleaseInfo {
                 version: "9.9.9".into(), notes: String::new(),
                 asset: Asset { platform: platform.into(), name: name.into(), size: body.len() as u64, sha256: sha256_hex(&body), url: format!("{base}/never") },
             };
-            assert_eq!(download_and_stage_at(&bad, &direct(), &root, &live, &|_, _| {}).unwrap_err(), UpgradeError::InvalidAsset("asset"), "{name} / {platform}");
+            assert_eq!(download_and_stage_loopback_for_tests(&bad, &direct(), &root, &live, &|_, _| {}).unwrap_err(), UpgradeError::InvalidAsset("asset"), "{name} / {platform}");
         }
+        let mut invalid_version = ReleaseInfo {
+            version: "v9.9.9".into(), notes: String::new(),
+            asset: Asset { platform: PLATFORM.into(), name: canonical.clone(), size: body.len() as u64, sha256: sha256_hex(&body), url: format!("{base}/never") },
+        };
+        assert_eq!(download_and_stage_loopback_for_tests(&invalid_version, &direct(), &root, &live, &|_, _| {}).unwrap_err(), UpgradeError::InvalidAsset("asset"));
+        invalid_version.version = "9.9.9".into();
+        invalid_version.asset.name = installer_file_name("9.9.10");
+        assert_eq!(download_and_stage_loopback_for_tests(&invalid_version, &direct(), &root, &live, &|_, _| {}).unwrap_err(), UpgradeError::InvalidAsset("asset"), "a different version's otherwise-valid artifact name must be rejected");
         let invalid = ProxyConfig { enabled: true, host: String::new(), ..ProxyConfig::default() };
-        assert!(matches!(check_at_with_proxy(&format!("{base}/never"), &invalid, &live, Duration::from_secs(1)).status, UpgradeStatus::ProxyInvalid));
+        assert!(matches!(check_loopback_at_for_tests(&format!("{base}/never"), &invalid, &live, Duration::from_secs(1)).status, UpgradeStatus::ProxyInvalid));
         let _ = fs::remove_dir_all(&root);
     }
 }

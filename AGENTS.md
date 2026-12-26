@@ -7,7 +7,8 @@
 - 改动会影响程序行为、源码或资源后，收尾前在仓库根执行 `cargo build --release --locked`，确认退出码 0；失败就修好，或如实说明没有可用的新程序。
 - 构建前确认没有正在运行的 `ClaudeSwitch.exe`。被占用时请用户退出，不要终止用户的进程。
 - 未经用户本轮明确同意，不执行 `git add`、`git commit`、`git push`。获得提交授权时，提交前执行 `installer\build.ps1`（先 release 构建，再编译 Inno Setup 安装器），最终报告写明 release 结果、安装器路径/大小/SHA-256/生成时间、测试真实结果（含失败）。
-- 发版必须把最终安装器 exe 与 `latest.json` 上传到同一个 Release；清单用最终 exe 的 size/SHA-256 在 `dist/latest.json` 生成，生成后不再改 exe。不要生成或上传便携 zip。清单格式与拒绝规则以 `src/upgrade.rs` 为准。
+- 发版必须把最终 Windows 安装器 exe、最终 Linux x64 CLI 二进制（`ClaudeSwitch-v<version>-linux-x64`，静态链接的 x86_64 Linux 可执行文件）与 `latest.json` 上传到同一个 Release，三项缺一不可，不能因本机缺少 Linux 工具链而省略；清单用最终 Windows exe 的 size/SHA-256 在 `dist/latest.json` 生成，生成后不再改 exe。不要生成或上传便携 zip。清单格式与拒绝规则以 `src/upgrade.rs` 为准。
+- Windows 安装器产物名固定为 `<产品名称>-v<版本号>-<平台>-<架构>.exe`（当前即 `ClaudeSwitch-v<version>-win-x64.exe`；Linux CLI 仍为 `ClaudeSwitch-v<version>-linux-x64`）。产品名称、发布者、项目 URL、Windows 平台/架构标签只在 `release-identity.json` 定义，版本号只在 `Cargo.toml` 定义；`installer/build.ps1`、Inno 脚本、`build.rs`、`src/upgrade.rs` 的更新校验/下载 URL、UI 与 `dist/latest.json` 的 `name`/`url` 全部从这两个来源派生，不得另写一套命名常量；文件名里的 `v` 不进入版本元数据或清单 `version` 字段。
 - 版本号只随发版递增，并保持一致；安装器打包内容、自升级握手、测试钩子开关等固定约束由 `tests/agent_contract.rs`、`src/upgrade.rs` 等测试锁定，改相关文件时跑对应测试，不要放宽断言。
 - 绝不对真实用户库或真实 `%LOCALAPPDATA%\ClaudeSwitch\updates` 触发安装/自升级。手动验收安装器用 `/DIR=` 与隔离的 `LOCALAPPDATA` 沙箱，结束卸载并清理测试登记。
 

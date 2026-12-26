@@ -811,6 +811,37 @@ mod tests {
     }
 
     #[test]
+    fn installer_written_run_value_is_recognized_enabled_and_preserved() {
+        let key = TestKey::new();
+        let entry = key.entry();
+        // Simulate the installer's [Registry] entry: a raw REG_SZ command pointing at the
+        // installed exe plus the sign-in marker, with no prefs.json consult involved.
+        let installed = Path::new(r"C:\Users\Ada\AppData\Local\Programs\ClaudeSwitch\ClaudeSwitch.exe");
+        let installer_command = launch_command_for_path(installed).unwrap();
+        assert!(installer_command.ends_with(" --autostart"));
+        entry.write_run(&installer_command).unwrap();
+        let written = entry.status().unwrap();
+        assert!(written.registered && written.enabled && !written.disabled_by_user);
+        assert_eq!(written.command.as_deref(), Some(installer_command.as_str()));
+        // First GUI launch calibrates the path, sees the same command, and leaves it untouched;
+        // it neither deletes the installer's registration nor rewrites its enabled state.
+        assert_eq!(entry.sync_command(&installer_command).unwrap(), SyncOutcome::Unchanged);
+        let after_launch = entry.status().unwrap();
+        assert!(after_launch.enabled);
+        assert_eq!(after_launch.command.as_deref(), Some(installer_command.as_str()));
+        assert_eq!(entry.read_approval().unwrap(), None);
+
+        // If the user disabled that entry in Windows, calibration still preserves the command's
+        // enabled registration *and* the OS disable marker instead of treating it as an orphan.
+        write_approval_raw(&entry, &DISABLED_AT);
+        assert_eq!(entry.sync_command(&installer_command).unwrap(), SyncOutcome::Unchanged);
+        let disabled = entry.status().unwrap();
+        assert!(disabled.registered && disabled.disabled_by_user && !disabled.enabled);
+        assert_eq!(disabled.command.as_deref(), Some(installer_command.as_str()));
+        assert_eq!(entry.read_approval().unwrap().as_deref(), Some(&DISABLED_AT[..]));
+    }
+
+    #[test]
     fn overlong_command_is_rejected_before_touching_registry() {
         let key = TestKey::new();
         let entry = key.entry();

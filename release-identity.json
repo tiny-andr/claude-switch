@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "product_name": "ClaudeSwitch",
+  "publisher": "tiny-andr",
+  "project_url": "https://github.com/tiny-andr/claude-switch",
+  "executable_name": "ClaudeSwitch.exe",
+  "windows_platform": "win",
+  "windows_arch": "x64",
+  "manifest_platform": "windows-x64"
+}

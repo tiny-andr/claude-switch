@@ -72,6 +72,9 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# build.rs reads the one machine-readable release identity shared with the installer.
+[build-dependencies]
+serde_json = "1.0"
 
 [profile.release]
 opt-level = "s"

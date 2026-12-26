@@ -1715,8 +1715,9 @@ struct PrefsFile {
     /// Older preference files had only a language. Masking is the safe default when absent.
     #[serde(default = "default_mask_keys")]
     mask_keys: bool,
-    /// One-time migration marker for the GUI's default-on autostart preference. This is not
-    /// a mirror of registry state: the registry remains the only source of the current toggle.
+    /// Legacy one-time startup reconciliation marker (kept for prefs compatibility). Autostart
+    /// is opt-in and no longer enabled by the GUI at startup. This is not a mirror of registry
+    /// state: the registry remains the only source of the current toggle.
     #[serde(default)]
     autostart_default_applied: bool,
     /// User's choice for the subordinate "minimize to tray on start" switch. Missing in older
@@ -2605,7 +2606,7 @@ mod tests {
         let legacy = r#"{"language":"en"}"#;
         let p = UiPrefs::from_json(legacy);
         assert!(p.mask_keys, "older prefs without the field must mask keys");
-        assert!(!p.autostart_default_applied);
+        assert!(!p.autostart_default_applied, "legacy prefs marker defaults to unsettled; it never means autostart is on");
         assert!(p.minimize_to_tray, "older prefs without the tray field adopt the default-on choice");
         assert!(UiPrefs::from_json("{broken").minimize_to_tray);
         assert!(p.auto_update_check, "older prefs adopt proactive launch checks by default");
