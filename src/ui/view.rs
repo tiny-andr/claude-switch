@@ -2894,7 +2894,7 @@ impl ToolsGeometry {
     }
 }
 
-fn tools_update_detail(update: &ToolsUpdateVm, installed: &str) -> String {
+pub(crate) fn tools_update_detail(update: &ToolsUpdateVm, installed: &str) -> String {
     match update {
         ToolsUpdateVm::Checking => t("tools.update.detail.checking").to_string(),
         ToolsUpdateVm::UpToDate { .. } => tf("tools.update.detail.up_to_date", &[("version", installed)]),

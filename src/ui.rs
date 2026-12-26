@@ -13,6 +13,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 #![allow(dead_code)]
 
+pub mod a11y;
 pub mod icons;
 pub mod motion;
 pub mod paint;
@@ -100,10 +101,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA, SwitchToThisWindow, SWP_NOACTIVATE, SWP_NOZORDER,
     SWP_SHOWWINDOW, IsIconic, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWDEFAULT, WM_CHAR,
     WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
-    WM_ENDSESSION, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_QUERYENDSESSION,
+    WM_ENDSESSION, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_QUERYENDSESSION,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONUP, WM_RBUTTONDOWN,
     WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETICON, WM_SETCURSOR, WM_SIZE,
-    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_CLEAR, WM_COPY, WM_CUT, WM_PASTE, WM_UNDO, WNDCLASSEXW,
     WM_SETREDRAW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_VSCROLL,
 };
 
@@ -8571,6 +8572,50 @@ impl UiState {
         }
     }
 
+    /// The real native EDIT currently owning keyboard focus, if any. Used only to deliver
+    /// messages that were posted/sent to the owner-drawn main HWND while an EDIT has focus.
+    fn focused_native_child(&self) -> Option<HWND> {
+        if self.hwnd.is_null() {
+            return None;
+        }
+        let focused = unsafe { GetFocus() };
+        if focused.is_null() {
+            return None;
+        }
+        [
+            self.h_name, self.h_url, self.h_models_url, self.h_key, self.h_models,
+            self.h_proxy_host, self.h_proxy_port, self.h_proxy_user, self.h_proxy_pass,
+            self.h_export_path, self.h_export_pass, self.h_import_path, self.h_import_pass,
+            self.h_reader,
+        ]
+        .into_iter()
+        .find(|h| !h.is_null() && *h == focused)
+    }
+
+    /// Physical keyboard input already targets the focused child EDIT. A background
+    /// PostMessage(user32) WM_CHAR/SendMessage to the main window does not, so relay it to the
+    /// real edit; this keeps background typing, Backspace and multiline input on the same
+    /// native buffer and EN_CHANGE pipeline as window-directed hardware input.
+    fn relay_focused_char(&self, wparam: usize, lparam: isize) -> bool {
+        let Some(target) = self.focused_native_child() else {
+            return false;
+        };
+        unsafe {
+            SendMessageW(target, WM_CHAR, wparam, lparam);
+        }
+        true
+    }
+
+    fn relay_focused_control(&self, msg: u32, wparam: usize, lparam: isize) -> bool {
+        let Some(target) = self.focused_native_child() else {
+            return false;
+        };
+        unsafe {
+            SendMessageW(target, msg, wparam, lparam);
+        }
+        true
+    }
+
     fn handle_pre_key(&mut self, vk: u16, shift: bool) -> bool {
         if self.lang_menu_open {
             let n = Lang::ALL.len();
@@ -9945,6 +9990,13 @@ impl UiState {
                 SendMessageW(self.h_reader, EM_SETMARGINS, (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize, margins as isize);
                 ShowWindow(self.h_reader, SW_HIDE);
             }
+            // Publish native EDITs through the single UIA provider instead of duplicate HWND proxies.
+            a11y::suppress_native_proxies([
+                self.h_name, self.h_url, self.h_models_url, self.h_key, self.h_models,
+                self.h_proxy_host, self.h_proxy_port, self.h_proxy_user, self.h_proxy_pass,
+                self.h_export_path, self.h_export_pass, self.h_import_path, self.h_import_pass, self.h_reader,
+                self.h_models_ph,
+            ]);
             self.apply_ui_texts();
         }
     }
@@ -9966,6 +10018,16 @@ unsafe extern "system" fn wnd_proc(
     }
     let state = &mut *ptr;
     match msg {
+        WM_GETOBJECT => {
+            if let Some(result) = a11y::wm_get_object(state, wparam, lparam) {
+                return result;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        a11y::WM_A11Y_REQUEST => {
+            a11y::drain_requests(state);
+            0
+        }
         #[cfg(all(windows, feature = "test-hooks"))]
         test_hook::WM_TEST_COMMAND => {
             test_hook::on_test_command(state, wparam as u64);
@@ -10180,7 +10242,20 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CHAR => {
-            if state.on_catalog_char(wparam as u32) { 0 } else { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            if state.relay_focused_char(wparam, lparam) {
+                0
+            } else if state.on_catalog_char(wparam as u32) {
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        WM_PASTE | WM_COPY | WM_CUT | WM_CLEAR | WM_UNDO => {
+            if state.relay_focused_control(msg, wparam, lparam) {
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
         }
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as usize;
@@ -10595,6 +10670,22 @@ fn run_ui_with(mode: UiRunMode) -> Result<(), UiStartupError> {
                 }
             }
             TranslateMessage(&msg);
+            // A key message posted to the owner-drawn host (rather than typed into the
+            // focused native EDIT) still belongs to that editor. TranslateMessage has already
+            // queued its WM_CHAR for the focused child; deliver the key itself there too so
+            // arrows/Home/End/Delete/Enter behave exactly as with hardware focus.
+            if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
+                let p = STATE.load(Ordering::SeqCst);
+                if !p.is_null() {
+                    let state = &*p;
+                    if msg.hwnd == state.hwnd {
+                        if let Some(target) = state.focused_native_child() {
+                            SendMessageW(target, msg.message, msg.wParam, msg.lParam);
+                            continue;
+                        }
+                    }
+                }
+            }
             DispatchMessageW(&msg);
         }
         STATE.store(null_mut(), Ordering::SeqCst);
