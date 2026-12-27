@@ -6,5 +6,9 @@
   "executable_name": "ClaudeSwitch.exe",
   "windows_platform": "win",
   "windows_arch": "x64",
-  "manifest_platform": "windows-x64"
+  "linux_platform": "linux",
+  "linux_arch": "x64",
+  "linux_archive_extension": "tar.gz",
+  "manifest_platform": "windows-x64",
+  "linux_manifest_platform": "linux-x64"
 }

@@ -18,11 +18,14 @@
 ;   under {app} and wait for each process object, then let Inno delete files.
 ; ============================================================================
 
+; ---- VERSION AND IDENTITY ARE SUPPLIED BY installer\build.ps1 ----
+; AppVersion is the numeric x.y.z from Cargo.toml [package]; product, executable, publisher,
+; URLs and platform/architecture tags come from release-identity.json. There is deliberately
+; no fallback value: compiling this script without the build script's /D defines must fail
+; instead of silently producing an installer with a stale or guessed identity.
 #ifndef AppVersion
-  #define AppVersion "1.2.3"
+  #error AppVersion is required; build with installer\build.ps1 (single source: Cargo.toml [package] version)
 #endif
-
-; ---- IDENTITY SUPPLIED BY installer\build.ps1 FROM release-identity.json ----
 ; Product name, executable name, publisher, URL and the win/x64 naming tags have exactly
 ; one definition: <repo>\release-identity.json. build.ps1 validates that file and forwards
 ; them as /D defines; build.rs compiles the same file into src/upgrade.rs for update

@@ -337,6 +337,8 @@ cargo build --release --locked
 # 产物：target/release/ClaudeSwitch
 ```
 
+对外发布的 Linux x64 产物是真实的 gzip 压缩 tar 归档 `ClaudeSwitch-v<版本>-linux-x64.tar.gz`，不再发布无扩展名裸 ELF，也不使用 `.AppImage`、`.deb` 等未实际制作的格式。它由仓库的 `installer/build-linux.ps1` 生成：按锁文件真实构建 `x86_64-unknown-linux-musl` 静态目标（Windows 主机经 `cargo-zigbuild` + zig 0.17.1，Linux 主机若没有 zig 则使用本机 musl 工具链的 `cargo build`），校验产物确为 x86_64 静态 ELF 后，再写入归档。归档内只有一个名为 `ClaudeSwitch` 的普通文件，权限 `0755`；解压运行：`tar -xzf ClaudeSwitch-v<版本>-linux-x64.tar.gz && ./ClaudeSwitch`。上面直接 `cargo build` 的输出是内部构建产物 `target/release/ClaudeSwitch`，不是对外分发的资产名；`dist/latest.json` 中它的条目为 `platform: "linux-x64"`、`name: "ClaudeSwitch-v<版本>-linux-x64.tar.gz"`，`size`/`sha256` 对最终归档字节计算。Windows 自升级只读取 `windows-x64` 的 exe 条目，不下载或执行 Linux 归档。
+
 不编译任何 Win32 GUI 代码；`build.rs` 在非 Windows 上跳过 rc/图标嵌入。Linux 上不带参数运行 `ClaudeSwitch` 打印 CLI 帮助（Windows 上不带参数是启动 GUI）；其余命令、输出和退出码与 Windows 相同。
 
 - Claude 配置路径：`$HOME/.claude/settings.json`（对应 Windows 的 `%USERPROFILE%\.claude\settings.json`）；`HOME` 未设置时给出明确错误。

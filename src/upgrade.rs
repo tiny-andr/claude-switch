@@ -26,9 +26,17 @@ pub const PROJECT_URL: &str = env!("CLAUDE_SWITCH_PROJECT_URL");
 pub const EXECUTABLE_NAME: &str = env!("CLAUDE_SWITCH_EXECUTABLE_NAME");
 pub const WINDOWS_PLATFORM_TAG: &str = env!("CLAUDE_SWITCH_WINDOWS_PLATFORM");
 pub const WINDOWS_ARCH_TAG: &str = env!("CLAUDE_SWITCH_WINDOWS_ARCH");
+pub const LINUX_PLATFORM_TAG: &str = env!("CLAUDE_SWITCH_LINUX_PLATFORM");
+pub const LINUX_ARCH_TAG: &str = env!("CLAUDE_SWITCH_LINUX_ARCH");
+/// Real distribution wrapper of the Linux CLI executable: a gzip-compressed tar archive, not an
+/// executable image suffix. The file inside is the statically linked x86_64 Linux ELF `ClaudeSwitch`.
+pub const LINUX_ARCHIVE_EXTENSION: &str = env!("CLAUDE_SWITCH_LINUX_ARCHIVE_EXTENSION");
 pub const MANIFEST_URL: &str = concat!(env!("CLAUDE_SWITCH_PROJECT_URL"), "/releases/latest/download/latest.json");
 /// Platform identifier stored in the update manifest (the filename uses the `win-x64` tags).
 pub const PLATFORM: &str = env!("CLAUDE_SWITCH_MANIFEST_PLATFORM");
+/// Platform identifier of the Linux CLI archive in the release manifest. The Windows self-updater
+/// only ever selects [`PLATFORM`]; it never downloads or executes this archive.
+pub const LINUX_MANIFEST_PLATFORM: &str = env!("CLAUDE_SWITCH_LINUX_MANIFEST_PLATFORM");
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 pub const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_NOTES_BYTES: usize = 16 * 1024;
@@ -47,6 +55,19 @@ pub fn installer_file_name(version: &str) -> String {
 /// Expected GitHub release download URL for the canonical installer of `version`.
 pub fn release_asset_url(version: &str) -> String {
     format!("{PROJECT_URL}/releases/download/v{version}/{}", installer_file_name(version))
+}
+
+/// Canonical Linux CLI distribution archive name:
+/// `<product_name>-v<version>-<platform>-<arch>.<archive extension>` (currently
+/// `ClaudeSwitch-v<version>-linux-x64.tar.gz`). The extension names the real wrapper format:
+/// a gzip-compressed tar archive holding the executable `ClaudeSwitch` with mode 0755.
+pub fn linux_archive_file_name(version: &str) -> String {
+    format!("{PRODUCT_NAME}-v{version}-{LINUX_PLATFORM_TAG}-{LINUX_ARCH_TAG}.{LINUX_ARCHIVE_EXTENSION}")
+}
+
+/// Expected GitHub release download URL for the canonical Linux CLI archive of `version`.
+pub fn linux_release_asset_url(version: &str) -> String {
+    format!("{PROJECT_URL}/releases/download/v{version}/{}", linux_archive_file_name(version))
 }
 
 fn user_agent() -> String {
@@ -836,6 +857,16 @@ mod tests {
         assert_eq!(installer_file_name("9.9.9"), "ClaudeSwitch-v9.9.9-win-x64.exe");
         assert_eq!(release_asset_url("9.9.9"), url);
         assert_eq!(MANIFEST_URL, "https://github.com/tiny-andr/claude-switch/releases/latest/download/latest.json");
+        // The Linux CLI artifact is a real .tar.gz archive with the same product/version tags;
+        // its platform/architecture/extension also come from release-identity.json via build.rs.
+        assert_eq!((LINUX_PLATFORM_TAG, LINUX_ARCH_TAG, LINUX_ARCHIVE_EXTENSION), ("linux", "x64", "tar.gz"));
+        assert_eq!(LINUX_MANIFEST_PLATFORM, "linux-x64");
+        assert_eq!(linux_archive_file_name("9.9.9"), "ClaudeSwitch-v9.9.9-linux-x64.tar.gz");
+        assert_eq!(
+            linux_release_asset_url("9.9.9"),
+            "https://github.com/tiny-andr/claude-switch/releases/download/v9.9.9/ClaudeSwitch-v9.9.9-linux-x64.tar.gz"
+        );
+        assert_eq!(linux_archive_file_name("1.2.3"), "ClaudeSwitch-v1.2.3-linux-x64.tar.gz");
         let available = evaluate_manifest("1.1.1", &manifest("9.9.9", url, 1234, &sha)).unwrap();
         let UpgradeStatus::Available(info) = available else { panic!("expected available") };
         assert_eq!(info.version, "9.9.9");
@@ -874,6 +905,7 @@ mod tests {
             "ClaudeSwitch-v9.9.8-win-x64.exe", "ClaudeSwitch-v9.9.10-win-x64.exe",
             "ClaudeSwitch-vv9.9.9-win-x64.exe", "ClaudeSwitch-v9.9.9-win-x64.zip",
             "ClaudeSwitch-v9.9.9-linux-x64", "ClaudeSwitch-v9.9.9-linux-x64.exe",
+            "ClaudeSwitch-v9.9.9-linux-x64.tar.gz", "ClaudeSwitch-v9.9.9-linux-x64.AppImage",
         ] {
             let mut named = value.clone(); named["assets"][0]["name"] = bad_name.into();
             let status = evaluate_manifest("1.1.1", named.to_string().as_bytes()).unwrap();
@@ -907,8 +939,10 @@ mod tests {
         duplicate["assets"].as_array_mut().unwrap().push(value["assets"][0].clone());
         assert_eq!(evaluate_manifest("1.1.1", duplicate.to_string().as_bytes()).unwrap(), UpgradeStatus::NotInstallable { latest: "9.9.9".into(), reason: "ambiguous_platform" });
         let mut other_entries = value.clone();
-        other_entries["assets"].as_array_mut().unwrap().push(serde_json::json!({"platform":"linux-x64","name":"ClaudeSwitch-v9.9.9-linux-x64","size":1,"sha256":sha,"url":url}));
-        other_entries["assets"].as_array_mut().unwrap().push(serde_json::json!({"platform":"linux-x64","name":"ClaudeSwitch-v9.9.9-linux-x64-copy","size":1,"sha256":sha,"url":url}));
+        let linux_name = linux_archive_file_name("9.9.9");
+        let linux_copy = format!("{PRODUCT_NAME}-v9.9.9-{LINUX_PLATFORM_TAG}-{LINUX_ARCH_TAG}-copy.{LINUX_ARCHIVE_EXTENSION}");
+        other_entries["assets"].as_array_mut().unwrap().push(serde_json::json!({"platform": LINUX_MANIFEST_PLATFORM, "name": linux_name, "size": 1, "sha256": sha, "url": url}));
+        other_entries["assets"].as_array_mut().unwrap().push(serde_json::json!({"platform": LINUX_MANIFEST_PLATFORM, "name": linux_copy, "size": 1, "sha256": sha, "url": url}));
         assert!(matches!(evaluate_manifest("1.1.1", other_entries.to_string().as_bytes()).unwrap(), UpgradeStatus::Available(_)), "duplicates of another platform do not make the Windows asset ambiguous");
         assert_eq!(evaluate_manifest("1.1.1", b"not json"), Err("json"));
         assert_eq!(evaluate_manifest("1.1.1", br#"{"schema":2,"version":"9.9.9","notes":"","assets":[]}"#), Err("schema"));
@@ -1049,7 +1083,8 @@ mod tests {
             ("ClaudeSwitch-Setup-9.9.9-win-x64.exe", PLATFORM), ("ClaudeSwitch-9.9.9-win-x64.exe", PLATFORM),
             ("ClaudeSwitch-v9.9.9-windows-x64.exe", PLATFORM), ("ClaudeSwitch-v9.9.9-win-x86.exe", PLATFORM),
             ("claude-switch-v9.9.9-win-x64.exe", PLATFORM), ("ClaudeSwitch-v9.9.8-win-x64.exe", PLATFORM),
-            (canonical.as_str(), "linux-x64"), (canonical.as_str(), "win-x64"),
+            ("ClaudeSwitch-v9.9.9-linux-x64.tar.gz", PLATFORM), ("ClaudeSwitch-v9.9.9-linux-x64.AppImage", PLATFORM),
+            (canonical.as_str(), LINUX_MANIFEST_PLATFORM), (canonical.as_str(), "win-x64"),
         ] {
             let bad = ReleaseInfo {
                 version: "9.9.9".into(), notes: String::new(),

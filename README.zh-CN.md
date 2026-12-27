@@ -34,7 +34,7 @@
 
 Windows 安装包：下载 Release 里的 `ClaudeSwitch-v*-win-x64.exe`（标准 Inno Setup 安装器），双击按向导为当前用户安装，不需要管理员权限。默认装到 `%LOCALAPPDATA%\Programs\ClaudeSwitch`，包含唯一的 `ClaudeSwitch.exe`（同一程序既是图形界面也是命令行入口）、英文 `README.md` 和卸载程序；创建开始菜单快捷方式，桌面快捷方式可选，并在 Windows「已安装的应用」登记名称、版本和卸载入口。安装后可直接启动；没有后台服务，窗口关闭后会留在托盘，需要退出时用托盘图标右键菜单里的「退出」，卸载时也会先请运行中的程序优雅退出。覆盖安装会原地升级并保留 `%LOCALAPPDATA%\ClaudeSwitch` 下的供应商库、界面偏好、代理和更新缓存；卸载默认保留这些用户数据，只移除程序、快捷方式和本工具自己的登录自启登记。不再提供单独的 CLI 可执行文件；从旧版覆盖安装时会删除安装目录里遗留的独立 CLI 副本。不需要另装 Visual C++ 运行库：Windows 的 exe 静态链接 C 运行库（`.cargo/config.toml`）。
 
-Linux x64 命令行版：从 Release 下载 `ClaudeSwitch-v<ver>-linux-x64`，执行 `chmod +x ClaudeSwitch-v<ver>-linux-x64` 后运行。它是静态链接的纯 CLI 可执行文件；无参数运行时打印 CLI 帮助。
+Linux x64 命令行版：从 Release 下载 `ClaudeSwitch-v<ver>-linux-x64.tar.gz`，用 `tar -xzf ClaudeSwitch-v<ver>-linux-x64.tar.gz` 解压，再运行 `./ClaudeSwitch`。归档内只有一个名为 `ClaudeSwitch`、权限为 `0755` 的可执行文件：静态链接的 x86_64 Linux（musl）纯 CLI ELF；无参数运行时打印 CLI 帮助。下载到的是真实的 gzip 压缩 tar 归档，不是 AppImage，也不是 .deb 安装包。在 Windows 上重新构建可执行 `pwsh -NoProfile -File installer\build-linux.ps1 -ZigPath <官方 zig.exe>`（需要 rust 目标 `x86_64-unknown-linux-musl`、`cargo-zigbuild` 与 zig 0.17.1）；脚本会真实编译目标、校验 ELF，并刷新 `dist/ClaudeSwitch-v<ver>-linux-x64.tar.gz`。在 Linux 主机上若没有 cargo-zigbuild 或 zig，脚本会退回 `cargo build --release --locked --offline --target x86_64-unknown-linux-musl`；这条路径仍需要可用的 musl C 工具链来编译 ring，随后执行同样的 ELF 校验与 tar.gz 打包。
 
 从源码构建（Rust 1.85+，edition 2024）：
 

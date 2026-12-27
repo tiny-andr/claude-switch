@@ -3,11 +3,14 @@
 //! touch the registry, or call real Claude/ClaudeSwitch data.
 
 use claude_switch::upgrade::{
-    installer_file_name, release_asset_url, EXECUTABLE_NAME, MANIFEST_URL, PLATFORM, PRODUCT_NAME,
-    PROJECT_URL, PUBLISHER, WINDOWS_ARCH_TAG, WINDOWS_PLATFORM_TAG,
+    installer_file_name, linux_archive_file_name, linux_release_asset_url, release_asset_url,
+    EXECUTABLE_NAME, LINUX_ARCH_TAG, LINUX_ARCHIVE_EXTENSION, LINUX_MANIFEST_PLATFORM,
+    LINUX_PLATFORM_TAG, MANIFEST_URL, PLATFORM, PRODUCT_NAME, PROJECT_URL, PUBLISHER,
+    WINDOWS_ARCH_TAG, WINDOWS_PLATFORM_TAG,
 };
 use serde_json::Value;
 use std::fs;
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -92,14 +95,21 @@ fn release_identity_is_the_single_source_for_installer_artifact_naming() {
     let platform = identity["windows_platform"].as_str().expect("windows_platform string");
     let arch = identity["windows_arch"].as_str().expect("windows_arch string");
     let manifest_platform = identity["manifest_platform"].as_str().expect("manifest_platform string");
+    let linux_platform = identity["linux_platform"].as_str().expect("linux_platform string");
+    let linux_arch = identity["linux_arch"].as_str().expect("linux_arch string");
+    let linux_archive_extension = identity["linux_archive_extension"].as_str().expect("linux_archive_extension string");
+    let linux_manifest_platform = identity["linux_manifest_platform"].as_str().expect("linux_manifest_platform string");
 
-    // Lock the official product identity and the skill's lowercase win/x64 filename tags.
+    // Lock the official product identity and the skill's lowercase win/x64 and linux/x64 filename tags.
     assert_eq!(product, "ClaudeSwitch");
     assert_eq!(publisher, "tiny-andr");
     assert_eq!(project_url, "https://github.com/tiny-andr/claude-switch");
     assert_eq!(executable, "ClaudeSwitch.exe");
     assert_eq!((platform, arch), ("win", "x64"));
     assert_eq!(manifest_platform, "windows-x64");
+    assert_eq!((linux_platform, linux_arch), ("linux", "x64"));
+    assert_eq!(linux_archive_extension, "tar.gz");
+    assert_eq!(linux_manifest_platform, "linux-x64");
     assert!(product.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')));
     assert!(!product.contains([' ', '_']));
 
@@ -109,7 +119,10 @@ fn release_identity_is_the_single_source_for_installer_artifact_naming() {
     assert_eq!(PROJECT_URL, project_url);
     assert_eq!(EXECUTABLE_NAME, executable);
     assert_eq!((WINDOWS_PLATFORM_TAG, WINDOWS_ARCH_TAG), (platform, arch));
+    assert_eq!((LINUX_PLATFORM_TAG, LINUX_ARCH_TAG), (linux_platform, linux_arch));
+    assert_eq!(LINUX_ARCHIVE_EXTENSION, linux_archive_extension);
     assert_eq!(PLATFORM, manifest_platform);
+    assert_eq!(LINUX_MANIFEST_PLATFORM, linux_manifest_platform);
     assert_eq!(MANIFEST_URL, format!("{project_url}/releases/latest/download/latest.json"));
 
     let version = package_version(&repo_file("Cargo.toml"));
@@ -118,6 +131,13 @@ fn release_identity_is_the_single_source_for_installer_artifact_naming() {
     assert_eq!(expected_name, format!("ClaudeSwitch-v{version}-win-x64.exe"));
     assert_eq!(installer_file_name(&version), expected_name);
     assert_eq!(release_asset_url(&version), expected_url);
+    // The Linux CLI leaf is distributed as a real tar.gz archive with the same product/version
+    // prefix, not a bare ELF and not a pretended .AppImage/.deb/renamed executable suffix.
+    let expected_linux_name = format!("{product}-v{version}-{linux_platform}-{linux_arch}.{linux_archive_extension}");
+    let expected_linux_url = format!("{project_url}/releases/download/v{version}/{expected_linux_name}");
+    assert_eq!(expected_linux_name, format!("ClaudeSwitch-v{version}-linux-x64.tar.gz"));
+    assert_eq!(linux_archive_file_name(&version), expected_linux_name);
+    assert_eq!(linux_release_asset_url(&version), expected_linux_url);
     // The `v` belongs only to artifact tags and URL paths, never to numeric version metadata.
     assert!(!version.starts_with('v'));
     assert!(claude_switch::upgrade::valid_numeric_release(&version));
@@ -130,6 +150,8 @@ fn release_identity_is_the_single_source_for_installer_artifact_naming() {
         "CLAUDE_SWITCH_PRODUCT_NAME", "CLAUDE_SWITCH_PUBLISHER", "CLAUDE_SWITCH_PROJECT_URL",
         "CLAUDE_SWITCH_EXECUTABLE_NAME", "CLAUDE_SWITCH_WINDOWS_PLATFORM",
         "CLAUDE_SWITCH_WINDOWS_ARCH", "CLAUDE_SWITCH_MANIFEST_PLATFORM",
+        "CLAUDE_SWITCH_LINUX_PLATFORM", "CLAUDE_SWITCH_LINUX_ARCH",
+        "CLAUDE_SWITCH_LINUX_ARCHIVE_EXTENSION", "CLAUDE_SWITCH_LINUX_MANIFEST_PLATFORM",
         r#"VALUE \"OriginalFilename\", \"{executable}\""#, r#"VALUE \"ProductName\", \"{product}\""#,
     ] {
         assert!(build_rs.contains(required), "build.rs lost shared-identity derivation: missing {required}");
@@ -137,9 +159,15 @@ fn release_identity_is_the_single_source_for_installer_artifact_naming() {
     assert!(!build_rs.contains("\"ClaudeSwitch\"") && !build_rs.contains("ClaudeSwitch.exe"), "build.rs must not hardcode the product/executable name");
 
     let iss = repo_file("installer/ClaudeSwitch.iss");
+    // Version and every identity define are required inputs. A missing /D must stop the Inno
+    // preprocessor with #error; no fallback literal may silently supply a stale version or identity.
+    for define in ["AppVersion", "ProductName", "AppExeName", "PublisherName", "ProjectUrl", "WindowsPlatform", "WindowsArch"] {
+        let guard = format!("#ifndef {define}\n  #error {define} is required; build with installer\\build.ps1");
+        assert!(iss.contains(&guard), "Inno script must reject a missing /D{define} with #error and point at installer\\build.ps1");
+    }
+    assert!(!iss.contains("#define AppVersion \""), "Inno script must not hardcode a fallback AppVersion");
+    assert!(!iss.contains(&format!("#define AppVersion \"{version}\"")), "Inno script must not pin the current version as a default");
     for required in [
-        "#ifndef ProductName", "#ifndef AppExeName", "#ifndef PublisherName", "#ifndef ProjectUrl",
-        "#ifndef WindowsPlatform", "#ifndef WindowsArch",
         "AppName={#ProductName}", "AppPublisher={#PublisherName}",
         "OutputBaseFilename={#ProductName}-v{#AppVersion}-{#WindowsPlatform}-{#WindowsArch}",
         "DefaultDirName={localappdata}\\Programs\\{#ProductName}",
@@ -159,6 +187,10 @@ fn release_identity_is_the_single_source_for_installer_artifact_naming() {
         "format!(\"{PRODUCT_NAME}-v{version}-{WINDOWS_PLATFORM_TAG}-{WINDOWS_ARCH_TAG}.exe\")",
         "valid_numeric_release(version) && name == installer_file_name(version)",
         "asset.platform != PLATFORM || !valid_asset_name(&info.version, &asset.name)",
+        "pub const LINUX_PLATFORM_TAG: &str = env!(\"CLAUDE_SWITCH_LINUX_PLATFORM\");",
+        "pub const LINUX_ARCH_TAG: &str = env!(\"CLAUDE_SWITCH_LINUX_ARCH\");",
+        "pub const LINUX_ARCHIVE_EXTENSION: &str = env!(\"CLAUDE_SWITCH_LINUX_ARCHIVE_EXTENSION\");",
+        "format!(\"{PRODUCT_NAME}-v{version}-{LINUX_PLATFORM_TAG}-{LINUX_ARCH_TAG}.{LINUX_ARCHIVE_EXTENSION}\")",
     ] {
         assert!(upgrade.contains(required), "update validator must derive and enforce the canonical installer name: missing {required}");
     }
@@ -171,7 +203,9 @@ fn release_identity_is_the_single_source_for_installer_artifact_naming() {
     if manifest_path.is_file() {
         let manifest: Value = serde_json::from_str(&fs::read_to_string(&manifest_path).expect("read dist/latest.json")).expect("dist/latest.json JSON");
         assert_eq!(manifest["version"].as_str(), Some(version.as_str()), "dist/latest.json version must equal Cargo.toml without a v prefix");
-        let windows: Vec<&Value> = manifest["assets"].as_array().expect("latest.json assets array").iter()
+        let assets = manifest["assets"].as_array().expect("latest.json assets array");
+        assert_eq!(assets.len(), 2, "dist/latest.json must list exactly the final Windows installer and Linux CLI archive");
+        let windows: Vec<&Value> = assets.iter()
             .filter(|asset| asset["platform"].as_str() == Some(manifest_platform)).collect();
         assert_eq!(windows.len(), 1, "dist/latest.json must contain exactly one windows-x64 asset");
         let asset = windows[0];
@@ -183,6 +217,45 @@ fn release_identity_is_the_single_source_for_installer_artifact_naming() {
             assert_eq!(asset["size"].as_u64(), Some(bytes.len() as u64), "dist/latest.json size must describe the final installer bytes");
             assert_eq!(asset["sha256"].as_str(), Some(claude_switch::upgrade::sha256_hex(&bytes).as_str()), "dist/latest.json sha256 must describe the final installer bytes");
         }
+        // The Linux CLI is listed under its own platform id with the canonical .tar.gz name and
+        // the fingerprint of the real archive bytes. It is informational for the release page:
+        // the Windows self-updater still selects only the windows-x64 installer entry.
+        let linux: Vec<&Value> = assets.iter()
+            .filter(|asset| asset["platform"].as_str() == Some(linux_manifest_platform)).collect();
+        assert_eq!(linux.len(), 1, "dist/latest.json must contain exactly one linux-x64 asset");
+        let linux_asset = linux[0];
+        assert_eq!(linux_asset["name"].as_str(), Some(expected_linux_name.as_str()), "dist/latest.json Linux name must use the canonical derived tar.gz archive name");
+        assert_eq!(linux_asset["url"].as_str(), Some(expected_linux_url.as_str()), "dist/latest.json Linux URL must point at the same canonical archive");
+        let archive_path = repo_root().join("dist").join(&expected_linux_name);
+        assert!(archive_path.is_file(), "dist/latest.json lists the Linux archive but it is missing: {}", archive_path.display());
+        let archive_bytes = fs::read(&archive_path).expect("read final Linux archive for manifest contract");
+        assert_eq!(linux_asset["size"].as_u64(), Some(archive_bytes.len() as u64), "dist/latest.json Linux size must describe the final tar.gz bytes");
+        assert_eq!(linux_asset["sha256"].as_str(), Some(claude_switch::upgrade::sha256_hex(&archive_bytes).as_str()), "dist/latest.json Linux sha256 must describe the final tar.gz bytes");
+        // Lock the real distribution format, not merely its suffix: gzip -> USTAR -> one regular
+        // file `ClaudeSwitch` with mode 0755 whose payload is an x86_64 ELF executable. A bare
+        // ELF renamed with an extension, a zip or a placeholder text file cannot satisfy this.
+        assert_eq!(&archive_bytes[..2], &[0x1f, 0x8b], "dist Linux archive must be real gzip data");
+        let mut tar_bytes = Vec::new();
+        flate2::read::GzDecoder::new(archive_bytes.as_slice()).read_to_end(&mut tar_bytes).expect("dist Linux archive must decompress as gzip");
+        assert!(tar_bytes.len() >= 512, "gzip payload is too short to be a tar archive");
+        let header = &tar_bytes[..512];
+        let field = |range: std::ops::Range<usize>| -> &str {
+            std::str::from_utf8(&header[range]).expect("ASCII tar header field").trim_end_matches('\0').trim()
+        };
+        assert_eq!(field(0..100), "ClaudeSwitch", "archive must contain ClaudeSwitch, the product-named Linux executable");
+        assert_eq!(field(100..108), "0000755", "archive member must keep executable mode 0755 for owner/group/other");
+        assert_eq!(field(257..263), "ustar", "archive must be a real USTAR tar");
+        assert_eq!(&header[156..157], b"0", "archive member must be a regular file");
+        let elf_size = usize::from_str_radix(field(124..136), 8).expect("octal tar member size");
+        let data_end = 512 + elf_size;
+        assert!(elf_size > 0 && data_end <= tar_bytes.len(), "archive member payload is truncated");
+        assert!(tar_bytes.len() >= 512 + elf_size.next_multiple_of(512), "archive member payload padding is missing");
+        let elf = &tar_bytes[512..data_end];
+        assert_eq!(&elf[..4], b"\x7fELF", "archive payload must be an ELF executable, not text or a wrapper script");
+        assert_eq!((elf[4], elf[5]), (2, 1), "payload must be little-endian ELF64");
+        assert_eq!(u16::from_le_bytes([elf[18], elf[19]]), 62, "payload must be x86_64 (EM_X86_64)");
+        assert!(matches!(u16::from_le_bytes([elf[16], elf[17]]), 2 | 3), "payload must be an executable ELF");
+        assert_eq!(tar_bytes[data_end..].iter().filter(|b| **b != 0).count(), 0, "archive must contain only the single ELF member and zero padding");
     }
 }
 
@@ -201,8 +274,12 @@ fn release_version_is_consistent_across_all_metadata_sources() {
 
     let iss = repo_file("installer/ClaudeSwitch.iss");
     assert!(
-        iss.contains(&format!("#define AppVersion \"{version}\"")),
-        "installer default AppVersion must match Cargo.toml ({version})"
+        iss.contains("#ifndef AppVersion\n  #error AppVersion is required; build with installer\\build.ps1"),
+        "installer must refuse to compile without the Cargo.toml version passed by build.ps1"
+    );
+    assert!(
+        !iss.contains("#define AppVersion"),
+        "installer must not define or fall back to a hardcoded AppVersion; {version} comes only from Cargo.toml"
     );
 
     let cli_doc = repo_file("docs/cli.md");
@@ -562,6 +639,7 @@ fn release_script_builds_locked_binaries_before_compiling_and_hashing_the_instal
     assert!(!script.contains("Compress-Archive"), "portable zip packaging must stay retired");
     for required in [
         "$identityPath = Join-Path $root 'release-identity.json'",
+        "\"/DAppVersion=$version\"",
         "$productName = [string]$identity.product_name",
         "$windowsPlatform = [string]$identity.windows_platform",
         "$windowsArch = [string]$identity.windows_arch",
@@ -596,6 +674,46 @@ fn release_script_builds_locked_binaries_before_compiling_and_hashing_the_instal
     for placeholder in ["AcmeApp", "example.com", "00000000-0000-4000-8000-000000000000"] {
         assert!(!repo_file("installer/ClaudeSwitch.iss").contains(placeholder), "installer still has placeholder {placeholder}");
     }
+}
+
+#[test]
+fn linux_packager_rebuilds_the_locked_musl_target_and_writes_a_real_tar_gz() {
+    let script = repo_file("installer/build-linux.ps1");
+    for required in [
+        "#requires -Version 7",
+        r#"$versionMatch = [regex]::Match($packageBlock.Value, '(?m)^version\s*=\s*"([^"]+)"\s*(?:#.*)?$')"#,
+        r#"if ($version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')"#,
+        "$identityPath = Join-Path $root 'release-identity.json'",
+        "$productName = [string]$identity.product_name",
+        "$linuxPlatform = [string]$identity.linux_platform",
+        "$linuxArch = [string]$identity.linux_arch",
+        "$linuxArchiveExtension = [string]$identity.linux_archive_extension",
+        "$linuxManifestPlatform = [string]$identity.linux_manifest_platform",
+        "if ($linuxArchiveExtension -cne 'tar.gz')",
+        "$target = 'x86_64-unknown-linux-musl'",
+        "& cargo zigbuild --release --locked --offline --target $target",
+        "& cargo build --release --locked --offline --target $target",
+        "$name = \"$productName-v$version-$linuxPlatform-$linuxArch.$linuxArchiveExtension\"",
+        "[System.Formats.Tar.TarWriter]::new($gzip, [System.Formats.Tar.TarEntryFormat]::Ustar, $true)",
+        "[System.Formats.Tar.UstarTarEntry]::new([System.Formats.Tar.TarEntryType]::RegularFile, $productName)",
+        "$entry.Mode = [System.IO.UnixFileMode]$execMode",
+        "$entry.Uid = 0",
+        "$entry.Gid = 0",
+        "$hash = (Get-FileHash -LiteralPath $finalArchive -Algorithm SHA256).Hash.ToLowerInvariant()",
+        "Path          = $file.FullName",
+        "Size          = $file.Length",
+        "SHA256        = $hash",
+        "Modified      = $file.LastWriteTime",
+    ] {
+        assert!(script.contains(required), "Linux packager lost a required build/archive/audit step: missing {required}");
+    }
+    // The name is derived once from the shared identity and Cargo.toml version; the wrapper
+    // format and its executable mode are written explicitly instead of being guessed by a rename.
+    assert!(!script.contains("ClaudeSwitch-v$version") && !script.contains("$name = \"ClaudeSwitch"), "build-linux.ps1 must not hardcode a second artifact naming template");
+    assert!(!script.contains("Compress-Archive") && !script.contains(".AppImage") && !script.contains(".deb"), "Linux packager must write the real tar.gz format only");
+    assert!(script.contains("Get-Command cargo-zigbuild"), "Windows host guidance must locate cargo-zigbuild explicitly");
+    assert!(script.contains("-ZigPath"), "script must document and accept the official zig compiler path");
+    assert!(!script.contains(".exe\""), "Linux artifact naming must never append a Windows executable suffix");
 }
 
 #[test]

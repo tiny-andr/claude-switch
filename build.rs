@@ -18,7 +18,11 @@ struct ReleaseIdentity {
     executable_name: String,
     windows_platform: String,
     windows_arch: String,
+    linux_platform: String,
+    linux_arch: String,
+    linux_archive_extension: String,
     manifest_platform: String,
+    linux_manifest_platform: String,
 }
 
 fn identity_string(value: &serde_json::Value, key: &str) -> String {
@@ -51,7 +55,11 @@ fn validate_identity(identity: &ReleaseIdentity) {
     assert!(identity.project_url.starts_with("https://"), "{IDENTITY_FILE}: project_url must be an absolute HTTPS URL");
     assert_eq!(identity.windows_platform, "win", "{IDENTITY_FILE}: this installer targets Windows with the lowercase 'win' platform tag");
     assert_eq!(identity.windows_arch, "x64", "{IDENTITY_FILE}: this installer targets the x64 architecture");
+    assert_eq!(identity.linux_platform, "linux", "{IDENTITY_FILE}: the Linux CLI artifact uses the lowercase 'linux' platform tag");
+    assert_eq!(identity.linux_arch, "x64", "{IDENTITY_FILE}: this Linux CLI artifact targets the x64 architecture");
+    assert_eq!(identity.linux_archive_extension, "tar.gz", "{IDENTITY_FILE}: the Linux CLI artifact is a real gzip-compressed tar archive (tar.gz)");
     assert_eq!(identity.manifest_platform, "windows-x64", "{IDENTITY_FILE}: the update manifest platform id is windows-x64");
+    assert_eq!(identity.linux_manifest_platform, "linux-x64", "{IDENTITY_FILE}: the Linux manifest platform id is linux-x64");
 }
 
 fn load_release_identity() -> ReleaseIdentity {
@@ -68,7 +76,11 @@ fn load_release_identity() -> ReleaseIdentity {
         executable_name: identity_string(&value, "executable_name"),
         windows_platform: identity_string(&value, "windows_platform"),
         windows_arch: identity_string(&value, "windows_arch"),
+        linux_platform: identity_string(&value, "linux_platform"),
+        linux_arch: identity_string(&value, "linux_arch"),
+        linux_archive_extension: identity_string(&value, "linux_archive_extension"),
         manifest_platform: identity_string(&value, "manifest_platform"),
+        linux_manifest_platform: identity_string(&value, "linux_manifest_platform"),
     };
     validate_identity(&identity);
     identity
@@ -160,7 +172,11 @@ fn main() {
         ("CLAUDE_SWITCH_EXECUTABLE_NAME", &identity.executable_name),
         ("CLAUDE_SWITCH_WINDOWS_PLATFORM", &identity.windows_platform),
         ("CLAUDE_SWITCH_WINDOWS_ARCH", &identity.windows_arch),
+        ("CLAUDE_SWITCH_LINUX_PLATFORM", &identity.linux_platform),
+        ("CLAUDE_SWITCH_LINUX_ARCH", &identity.linux_arch),
+        ("CLAUDE_SWITCH_LINUX_ARCHIVE_EXTENSION", &identity.linux_archive_extension),
         ("CLAUDE_SWITCH_MANIFEST_PLATFORM", &identity.manifest_platform),
+        ("CLAUDE_SWITCH_LINUX_MANIFEST_PLATFORM", &identity.linux_manifest_platform),
     ] {
         println!("cargo:rustc-env={key}={value}");
     }
